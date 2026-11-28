@@ -105,9 +105,19 @@ pub enum Notice {
     RenderFailed(String),
     DisplayFailed(String),
     SaveFailed(String),
+    CloseExhausted(String),
     SaveComplete(SaveStatus),
     Closed,
 }
+
+#[derive(Debug)]
+pub enum Presentation {
+    Presented,
+    Interrupted,
+    Failed(String),
+}
+
+const MAX_CLOSE_SAVE_FAILURES: u8 = 3;
 
 pub struct ReaderScreen {
     mode: ReaderMode,
@@ -117,6 +127,11 @@ pub struct ReaderScreen {
     pending: Option<u32>,
     expected: Option<PageRequestId>,
     leaving: bool,
+    suspended: bool,
+    confirmed: Option<u32>,
+    initial: Option<u32>,
+    acknowledging: Option<u32>,
+    close_failures: u8,
 }
 
 impl ReaderScreen {
@@ -129,10 +144,18 @@ impl ReaderScreen {
             pending: None,
             expected: None,
             leaving: false,
+            suspended: false,
+            confirmed: None,
+            initial: None,
+            acknowledging: None,
+            close_failures: 0,
         }
     }
 
     pub fn action(&mut self, action: Action) -> Result<(), ModeError> {
+        if self.suspended {
+            return Ok(());
+        }
         if action == Action::Home {
             return self.leave();
         }
@@ -154,6 +177,22 @@ impl ReaderScreen {
         Ok(())
     }
 
+    pub fn suspend(&mut self) {
+        self.suspended = true;
+        self.pending = None;
+        self.expected = None;
+        self.mode.suspend_work();
+    }
+
+    pub fn resume(&mut self) {
+        if !self.suspended || self.leaving {
+            return;
+        }
+        self.suspended = false;
+        self.desired = self.acknowledging.or(self.confirmed).or(self.initial);
+        self.pending = self.desired;
+    }
+
     pub fn leave(&mut self) -> Result<(), ModeError> {
         self.mode.leave()?;
         self.leaving = true;
@@ -169,7 +208,7 @@ impl ReaderScreen {
         let Some(page) = self.pending else {
             return Ok(());
         };
-        if self.leaving {
+        if self.leaving || self.suspended {
             return Ok(());
         }
         let (width, height) = self.view.render_box();
@@ -189,6 +228,17 @@ impl ReaderScreen {
         now: Duration,
         mut present: impl FnMut(&PagePixels, u32) -> Result<(), String>,
     ) -> Result<Option<Notice>, ModeError> {
+        self.tick_with(now, |pixels, total| match present(pixels, total) {
+            Ok(()) => Presentation::Presented,
+            Err(error) => Presentation::Failed(error),
+        })
+    }
+
+    pub fn tick_with(
+        &mut self,
+        now: Duration,
+        mut present: impl FnMut(&PagePixels, u32) -> Presentation,
+    ) -> Result<Option<Notice>, ModeError> {
         self.dispatch()?;
         match self.mode.poll(now)? {
             Some(Event::Opened {
@@ -197,8 +247,9 @@ impl ReaderScreen {
                 ..
             }) if !self.leaving => {
                 self.total = page_count;
+                self.initial = selected_page;
                 self.desired = selected_page;
-                self.pending = selected_page;
+                self.pending = if self.suspended { None } else { selected_page };
                 if selected_page.is_none() {
                     self.leave()?;
                     return Ok(Some(Notice::OpenFailed("no safe resume page".into())));
@@ -206,17 +257,28 @@ impl ReaderScreen {
             }
             Some(Event::PageReady { request, pixels }) => {
                 if self.leaving
+                    || self.suspended
                     || self.expected != Some(request)
                     || self.pending.is_some()
                     || self.desired != Some(pixels.page)
                 {
                     self.mode.discard(pixels.token)?;
-                } else if let Err(error) = present(&pixels, self.total) {
-                    self.mode.discard(pixels.token)?;
-                    self.leave()?;
-                    return Ok(Some(Notice::DisplayFailed(error)));
                 } else {
-                    self.mode.presented(pixels.token)?;
+                    match present(&pixels, self.total) {
+                        Presentation::Presented => {
+                            self.mode.presented(pixels.token)?;
+                            self.acknowledging = Some(pixels.page);
+                        }
+                        Presentation::Interrupted => {
+                            self.mode.discard(pixels.token)?;
+                            self.suspend();
+                        }
+                        Presentation::Failed(error) => {
+                            self.mode.discard(pixels.token)?;
+                            self.leave()?;
+                            return Ok(Some(Notice::DisplayFailed(error)));
+                        }
+                    }
                 }
             }
             Some(Event::OpenFailed(error)) => {
@@ -228,10 +290,23 @@ impl ReaderScreen {
                     return Ok(Some(Notice::RenderFailed(format!("{error:?}"))));
                 }
             }
-            Some(Event::SaveFailed(error)) => {
-                return Ok(Some(Notice::SaveFailed(format!("{error:?}"))));
+            Some(Event::Presented) => {
+                self.confirmed = self.acknowledging.take();
             }
-            Some(Event::SaveComplete(status)) => return Ok(Some(Notice::SaveComplete(status))),
+            Some(Event::SaveFailed(error)) => {
+                let detail = format!("{error:?}");
+                if self.leaving {
+                    self.close_failures = self.close_failures.saturating_add(1);
+                    if self.close_failures >= MAX_CLOSE_SAVE_FAILURES {
+                        return Ok(Some(Notice::CloseExhausted(detail)));
+                    }
+                }
+                return Ok(Some(Notice::SaveFailed(detail)));
+            }
+            Some(Event::SaveComplete(status)) => {
+                self.close_failures = 0;
+                return Ok(Some(Notice::SaveComplete(status)));
+            }
             Some(Event::Closed) => return Ok(Some(Notice::Closed)),
             Some(Event::AcknowledgeFailed(_) | Event::CloseFailed(_)) => {
                 return Err(ModeError::InvalidState);
@@ -240,6 +315,12 @@ impl ReaderScreen {
         }
         self.dispatch()?;
         Ok(None)
+    }
+
+    pub fn abort(self) -> Result<(), String> {
+        self.mode
+            .abort()
+            .map_err(|_| "reader worker panicked during abort".to_owned())
     }
 
     pub fn shutdown(self) -> Result<(), String> {

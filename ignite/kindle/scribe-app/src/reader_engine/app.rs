@@ -139,6 +139,15 @@ impl ReaderMode {
         Ok(self.coordinator.request_page(page, width, height)?)
     }
 
+    pub fn suspend_work(&mut self) {
+        self.coordinator.cancel_page();
+        self.coordinator.request_flush();
+    }
+
+    pub fn abort(self) -> std::thread::Result<()> {
+        self.coordinator.abort()
+    }
+
     pub fn presented(&mut self, token: DisplayToken) -> Result<(), ModeError> {
         self.require_active()?;
         Ok(self.coordinator.presented(token)?)

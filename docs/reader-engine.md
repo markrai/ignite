@@ -607,11 +607,11 @@ HOME cancels outstanding renders and waits for the C.3C close barrier,
 including saving or retrying the last acknowledged position. Only then does the
 runtime join the reader worker, repaint Home and discard queued reader input
 before allowing notebook UI dispatch. Signal shutdown closes the reader before
-the notebook controller's existing shutdown. A reported display invalidation
-or restore event terminates this experimental session after closing rather than
-attempting to repaint on a lost display. Powerd monitoring must start
+the notebook controller's existing shutdown. In C.4B, a reported display invalidation
+or restore event terminated the experimental session after closing; C.4C below
+supersedes that behavior. Powerd monitoring must start
 successfully for this mode; missed events and watcher liveness are not yet
-qualified. A failed save may delay exit until storage recovers. A fatal
+qualified. C.4B retried failed saves indefinitely; C.4C below adds a close failure limit. A fatal
 coordinator error terminates the session rather than allowing unsafe handoff.
 
 Host regressions exercise actual coordinator/worker sessions with simulated
@@ -621,6 +621,60 @@ application link checks compile the physical adapter. No physical tests are
 claimed. C.4C must harden suspend/resume, watcher liveness, shutdown policy and
 handoff under physical input races. The polished reader library, book discovery,
 touch gestures and ordinary interactive entry from Home remain Phase D.
+
+### Reader lifecycle hardening (C.4C)
+
+This supersedes C.4B's terminate-on-invalidation policy. The standalone
+reader observes an ordered display generation and the latest awake/asleep
+state, separate from the notebook event receiver's existing behavior.
+Multiple transitions between polls retain the final state but invalidate
+all earlier presentation authority. The powerd output reader marks its
+watcher unavailable on EOF or read failure; observed watcher loss closes
+the reader and refuses Home handoff.
+
+Suspend cancels scheduled unread work, suppresses display offers and
+navigation, and requests immediate persistence of the acknowledged
+position (including an acknowledgment already in flight). The save
+retry interval still applies after failures. The application continues
+polling the same worker while asleep; no reader refresh is issued in
+that state. Wake requests the last successfully presented and acknowledged
+page, or the initial safe resume suggestion if nothing was presented.
+An acknowledgment in flight must finish before that page can be rendered.
+Unread navigation intent is not restored. The reader does not retain a
+second full-page pixel buffer across sleep.
+
+The physical adapter checks the ordered generation and watcher before
+composition, before refresh submission and after refresh completion.
+A transition across any of those checks interrupts the offer; it is
+discarded without acknowledgment and the screen waits for a new awake
+observation. A genuine refresh error or collision still closes the reader
+as a failure. These checks are observational, not a kernel display lease.
+
+The pen gate requires a drained queue and observed out-of-proximity state
+after a page refresh or stream gap before accepting new taps. Returning to
+Home additionally requires the pen to leave proximity within two seconds,
+discards queued touch events, cancels the touch arbiter, and verifies the
+same awake generation and watcher across the handoff. Touch input remains
+disabled in the reader.
+
+Shutdown continues to prefer a durable close. Three failed save replies
+during a requested close exhaust the developer-mode retry policy. The
+adapter explicitly aborts, reports an unconfirmed durable position, exits
+nonzero and does not hand off to Home. The previous persisted record is
+not intentionally removed. This is an attempt limit, not a wall-clock
+deadline: native rendering, storage calls and thread joins cannot be
+preempted by this mechanism. While reading normally, failed saves continue
+to retry as in C.3C.
+
+Host regressions cover suspend during opening, suspend while a presentation
+acknowledgment is pending, interrupted refresh, discarded unread intent,
+and exhaustion of close retries. Feature-on CI also tests ordered display
+observations and watcher loss. The watcher can only report observed
+events and stream termination; a stalled but open watcher or a missed
+powerd event is not detectable by this implementation. Physical
+suspend/wake, input races, repeated resource cleanup, latency, and panel
+visibility still require device qualification. Customer builds remain
+unchanged; Phase D owns interactive library entry and richer controls.
 
 ### Document identity ownership
 

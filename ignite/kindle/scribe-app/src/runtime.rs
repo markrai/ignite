@@ -4826,12 +4826,11 @@ pub fn run_page_session(
                 stop: &stop,
             },
         );
-        let result = result.and_then(|return_home| {
-            if !return_home {
+        let result = result.and_then(|authority| {
+            let Some(authority) = authority else {
                 return Ok(false);
-            }
-            let before = display_rx.take();
-            if before.invalidated || before.restored || stop.load(Ordering::SeqCst) {
+            };
+            if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
                 return Err("reader handoff lost display ownership".into());
             }
             ctrl.transport_mut().render_home(
@@ -4842,8 +4841,7 @@ pub fn run_page_session(
                 &ui.home,
                 None,
             )?;
-            let after = display_rx.take();
-            if after.invalidated || after.restored || stop.load(Ordering::SeqCst) {
+            if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
                 return Err("reader handoff lost display ownership".into());
             }
             reader_display::drain_after_reader(&mut src)?;
@@ -4851,8 +4849,8 @@ pub fn run_page_session(
                 reader_display::drain_touch_after_reader(pump)?;
             }
             touch_arb.cancel();
-            let handoff = display_rx.take();
-            if handoff.invalidated || handoff.restored || stop.load(Ordering::SeqCst) {
+            let _ = display_rx.take();
+            if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
                 return Err("reader handoff lost display ownership".into());
             }
             Ok(true)

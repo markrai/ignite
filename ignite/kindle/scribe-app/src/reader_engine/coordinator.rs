@@ -78,6 +78,7 @@ pub struct ReaderCoordinator {
     save_due: Option<Duration>,
     retrying: bool,
     closing: bool,
+    flush_requested: bool,
 }
 
 impl ReaderCoordinator {
@@ -90,6 +91,7 @@ impl ReaderCoordinator {
             save_due: None,
             retrying: false,
             closing: false,
+            flush_requested: false,
         })
     }
 
@@ -202,6 +204,12 @@ impl ReaderCoordinator {
         Ok(())
     }
 
+    pub fn request_flush(&mut self) {
+        if self.has_unsaved_position() {
+            self.flush_requested = true;
+        }
+    }
+
     pub fn has_unsaved_position(&self) -> bool {
         self.save_due.is_some() || matches!(self.phase, Phase::Acknowledging | Phase::Faulted)
     }
@@ -211,8 +219,9 @@ impl ReaderCoordinator {
     }
 
     fn save_is_due(&self) -> bool {
-        self.save_due
-            .is_some_and(|due| self.now >= due || (self.closing && !self.retrying))
+        self.save_due.is_some_and(|due| {
+            self.now >= due || ((self.closing || self.flush_requested) && !self.retrying)
+        })
     }
 
     fn drive(&mut self) -> Result<(), CoordinatorError> {
@@ -307,6 +316,7 @@ impl ReaderCoordinator {
                 self.phase = Phase::Idle;
                 self.save_due = None;
                 self.retrying = false;
+                self.flush_requested = false;
                 Event::SaveComplete(status)
             }
             (Phase::Saving, Err(error)) => {
