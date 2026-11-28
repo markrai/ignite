@@ -348,7 +348,9 @@ fn suspend_during_open_defers_the_first_presentation() {
     screen.suspend();
     spin(|| {
         screen
-            .tick(Duration::ZERO, |_, _| panic!("paint while opening suspended"))
+            .tick(Duration::ZERO, |_, _| {
+                panic!("paint while opening suspended")
+            })
             .unwrap();
         screen.initial == Some(0)
     });
@@ -389,5 +391,8 @@ fn repeated_failed_close_saves_report_exhaustion_without_clean_handoff() {
         assert!(!screen.is_closed());
     }
     screen.abort().unwrap();
-    assert_eq!(fs::read(fixture.root.join("positions")).unwrap(), b"blocked");
+    assert_eq!(
+        fs::read(fixture.root.join("positions")).unwrap(),
+        b"blocked"
+    );
 }
