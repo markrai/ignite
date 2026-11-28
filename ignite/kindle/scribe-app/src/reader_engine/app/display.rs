@@ -296,7 +296,7 @@ impl ReaderScreen {
             Some(Event::SaveFailed(error)) => {
                 let detail = format!("{error:?}");
                 if self.leaving {
-                    self.close_failures += 1;
+                    self.close_failures = self.close_failures.saturating_add(1);
                     if self.close_failures >= MAX_CLOSE_SAVE_FAILURES {
                         return Ok(Some(Notice::CloseExhausted(detail)));
                     }
