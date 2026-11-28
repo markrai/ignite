@@ -49,6 +49,8 @@ pub enum UiCommand {
     None,
     Redraw(Redraw),
     OpenNotebook(String),
+    #[cfg(feature = "reader")]
+    OpenBooks,
     CreateNotebook {
         title: String,
         template: PageTemplate,
@@ -484,7 +486,13 @@ impl UiState {
     pub fn enter_home(&mut self, active_index: usize, total: usize) {
         self.view = AppView::Home;
         self.modal = None;
+        #[cfg(feature = "reader")]
+        let books = self.home.books;
         self.home = HomeState::selecting(active_index, total);
+        #[cfg(feature = "reader")]
+        {
+            self.home.books = books;
+        }
         self.home.sync = self.sync_enabled;
         self.chrome = NotebookChromeState::default();
         self.link_picker = None;
@@ -745,6 +753,8 @@ impl UiState {
             Some(HomeHit::Exit) => Some(UiCommand::ExitApp),
             Some(HomeHit::Sync) => Some(UiCommand::OpenSync),
             Some(HomeHit::Tools) => Some(UiCommand::OpenTools),
+            #[cfg(feature = "reader")]
+            Some(HomeHit::Books) => Some(UiCommand::OpenBooks),
             _ => None,
         };
         if let Some(cmd) = cmd {
@@ -785,6 +795,8 @@ impl UiState {
                     UiCommand::None
                 }
             }
+            #[cfg(feature = "reader")]
+            Some(HomeHit::Books) => UiCommand::OpenBooks,
             Some(HomeHit::Search) => {
                 if composing {
                     // Already editing; tapping the field is inert.
