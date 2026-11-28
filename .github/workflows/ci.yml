@@ -83,6 +83,8 @@ jobs:
         run: bash tools/ci/check_reader_isolation.sh
       - name: Reader engine tests (host)
         run: cargo test -p scribe-app --lib --locked --features reader reader_engine
+      - name: Reader display event ordering (host)
+        run: cargo test -p scribe-app --lib --locked --features reader display_events::tests
       - name: Reader application lifecycle check (host, no hardware)
         run: |
           set -euo pipefail
