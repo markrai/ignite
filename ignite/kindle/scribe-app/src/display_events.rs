@@ -291,6 +291,26 @@ unknown
         assert_eq!(relay_for_powerd_output(""), None);
     }
 
+    #[cfg(feature = "reader")]
+    #[test]
+    fn reader_observation_preserves_last_transition_and_detects_watcher_loss() {
+        let counters = Arc::new(DisplayEventCounters::default());
+        let rx = DisplayEventReceiver::new(Arc::clone(&counters));
+        counters.watcher_alive.store(true, Ordering::SeqCst);
+        let initial = rx.reader_observation();
+        assert!(initial.awake && initial.watcher_alive);
+        counters.apply_line(RELAY_INVALIDATE);
+        counters.apply_line(RELAY_RESTORE);
+        let restored = rx.reader_observation();
+        assert!(restored.awake);
+        assert_ne!(restored.generation, initial.generation);
+        counters.apply_line(RELAY_RESTORE);
+        counters.apply_line(RELAY_INVALIDATE);
+        assert!(!rx.reader_observation().awake);
+        counters.watcher_alive.store(false, Ordering::SeqCst);
+        assert!(!rx.reader_observation().watcher_alive);
+    }
+
     #[test]
     fn relay_lines_bump_generations_and_repeated_cycles_are_not_lost() {
         let c = Arc::new(DisplayEventCounters::default());
