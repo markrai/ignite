@@ -1,5 +1,6 @@
 use super::*;
-use crate::reader_engine::app::display::{self, Notice, ReaderScreen, Viewport};
+use crate::display_events::ReaderObservation;
+use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
 use crate::reader_engine::app::{ReaderMode, ReaderPaths, DEFAULT_READER_ROOT};
 use crate::reader_engine::coordinator::SavePolicy;
 use crate::reader_engine::session::PageLayout;
@@ -58,7 +59,10 @@ pub(super) struct Devices<'a> {
     pub stop: &'a AtomicBool,
 }
 
-pub(super) fn run(launch: Launch, devices: Devices<'_>) -> Result<bool, String> {
+pub(super) fn run(
+    launch: Launch,
+    devices: Devices<'_>,
+) -> Result<Option<ReaderObservation>, String> {
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("reader display requires idle disarmed ownership".into());
     }
@@ -77,17 +81,34 @@ pub(super) fn run(launch: Launch, devices: Devices<'_>) -> Result<bool, String> 
     let start = Instant::now();
     let mut down = None;
     let mut visible = false;
-    let mut invalidated = false;
+    let mut observed = devices.display.reader_observation();
+    let mut input_ready = false;
     let mut failure = None;
+    if !observed.awake {
+        screen.suspend();
+    }
 
     while !screen.is_closed() {
-        let events = devices.display.take();
-        invalidated |= events.invalidated || events.restored;
-        if invalidated || devices.stop.load(Ordering::SeqCst) {
+        let current = devices.display.reader_observation();
+        if current.generation != observed.generation {
+            screen.suspend();
+            visible = false;
+            input_ready = false;
+            down = None;
+            if current.awake && current.watcher_alive {
+                screen.resume();
+            }
+        }
+        observed = current;
+        if !observed.watcher_alive {
+            failure = Some("reader display watcher stopped".to_owned());
+        }
+        if failure.is_some() || devices.stop.load(Ordering::SeqCst) {
             screen
                 .leave()
                 .map_err(|error| format!("reader leave: {error:?}"))?;
             down = None;
+            input_ready = false;
         }
 
         if let Some((pump, _)) = devices.touch {
@@ -107,14 +128,16 @@ pub(super) fn run(launch: Launch, devices: Devices<'_>) -> Result<bool, String> 
                 ));
                 let action = point.and_then(|point| view.action(point.x, point.y));
                 match event.kind {
-                    StylusEventKind::Down if visible && event.tool == StylusTool::Pen => {
+                    StylusEventKind::Down
+                        if visible && input_ready && event.tool == StylusTool::Pen =>
+                    {
                         down = action;
                     }
                     StylusEventKind::Down => down = None,
                     StylusEventKind::Move if down != action => down = None,
                     StylusEventKind::Up => {
                         if let Some(action) = down.take().filter(|old| Some(*old) == action) {
-                            if !invalidated && !devices.stop.load(Ordering::SeqCst) {
+                            if observed.awake && observed.watcher_alive && failure.is_none() {
                                 screen
                                     .action(action)
                                     .map_err(|error| format!("reader action: {error:?}"))?;
@@ -124,8 +147,15 @@ pub(super) fn run(launch: Launch, devices: Devices<'_>) -> Result<bool, String> 
                     _ => {}
                 }
             }
-            Ok(SourcePoll::StreamGap { .. }) => down = None,
-            Ok(SourcePoll::WouldBlock) => {}
+            Ok(SourcePoll::StreamGap { .. }) => {
+                down = None;
+                input_ready = false;
+            }
+            Ok(SourcePoll::WouldBlock) => {
+                if visible && devices.input.tool_in_proximity() == Some(false) {
+                    input_ready = true;
+                }
+            }
             Ok(SourcePoll::EndOfStream) | Err(_) => {
                 failure = Some("reader input stream ended".to_owned());
                 screen
@@ -135,23 +165,39 @@ pub(super) fn run(launch: Launch, devices: Devices<'_>) -> Result<bool, String> 
         }
 
         let notice = screen
-            .tick(start.elapsed(), |pixels, total| {
-                let before = devices.display.take();
-                invalidated |= before.invalidated || before.restored;
-                if invalidated || devices.stop.load(Ordering::SeqCst) {
-                    return Err("display ownership lost before presentation".into());
+            .tick_with(start.elapsed(), |pixels, total| {
+                let before = devices.display.reader_observation();
+                if before != observed || !before.awake || !before.watcher_alive
+                    || devices.stop.load(Ordering::SeqCst)
+                {
+                    return Presentation::Interrupted;
                 }
                 let transport = devices.ctrl.transport_mut();
-                display::compose(transport.fb.as_slice_mut(), &geo, pixels, total)?;
-                let (marker, collision) = transport.refresh_full()?;
-                let after = devices.display.take();
-                invalidated |= after.invalidated || after.restored;
-                if invalidated || devices.stop.load(Ordering::SeqCst) || collision != 0 {
-                    return Err("reader refresh completion was not authoritative".into());
+                if let Err(error) = display::compose(transport.fb.as_slice_mut(), &geo, pixels, total)
+                {
+                    return Presentation::Failed(error);
                 }
-                visible = true;
-                println!("reader_presented page={} marker={marker}", pixels.page);
-                Ok(())
+                let result = transport.refresh_full();
+                let after = devices.display.reader_observation();
+                if after != before || devices.stop.load(Ordering::SeqCst) {
+                    visible = false;
+                    input_ready = false;
+                    down = None;
+                    return Presentation::Interrupted;
+                }
+                match result {
+                    Ok((marker, 0)) => {
+                        if !visible {
+                            input_ready = false;
+                        }
+                        visible = true;
+                        down = None;
+                        println!("reader_presented page={} marker={marker}", pixels.page);
+                        Presentation::Presented
+                    }
+                    Ok(_) => Presentation::Failed("reader refresh collision".into()),
+                    Err(error) => Presentation::Failed(error),
+                }
             })
             .map_err(|error| format!("reader tick: {error:?}"))?;
         match notice {
@@ -163,32 +209,46 @@ pub(super) fn run(launch: Launch, devices: Devices<'_>) -> Result<bool, String> 
             Some(Notice::SaveFailed(error)) => {
                 eprintln!("reader_save_retry detail={error}");
             }
+            Some(Notice::CloseExhausted(error)) => {
+                screen.abort()?;
+                return Err(format!("reader position not confirmed durable: {error}"));
+            }
             Some(Notice::SaveComplete(status)) => println!("reader_save status={status:?}"),
             Some(Notice::Closed) | None => {}
         }
         thread::sleep(Duration::from_millis(2));
     }
     screen.shutdown()?;
-    if invalidated {
-        return Err("reader display invalidated; restart required".into());
-    }
     if let Some(error) = failure {
         return Err(error);
     }
-    Ok(!devices.stop.load(Ordering::SeqCst))
+    if devices.stop.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let current = devices.display.reader_observation();
+    if current != observed || !current.awake || !current.watcher_alive {
+        return Err("reader handoff lost display authority".into());
+    }
+    Ok(Some(current))
 }
 
 pub(super) fn drain_after_reader(input: &mut InputPump) -> Result<(), String> {
-    for _ in 0..1024 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
         match input.poll_event() {
             Ok(SourcePoll::Event(_) | SourcePoll::StreamGap { .. }) => {}
-            Ok(SourcePoll::WouldBlock) => return Ok(()),
+            Ok(SourcePoll::WouldBlock) => {
+                if input.tool_in_proximity() == Some(false) && input.backlog() == 0 {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
             Ok(SourcePoll::EndOfStream) | Err(_) => {
                 return Err("reader handoff lost pen stream".into());
             }
         }
     }
-    Err("reader handoff pen queue did not drain".into())
+    Err("reader handoff requires pen out of proximity and drained input".into())
 }
 
 pub(super) fn drain_touch_after_reader(pump: &TouchPump) -> Result<(), String> {
