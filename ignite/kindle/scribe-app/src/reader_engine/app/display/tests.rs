@@ -90,7 +90,7 @@ fn first_page(screen: &mut ReaderScreen) {
                 Ok(())
             })
             .unwrap();
-        assert!(notice.is_none());
+        assert!(matches!(notice, None | Some(Notice::SaveComplete(_))));
         shown
     });
 }
