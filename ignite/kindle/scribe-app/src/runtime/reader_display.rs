@@ -11,11 +11,23 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) fn parse(args: &[String], protected: &[&Path]) -> Result<Option<Self>, String> {
+    pub(super) fn for_book(paths: ReaderPaths, book: PathBuf) -> Self {
+        Self { paths, book }
+    }
+
+    pub(super) fn parse(
+        args: &[String],
+        protected: &[&Path],
+    ) -> Result<(Option<Self>, Option<ReaderPaths>), String> {
         let mut book = None;
         let mut root = None;
+        let mut library = false;
         for (index, arg) in args.iter().enumerate() {
             let slot = match arg.as_str() {
+                "--reader-display-library" if !library => {
+                    library = true;
+                    continue;
+                }
                 "--reader-display-book" => &mut book,
                 "--reader-display-root" => &mut root,
                 _ if arg.starts_with("--reader-display-") => {
@@ -31,13 +43,16 @@ impl Launch {
                 return Err("duplicate reader display option".into());
             }
         }
-        let Some(book) = book else {
+        if library && book.is_some() {
+            return Err("select a book or the library, not both".into());
+        }
+        if book.is_none() && !library {
             return if root.is_some() {
-                Err("reader display root requires a book".into())
+                Err("reader display root requires a book or library".into())
             } else {
-                Ok(None)
+                Ok((None, None))
             };
-        };
+        }
         if !args.iter().any(|arg| arg == "--confirm-write")
             || args.iter().any(|arg| arg == "--display-events-stdin")
         {
@@ -45,8 +60,12 @@ impl Launch {
         }
         let root = root.unwrap_or_else(|| PathBuf::from(DEFAULT_READER_ROOT));
         let paths = ReaderPaths::new(&root, protected)?;
-        paths.book(&book)?;
-        Ok(Some(Self { paths, book }))
+        if let Some(book) = book {
+            paths.book(&book)?;
+            Ok((Some(Self { paths, book }), None))
+        } else {
+            Ok((None, Some(paths)))
+        }
     }
 }
 
@@ -62,7 +81,7 @@ pub(super) struct Devices<'a> {
 pub(super) fn run(
     launch: Launch,
     devices: Devices<'_>,
-) -> Result<Option<ReaderObservation>, String> {
+) -> Result<Option<(ReaderObservation, Option<String>)>, String> {
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("reader display requires idle disarmed ownership".into());
     }
@@ -84,6 +103,7 @@ pub(super) fn run(
     let mut observed = devices.display.reader_observation();
     let mut input_ready = false;
     let mut failure = None;
+    let mut book_error = None;
     if !observed.awake {
         screen.suspend();
     }
@@ -207,11 +227,10 @@ pub(super) fn run(
             })
             .map_err(|error| format!("reader tick: {error:?}"))?;
         match notice {
-            Some(
-                Notice::OpenFailed(error)
-                | Notice::RenderFailed(error)
-                | Notice::DisplayFailed(error),
-            ) => failure = Some(error),
+            Some(Notice::OpenFailed(error) | Notice::RenderFailed(error)) => {
+                book_error = Some(error);
+            }
+            Some(Notice::DisplayFailed(error)) => failure = Some(error),
             Some(Notice::SaveFailed(error)) => {
                 eprintln!("reader_save_retry detail={error}");
             }
@@ -235,7 +254,7 @@ pub(super) fn run(
     if current != observed || !current.awake || !current.watcher_alive {
         return Err("reader handoff lost display authority".into());
     }
-    Ok(Some(current))
+    Ok(Some((current, book_error)))
 }
 
 pub(super) fn drain_after_reader(input: &mut InputPump) -> Result<(), String> {
