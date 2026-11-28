@@ -676,6 +676,58 @@ suspend/wake, input races, repeated resource cleanup, latency, and panel
 visibility still require device qualification. Customer builds remain
 unchanged; Phase D owns interactive library entry and richer controls.
 
+### Ebook library entry and discovery (D.1A)
+
+The experimental Unix application now supports a standalone library mode:
+
+```sh
+scribe-app --confirm-write --reader-display-library --reader-display-root /absolute/reader-root
+```
+
+The root defaults to the proposed C.4A reader root. The existing root and
+books directory must be present. The existing direct-book developer option
+remains available, but cannot be combined with the library option.
+Feature-disabled builds reject the reader flags. Hosted mode remains refused
+and the powerd watcher is required. This is not a customer release option.
+
+The library opt-in exposes a BOOKS control on the root, unfiltered notebook
+Home screen when there is adequate room in the existing search bar. It does
+not change ordinary Home layout. BOOKS enters an exclusive pen-operated
+browser; NOTEBOOKS returns to the same Home state. The browser lists six
+books per page, with PREV, NEXT and REFRESH controls. Selecting a card opens
+that exact filename through ReaderMode. The reader's HOME control returns
+to the book list, not the notebook library. Each book session is closed
+and its worker joined before another can open. A cleanly closed open/render
+failure returns to the list with an error message. Display or persistence
+authority failures remain fatal rather than silently returning to Home.
+
+Discovery runs only when the Books screen is opened or explicitly refreshed.
+It enumerates immediate regular files with case-insensitive PDF, EPUB and CBZ
+extensions, skips directories and symlinks, and sorts native filenames.
+It examines at most 4096 directory entries and admits at most 512 books;
+exceeding either limit fails with a visible error instead of publishing a
+partial list. Files are not parsed, hashed or opened during discovery.
+Titles are filenames and artwork is a format-labelled placeholder, not
+embedded metadata or an extracted cover. Non-UTF-8 filenames are retained
+as native paths but rendered lossily. The directory is trusted and must not
+be replaced concurrently. This is not a recursive catalog or import tool.
+
+The browser uses the C.4C display generations, pen quarantine and exclusive
+transport ownership. It observes sleep/wake and repaints only on an awake
+generation; no notebook command runs in the nested browser/reader loop.
+Returning to Notebooks verifies display authority, restores Home and
+quarantines queued input. Discovery is bounded by entries, not wall-clock
+time, and filesystem enumeration can still block.
+
+Host regressions cover file filtering, symlink exclusion, limits, stable
+paging, framebuffer padding and the Home opt-in. Existing feature-on host
+and pinned ARM link checks compile the runtime adapter. The full
+Home-to-reader-to-Home path, real display behavior and repeated resource
+usage require device qualification. D.1B will add bounded lazy metadata and
+cover thumbnails; D.2 and D.3 remain separate navigation and reading
+preferences work. No storage migration, dependencies, packaging, or
+customer feature activation is introduced.
+
 ### Document identity ownership
 
 `Book::open_path_identified(path, known)` binds the identity while opening. The existing path
