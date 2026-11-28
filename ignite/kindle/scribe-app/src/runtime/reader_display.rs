@@ -175,7 +175,8 @@ pub(super) fn run(
                     return Presentation::Interrupted;
                 }
                 let transport = devices.ctrl.transport_mut();
-                if let Err(error) = display::compose(transport.fb.as_slice_mut(), &geo, pixels, total)
+                if let Err(error) =
+                    display::compose(transport.fb.as_slice_mut(), &geo, pixels, total)
                 {
                     return Presentation::Failed(error);
                 }
