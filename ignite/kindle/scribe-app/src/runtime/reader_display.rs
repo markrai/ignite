@@ -167,7 +167,9 @@ pub(super) fn run(
         let notice = screen
             .tick_with(start.elapsed(), |pixels, total| {
                 let before = devices.display.reader_observation();
-                if before != observed || !before.awake || !before.watcher_alive
+                if before != observed
+                    || !before.awake
+                    || !before.watcher_alive
                     || devices.stop.load(Ordering::SeqCst)
                 {
                     return Presentation::Interrupted;
@@ -176,6 +178,11 @@ pub(super) fn run(
                 if let Err(error) = display::compose(transport.fb.as_slice_mut(), &geo, pixels, total)
                 {
                     return Presentation::Failed(error);
+                }
+                if devices.display.reader_observation() != before
+                    || devices.stop.load(Ordering::SeqCst)
+                {
+                    return Presentation::Interrupted;
                 }
                 let result = transport.refresh_full();
                 let after = devices.display.reader_observation();
@@ -187,9 +194,7 @@ pub(super) fn run(
                 }
                 match result {
                     Ok((marker, 0)) => {
-                        if !visible {
-                            input_ready = false;
-                        }
+                        input_ready = false;
                         visible = true;
                         down = None;
                         println!("reader_presented page={} marker={marker}", pixels.page);
