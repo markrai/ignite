@@ -1,6 +1,7 @@
 use super::*;
 use crate::display_events::ReaderObservation;
 use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
+use crate::reader_engine::app::library::{BookList, LibraryAction};
 use crate::reader_engine::app::{ReaderMode, ReaderPaths, DEFAULT_READER_ROOT};
 use crate::reader_engine::coordinator::SavePolicy;
 use crate::reader_engine::session::PageLayout;
@@ -283,4 +284,130 @@ pub(super) fn drain_touch_after_reader(pump: &TouchPump) -> Result<(), String> {
         }
     }
     Err("reader handoff touch queue did not drain".into())
+}
+
+pub(super) fn run_library(
+    paths: &ReaderPaths,
+    devices: Devices<'_>,
+) -> Result<Option<ReaderObservation>, String> {
+    if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
+        return Err("book library requires idle disarmed ownership".into());
+    }
+    let geo = devices.ctrl.transport().geometry();
+    let mut list = BookList::new(paths);
+    let mut painted = None;
+    let mut ready = false;
+    let mut down = None;
+    loop {
+        if devices.stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let current = devices.display.reader_observation();
+        if !current.watcher_alive {
+            return Err("book library display watcher stopped".into());
+        }
+        if painted != Some(current) {
+            ready = false;
+            down = None;
+            painted = None;
+            if current.awake {
+                let transport = devices.ctrl.transport_mut();
+                list.paint(transport.fb.as_slice_mut(), &geo)?;
+                if devices.display.reader_observation() == current
+                    && !devices.stop.load(Ordering::SeqCst)
+                {
+                    let (_, collision) = transport.refresh_full()?;
+                    if devices.display.reader_observation() == current {
+                        if collision != 0 {
+                            return Err("book library refresh collision".into());
+                        }
+                        painted = Some(current);
+                    }
+                }
+            }
+        }
+        if let Some((pump, _)) = devices.touch {
+            for _ in 0..64 {
+                if pump.try_next().is_none() {
+                    break;
+                }
+            }
+        }
+        match devices.input.poll_event() {
+            Ok(SourcePoll::Event(event)) => {
+                let point = UiPoint::from_page(device_to_page(
+                    devices.calibration,
+                    event.device.x,
+                    event.device.y,
+                ));
+                let action = point.and_then(|point| list.hit(&geo, point));
+                match event.kind {
+                    StylusEventKind::Down
+                        if ready && event.tool == StylusTool::Pen && painted == Some(current) =>
+                    {
+                        down = action;
+                    }
+                    StylusEventKind::Down => down = None,
+                    StylusEventKind::Move if down != action => down = None,
+                    StylusEventKind::Up => {
+                        let hit = down.take().filter(|old| Some(*old) == action);
+                        if painted != Some(devices.display.reader_observation())
+                            || devices.stop.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        match hit {
+                            Some(LibraryAction::Notebooks) => return Ok(painted),
+                            Some(LibraryAction::Open(index)) => {
+                                let Some(book) = list.book(index) else {
+                                    continue;
+                                };
+                                let launch = Launch::for_book(paths.clone(), book.name.clone());
+                                let result = run(
+                                    launch,
+                                    Devices {
+                                        ctrl: &mut *devices.ctrl,
+                                        input: &mut *devices.input,
+                                        touch: devices.touch,
+                                        display: &mut *devices.display,
+                                        calibration: devices.calibration,
+                                        stop: devices.stop,
+                                    },
+                                )?;
+                                let Some((_, error)) = result else {
+                                    return Ok(None);
+                                };
+                                if let Some(error) = error {
+                                    eprintln!("book_open_failed detail={error}");
+                                    list.report("Book could not be opened or rendered.".into());
+                                }
+                                painted = None;
+                                ready = false;
+                            }
+                            Some(action) => {
+                                list.navigate(action, paths);
+                                painted = None;
+                                ready = false;
+                            }
+                            None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(SourcePoll::StreamGap { .. }) => {
+                down = None;
+                ready = false;
+            }
+            Ok(SourcePoll::WouldBlock) => {
+                if painted.is_some() && devices.input.tool_in_proximity() == Some(false) {
+                    ready = true;
+                }
+            }
+            Ok(SourcePoll::EndOfStream) | Err(_) => {
+                return Err("book library lost pen stream".into());
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
