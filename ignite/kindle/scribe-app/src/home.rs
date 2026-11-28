@@ -302,6 +302,8 @@ pub struct HomeState {
     pub page: usize,
     /// D1: show the SYNC button (product mode with a sync directory).
     pub sync: bool,
+    #[cfg(feature = "reader")]
+    pub books: bool,
     /// Move the viewport to the selected notebook's row at the next [`HomeState::settle`]
     /// (with folders, rows are not library indices).
     pub reveal: bool,
@@ -322,6 +324,8 @@ impl HomeState {
             selected_index: index,
             page: 0,
             sync: false,
+            #[cfg(feature = "reader")]
+            books: false,
             reveal: true,
         };
         let vp = HomeViewport::standard_paging();
@@ -416,6 +420,8 @@ pub enum HomeHit {
     Search,
     /// Clear the active title filter (main list, search active).
     ClearSearch,
+    #[cfg(feature = "reader")]
+    Books,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,6 +438,8 @@ pub struct HomeLayout {
     /// D1: hit/drawn only when `HomeState::sync`.
     pub sync_button: Rect,
     pub tools_button: Rect,
+    #[cfg(feature = "reader")]
+    pub books_button: Option<Rect>,
     /// `(library index, card rect, menu rect)` for the visible viewport page.
     pub cards: Vec<(usize, Rect, Rect)>,
     /// `(folder index, tile rect, menu rect)` for the visible viewport page.
@@ -527,6 +535,14 @@ impl HomeLayout {
             new_button.x
         }
         .saturating_sub(BAR_GAP);
+        #[cfg(feature = "reader")]
+        let books_button = (state.books
+            && !in_folder
+            && !search_active
+            && search_right.saturating_sub(search_left) >= 400)
+            .then(|| Rect::new(search_right - 200, BAR_Y, 200, BAR_H));
+        #[cfg(feature = "reader")]
+        let search_right = books_button.map_or(search_right, |r| r.x - BAR_GAP);
         let (search, clear_search) = if search_active && !in_folder {
             let clear_x = search_right.saturating_sub(CLEAR_SEARCH_W);
             let clear_search = Rect::new(clear_x, BAR_Y, CLEAR_SEARCH_W, BAR_H);
@@ -554,6 +570,8 @@ impl HomeLayout {
             new_button,
             sync_button,
             tools_button,
+            #[cfg(feature = "reader")]
+            books_button,
             cards,
             folders,
             rows_len: all.len(),
@@ -589,6 +607,10 @@ impl HomeLayout {
         }
         if self.tools_button.contains(p.x, p.y) {
             return Some(HomeHit::Tools);
+        }
+        #[cfg(feature = "reader")]
+        if self.books_button.is_some_and(|rect| rect.contains(p.x, p.y)) {
+            return Some(HomeHit::Books);
         }
         // Main list only: clear has priority over the search field. Inside a folder the
         // search rect shows the folder title (and filter hint) and is not a search opener.
@@ -1035,6 +1057,11 @@ pub fn render_home_view_with(
     if state.sync {
         c.frame(layout.sync_button, 4, BLACK);
         c.text_centered(layout.sync_button.inset(8), 8, "SYNC", BLACK);
+    }
+    #[cfg(feature = "reader")]
+    if let Some(rect) = layout.books_button {
+        c.frame(rect, 4, BLACK);
+        c.text_centered(rect.inset(8), 7, "BOOKS", BLACK);
     }
     c.fill(layout.new_button, BLACK);
     c.text_centered(layout.new_button.inset(8), 8, "+ NEW", WHITE);
