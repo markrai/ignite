@@ -27,6 +27,10 @@ pub const RELAY_RESTORE: &str = "display-restore";
 pub struct DisplayEventCounters {
     invalidations: AtomicU64,
     restores: AtomicU64,
+    #[cfg(feature = "reader")]
+    reader_state: AtomicU64,
+    #[cfg(feature = "reader")]
+    watcher_alive: AtomicBool,
 }
 
 impl DisplayEventCounters {
@@ -34,15 +38,28 @@ impl DisplayEventCounters {
     pub fn apply_line(&self, line: &str) -> bool {
         match line.trim() {
             RELAY_INVALIDATE => {
+                #[cfg(feature = "reader")]
+                self.reader_transition(false);
                 self.invalidations.fetch_add(1, Ordering::SeqCst);
                 true
             }
             RELAY_RESTORE => {
+                #[cfg(feature = "reader")]
+                self.reader_transition(true);
                 self.restores.fetch_add(1, Ordering::SeqCst);
                 true
             }
             _ => false,
         }
+    }
+
+    #[cfg(feature = "reader")]
+    fn reader_transition(&self, awake: bool) {
+        let _ = self.reader_state.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |state| Some((state & !1).wrapping_add(2) | u64::from(!awake)),
+        );
     }
 
     fn snapshot(&self) -> (u64, u64) {
@@ -67,7 +84,25 @@ pub struct DisplayEventReceiver {
     seen: (u64, u64),
 }
 
+#[cfg(feature = "reader")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReaderObservation {
+    pub generation: u64,
+    pub awake: bool,
+    pub watcher_alive: bool,
+}
+
 impl DisplayEventReceiver {
+    #[cfg(feature = "reader")]
+    pub fn reader_observation(&self) -> ReaderObservation {
+        let state = self.counters.reader_state.load(Ordering::SeqCst);
+        ReaderObservation {
+            generation: state >> 1,
+            awake: state & 1 == 0,
+            watcher_alive: self.counters.watcher_alive.load(Ordering::SeqCst),
+        }
+    }
+
     pub fn new(counters: Arc<DisplayEventCounters>) -> Self {
         let seen = counters.snapshot();
         Self { counters, seen }
@@ -172,6 +207,8 @@ pub fn spawn_powerd_watcher(counters: Arc<DisplayEventCounters>) -> bool {
         return false;
     };
     *POWERD_WATCHER.lock().unwrap() = Some(child);
+    #[cfg(feature = "reader")]
+    counters.watcher_alive.store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
@@ -179,6 +216,8 @@ pub fn spawn_powerd_watcher(counters: Arc<DisplayEventCounters>) -> bool {
                 counters.apply_line(relay);
             }
         }
+        #[cfg(feature = "reader")]
+        counters.watcher_alive.store(false, Ordering::SeqCst);
     });
     true
 }
