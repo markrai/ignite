@@ -290,3 +290,104 @@ fn failed_later_refresh_flushes_only_the_prior_confirmed_page() {
     close(&mut reopened);
     reopened.shutdown().unwrap();
 }
+
+#[test]
+fn suspend_flushes_confirmed_page_and_resume_discards_unread_intent() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    screen.action(Action::Next).unwrap();
+    screen.action(Action::Next).unwrap();
+    screen.suspend();
+    screen.action(Action::Next).unwrap();
+    spin(|| {
+        matches!(
+            screen
+                .tick(Duration::ZERO, |_, _| panic!("paint while suspended"))
+                .unwrap(),
+            Some(Notice::SaveComplete(SaveStatus::Saved(1)))
+        )
+    });
+    assert!(fixture.root.join("positions").is_dir());
+    screen.resume();
+    first_page(&mut screen);
+    screen.action(Action::Home).unwrap();
+    close(&mut screen);
+    screen.shutdown().unwrap();
+}
+
+#[test]
+fn interrupted_refresh_resumes_prior_confirmed_page() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    screen.action(Action::Next).unwrap();
+    spin(|| {
+        let mut interrupted = false;
+        screen
+            .tick_with(Duration::ZERO, |pixels, _| {
+                assert_eq!(pixels.page, 1);
+                interrupted = true;
+                Presentation::Interrupted
+            })
+            .unwrap();
+        interrupted
+    });
+    assert!(screen.suspended);
+    screen.resume();
+    first_page(&mut screen);
+    screen.action(Action::Home).unwrap();
+    close(&mut screen);
+    screen.shutdown().unwrap();
+}
+
+#[test]
+fn suspend_during_open_defers_the_first_presentation() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    screen.suspend();
+    spin(|| {
+        screen
+            .tick(Duration::ZERO, |_, _| panic!("paint while opening suspended"))
+            .unwrap();
+        screen.initial == Some(0)
+    });
+    assert!(screen.pending.is_none());
+    screen.resume();
+    first_page(&mut screen);
+    screen.action(Action::Home).unwrap();
+    close(&mut screen);
+    screen.shutdown().unwrap();
+}
+
+#[test]
+fn repeated_failed_close_saves_report_exhaustion_without_clean_handoff() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    fs::write(fixture.root.join("positions"), b"blocked").unwrap();
+    screen.action(Action::Home).unwrap();
+    for attempt in 0..3 {
+        let now = Duration::from_secs(attempt * 2);
+        spin(|| {
+            let notice = screen
+                .tick(now, |_, _| panic!("paint during close"))
+                .unwrap();
+            match notice {
+                Some(Notice::SaveFailed(_)) => {
+                    assert!(attempt < 2);
+                    true
+                }
+                Some(Notice::CloseExhausted(_)) => {
+                    assert_eq!(attempt, 2);
+                    true
+                }
+                Some(other) => panic!("unexpected notice {other:?}"),
+                None => false,
+            }
+        });
+        assert!(!screen.is_closed());
+    }
+    screen.abort().unwrap();
+    assert_eq!(fs::read(fixture.root.join("positions")).unwrap(), b"blocked");
+}
