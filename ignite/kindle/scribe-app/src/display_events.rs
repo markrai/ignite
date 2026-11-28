@@ -55,11 +55,11 @@ impl DisplayEventCounters {
 
     #[cfg(feature = "reader")]
     fn reader_transition(&self, awake: bool) {
-        let _ = self.reader_state.fetch_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |state| Some((state & !1).wrapping_add(2) | u64::from(!awake)),
-        );
+        let _ = self
+            .reader_state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                Some((state & !1).wrapping_add(2) | u64::from(!awake))
+            });
     }
 
     fn snapshot(&self) -> (u64, u64) {
