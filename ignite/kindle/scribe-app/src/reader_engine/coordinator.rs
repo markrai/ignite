@@ -219,10 +219,9 @@ impl ReaderCoordinator {
     }
 
     fn save_is_due(&self) -> bool {
-        self.save_due
-            .is_some_and(|due| {
-                self.now >= due || ((self.closing || self.flush_requested) && !self.retrying)
-            })
+        self.save_due.is_some_and(|due| {
+            self.now >= due || ((self.closing || self.flush_requested) && !self.retrying)
+        })
     }
 
     fn drive(&mut self) -> Result<(), CoordinatorError> {
