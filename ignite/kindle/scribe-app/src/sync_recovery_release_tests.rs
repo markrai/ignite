@@ -4,7 +4,7 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use kindle_platform::FbGeometry;
 use notebook_core::{new_stroke_id, Point, Stroke};
@@ -29,11 +29,15 @@ use crate::sync_outbound::{
 use crate::ui_gfx::paper_background;
 
 fn tmp(label: &str) -> PathBuf {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("scribe-rel-{label}-{n}"))
+    loop {
+        let id = uuid::Uuid::now_v7();
+        let path = std::env::temp_dir().join(format!("scribe-rel-{label}-{id}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("create test directory {}: {error}", path.display()),
+        }
+    }
 }
 
 fn geo() -> FbGeometry {
