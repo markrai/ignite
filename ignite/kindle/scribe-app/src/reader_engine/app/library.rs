@@ -64,7 +64,11 @@ pub fn discover(paths: &ReaderPaths) -> Result<Vec<BookEntry>, String> {
         let Some(format) = Format::from_path(&name) else {
             continue;
         };
-        if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
             continue;
         }
         if books.len() >= MAX_BOOKS {
@@ -72,7 +76,11 @@ pub fn discover(paths: &ReaderPaths) -> Result<Vec<BookEntry>, String> {
         }
         paths.book(&name)?;
         let title = name.to_string_lossy().into_owned();
-        books.push(BookEntry { name, title, format });
+        books.push(BookEntry {
+            name,
+            title,
+            format,
+        });
     }
     books.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(books)
