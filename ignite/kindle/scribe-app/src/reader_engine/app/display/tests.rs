@@ -416,10 +416,7 @@ fn finger_navigation_preserves_pen_targets_and_reserves_edges() {
     assert_eq!(view.gesture(tap(40, 2)), Some(Action::Home));
     assert_eq!(view.action(65, 40), None);
     assert_eq!(view.gesture(swipe(65, 40, 10, 40)), Some(Action::Next));
-    assert_eq!(
-        view.gesture(swipe(10, 40, 65, 40)),
-        Some(Action::Previous)
-    );
+    assert_eq!(view.gesture(swipe(10, 40, 65, 40)), Some(Action::Previous));
     assert_eq!(view.gesture(swipe(79, 40, 10, 40)), None);
     assert_eq!(view.gesture(swipe(65, 2, 10, 2)), None);
     assert_eq!(view.gesture(swipe(65, 40, 10, 2)), None);
