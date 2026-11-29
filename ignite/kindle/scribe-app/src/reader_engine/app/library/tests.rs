@@ -318,7 +318,13 @@ fn reading_settings_draft_is_modal_and_only_apply_changes_preferences() {
         y: controls.y + 1,
     };
     assert_eq!(
-        list.gesture(&geo, Gesture::Tap { start: font, end: font }),
+        list.gesture(
+            &geo,
+            Gesture::Tap {
+                start: font,
+                end: font
+            }
+        ),
         Some(LibraryAction::SetFont(FontSize::ExtraLarge))
     );
     list.navigate(LibraryAction::SetFont(FontSize::ExtraLarge), &fixture.paths);
