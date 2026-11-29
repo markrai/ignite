@@ -119,9 +119,8 @@ impl ReaderTouch {
 
     fn idle_for_repaint(&self, touch: Option<&(TouchPump, TouchMapping)>) -> bool {
         self.ended
-            || touch.is_none_or(|(pump, _)| {
-                pump.backlog() == 0 && pump.contacts_clear() != Some(false)
-            })
+            || touch
+                .is_none_or(|(pump, _)| pump.backlog() == 0 && pump.contacts_clear() != Some(false))
     }
 
     fn pen_quiet(&self, input: &InputPump) -> bool {
