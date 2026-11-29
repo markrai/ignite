@@ -221,3 +221,61 @@ fn thumbnail_composition_centers_gray_pixels_without_touching_padding() {
     assert_eq!(&fb[next..next + 2], &[200, 255]);
     assert_eq!(fb[offset - 1], 0x5a);
 }
+
+#[test]
+fn finger_selection_uses_exact_card_and_swipes_page_only_inside_content() {
+    let fixture = Fixture::new();
+    for index in 0..8 {
+        fixture.add(&format!("{index}.pdf"));
+    }
+    let mut list = BookList::new(&fixture.paths);
+    let geo = geometry();
+    let layout = Layout::new(&geo).unwrap();
+    let row = layout.row(0);
+    let p = UiPoint {
+        x: row.x + 20,
+        y: row.y + 20,
+    };
+    assert_eq!(
+        list.gesture(&geo, Gesture::Tap { start: p, end: p }),
+        Some(LibraryAction::Open(0))
+    );
+    let second = UiPoint {
+        x: p.x,
+        y: layout.row(1).y + 20,
+    };
+    assert_eq!(
+        list.gesture(&geo, Gesture::Tap { start: p, end: second }),
+        None
+    );
+    let start = UiPoint {
+        x: geo.xres * 3 / 4,
+        y: p.y,
+    };
+    let end = UiPoint {
+        x: geo.xres / 4,
+        y: p.y,
+    };
+    let next = Gesture::Swipe { start, end };
+    let previous = Gesture::Swipe {
+        start: end,
+        end: start,
+    };
+    assert_eq!(list.gesture(&geo, previous), None);
+    assert_eq!(list.gesture(&geo, next), Some(LibraryAction::Next));
+    list.navigate(LibraryAction::Next, &fixture.paths);
+    assert_eq!(list.gesture(&geo, next), None);
+    assert_eq!(list.gesture(&geo, previous), Some(LibraryAction::Previous));
+    assert_eq!(
+        list.gesture(&geo, Gesture::Tap { start: p, end: p }),
+        Some(LibraryAction::Open(6))
+    );
+    let header = UiPoint {
+        x: start.x,
+        y: layout.title.y,
+    };
+    assert_eq!(
+        list.gesture(&geo, Gesture::Swipe { start: header, end }),
+        None
+    );
+}
