@@ -104,7 +104,12 @@ fn cache_refuses_symlink_directory_and_slots() {
     let fixture = Fixture::new();
     let outside = fixture._files.0.join("outside");
     fs::create_dir(&outside).unwrap();
-    let cache = fixture.paths.books().parent().unwrap().join("preview-cache-v1");
+    let cache = fixture
+        .paths
+        .books()
+        .parent()
+        .unwrap()
+        .join("preview-cache-v1");
     std::os::unix::fs::symlink(&outside, &cache).unwrap();
     assert!(fixture.paths.preview_cache().is_err());
     fs::remove_file(&cache).unwrap();
@@ -155,7 +160,10 @@ fn worker_is_single_flight_and_bad_books_do_not_poison_it() {
 
 #[test]
 fn metadata_is_sanitized_and_bounded() {
-    assert_eq!(clean_text(" \nBook\tTitle ".into()).as_deref(), Some("Book Title"));
+    assert_eq!(
+        clean_text(" \nBook\tTitle ".into()).as_deref(),
+        Some("Book Title")
+    );
     assert!(clean_text("\n\t ".into()).is_none());
     assert_eq!(clean_text("x".repeat(1000)).unwrap().len(), MAX_TEXT_CHARS);
 }
