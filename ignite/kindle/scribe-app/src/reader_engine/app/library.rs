@@ -297,9 +297,9 @@ impl BookList {
     pub fn hit(&self, geo: &FbGeometry, p: UiPoint) -> Option<LibraryAction> {
         let layout = self.layout(geo).ok()?;
         if self.draft.is_some() {
-            return settings_controls(&layout).into_iter().find_map(|(rect, action, _)| {
-                rect.contains(p.x, p.y).then_some(action)
-            });
+            return settings_controls(&layout)
+                .into_iter()
+                .find_map(|(rect, action, _)| rect.contains(p.x, p.y).then_some(action));
         }
         for (rect, action) in [
             (layout.back, LibraryAction::Notebooks),
@@ -433,10 +433,20 @@ fn paint_settings(
         if selected {
             canvas.fill(rect.inset(3), BLACK);
         }
-        canvas.text_centered(rect.inset(5), scale, label, if selected { WHITE } else { BLACK });
+        canvas.text_centered(
+            rect.inset(5),
+            scale,
+            label,
+            if selected { WHITE } else { BLACK },
+        );
     }
     if error {
-        canvas.text_centered(layout.message, scale, "Settings not saved or unreadable", BLACK);
+        canvas.text_centered(
+            layout.message,
+            scale,
+            "Settings not saved or unreadable",
+            BLACK,
+        );
     }
 }
 
