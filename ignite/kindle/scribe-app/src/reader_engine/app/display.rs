@@ -2,11 +2,12 @@ use std::time::Duration;
 
 use kindle_platform::FbGeometry;
 
+use super::gesture::Gesture;
 use super::{ModeError, ModeState, ReaderMode};
 use crate::reader_engine::coordinator::{CoordinatorError, Event};
 use crate::reader_engine::session::SaveStatus;
 use crate::reader_engine::worker::{PagePixels, PageRequestId};
-use crate::ui_gfx::{Canvas, Rect, BLACK, WHITE};
+use crate::ui_gfx::{Canvas, Rect, BLACK, GRAY, WHITE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -30,12 +31,55 @@ impl Viewport {
         Ok(Self {
             width: geo.xres,
             height: geo.yres,
-            bar: (geo.yres / 8).min(100),
+            bar: (geo.yres / 8).min(130),
         })
     }
 
     pub fn render_box(self) -> (u32, u32) {
         (self.width, self.height - self.bar)
+    }
+
+    pub fn gesture(self, gesture: Gesture) -> Option<Action> {
+        let content =
+            |p: crate::ui_gfx::UiPoint| p.x < self.width && p.y >= self.bar && p.y < self.height;
+        let tap = |p: crate::ui_gfx::UiPoint| {
+            if let Some(action) = self.action(p.x, p.y) {
+                return Some(action);
+            }
+            if !content(p) {
+                return None;
+            }
+            if p.x < self.width / 3 {
+                Some(Action::Previous)
+            } else if p.x >= self.width - self.width / 3 {
+                Some(Action::Next)
+            } else {
+                None
+            }
+        };
+        match gesture {
+            Gesture::Tap { start, end } => {
+                let action = tap(start)?;
+                (tap(end) == Some(action)).then_some(action)
+            }
+            Gesture::Swipe { start, end } => {
+                let edge = self.width * 8 / 100;
+                if !content(start)
+                    || !content(end)
+                    || start.x < edge
+                    || start.x >= self.width - edge
+                {
+                    return None;
+                }
+                if end.x < start.x {
+                    Some(Action::Next)
+                } else if end.x > start.x {
+                    Some(Action::Previous)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn action(self, x: u32, y: u32) -> Option<Action> {
@@ -79,15 +123,22 @@ pub fn compose(
         let mut canvas = Canvas::new(fb, geo)?;
         canvas.fill_all(WHITE);
         let third = width / 3;
-        let scale = (view.bar / 14).clamp(1, 6);
-        canvas.text_centered(Rect::new(0, 0, third, view.bar), scale, "PREV", BLACK);
-        let label = format!("HOME {}/{}", page.page + 1, total);
+        let scale = (view.bar / 14).clamp(1, 8);
+        let previous_ink = if page.page == 0 { GRAY } else { BLACK };
+        let next_ink = if page.page + 1 == total { GRAY } else { BLACK };
+        canvas.text_centered(
+            Rect::new(0, 0, third, view.bar),
+            scale,
+            "PREV",
+            previous_ink,
+        );
+        let label = format!("BACK {}/{}", page.page + 1, total);
         canvas.text_centered(Rect::new(third, 0, third, view.bar), scale, &label, BLACK);
         canvas.text_centered(
             Rect::new(third * 2, 0, width - third * 2, view.bar),
             scale,
             "NEXT",
-            BLACK,
+            next_ink,
         );
     }
     let x = geo.xoffset + (width - page.width) / 2;
