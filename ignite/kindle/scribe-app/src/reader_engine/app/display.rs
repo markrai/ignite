@@ -40,9 +40,8 @@ impl Viewport {
     }
 
     pub fn gesture(self, gesture: Gesture) -> Option<Action> {
-        let content = |p: crate::ui_gfx::UiPoint| {
-            p.x < self.width && p.y >= self.bar && p.y < self.height
-        };
+        let content =
+            |p: crate::ui_gfx::UiPoint| p.x < self.width && p.y >= self.bar && p.y < self.height;
         let tap = |p: crate::ui_gfx::UiPoint| {
             if let Some(action) = self.action(p.x, p.y) {
                 return Some(action);
@@ -65,7 +64,10 @@ impl Viewport {
             }
             Gesture::Swipe { start, end } => {
                 let edge = self.width * 8 / 100;
-                if !content(start) || !content(end) || start.x < edge || start.x >= self.width - edge
+                if !content(start)
+                    || !content(end)
+                    || start.x < edge
+                    || start.x >= self.width - edge
                 {
                     return None;
                 }
