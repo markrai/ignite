@@ -73,8 +73,16 @@ fn extract(path: &Path) -> Result<Preview, ReaderError> {
     if book.doc.needs_password()? {
         return Err(ReaderError("book requires a password".into()));
     }
-    let title = book.doc.metadata(MetadataName::Title).ok().and_then(clean_text);
-    let author = book.doc.metadata(MetadataName::Author).ok().and_then(clean_text);
+    let title = book
+        .doc
+        .metadata(MetadataName::Title)
+        .ok()
+        .and_then(clean_text);
+    let author = book
+        .doc
+        .metadata(MetadataName::Author)
+        .ok()
+        .and_then(clean_text);
     let thumbnail = (|| {
         if book.is_reflowable()? {
             book.layout(550.0, 720.0, 12.0)?;
@@ -101,7 +109,11 @@ struct Record {
     preview: Preview,
 }
 
-fn cache_location(paths: &ReaderPaths, path: &Path, identity: &FileIdentity) -> Option<(PathBuf, String)> {
+fn cache_location(
+    paths: &ReaderPaths,
+    path: &Path,
+    identity: &FileIdentity,
+) -> Option<(PathBuf, String)> {
     let stamp = identity.stamp().filter(|stamp| stamp_is_settled(*stamp))?;
     let cache = paths.preview_cache().ok()?;
     let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
@@ -152,7 +164,10 @@ fn store_cache(path: &Path, key: String, preview: &Preview) -> std::io::Result<(
         }
     }
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&pending)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending)?;
         file.write_all(&bytes)?;
         drop(file);
         fs::rename(&pending, path)
@@ -268,7 +283,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.sender.take();
+        drop(self.sender.take());
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
