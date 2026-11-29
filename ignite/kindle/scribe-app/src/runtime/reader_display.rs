@@ -124,6 +124,12 @@ impl ReaderTouch {
             })
     }
 
+    fn pen_quiet(&self, input: &InputPump) -> bool {
+        input.tool_in_proximity() == Some(false)
+            && input.backlog() == 0
+            && self.last_pen.elapsed() >= Duration::from_millis(crate::touch::STYLUS_QUIET_MS)
+    }
+
     fn poll(
         &mut self,
         touch: Option<&(TouchPump, TouchMapping)>,
@@ -139,10 +145,7 @@ impl ReaderTouch {
             self.proximity = proximity;
             self.note_pen();
         }
-        let blocked = !visible
-            || proximity != Some(false)
-            || input.backlog() != 0
-            || self.last_pen.elapsed() < Duration::from_millis(crate::touch::STYLUS_QUIET_MS);
+        let blocked = !visible || !self.pen_quiet(input);
         if blocked {
             self.tracker.poison_active();
         }
@@ -289,6 +292,7 @@ pub(super) fn run(
             .and_then(|gesture| view.gesture(gesture))
         {
             if devices.display.reader_observation() == observed
+                && finger.pen_quiet(devices.input)
                 && !devices.stop.load(Ordering::SeqCst)
             {
                 screen
@@ -553,7 +557,7 @@ pub(super) fn run_library(
             && pending.is_none()
             && !devices.stop.load(Ordering::SeqCst);
         let gesture = finger.poll(devices.touch, devices.input, touch_allowed);
-        if selected.is_none() {
+        if selected.is_none() && finger.pen_quiet(devices.input) {
             selected = gesture.and_then(|gesture| list.gesture(&geo, gesture));
         }
         if painted == Some(devices.display.reader_observation())
