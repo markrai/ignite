@@ -475,7 +475,7 @@ fn timeout_does_not_remint_or_advance_prefix() {
     assert_eq!(mid.ops[0].operation_id, intent.ops[0].operation_id);
     assert_eq!(mid.ops[0].client_seq, intent.ops[0].client_seq);
     assert_eq!(mid.ops[0].envelope, intent.ops[0].envelope);
-    assert!(mid.accepted_prefix <= 0 || mid.halt_reason.is_some() || mid.submit_attempted);
+    assert!(mid.accepted_prefix == 0 || mid.halt_reason.is_some() || mid.submit_attempted);
 }
 
 #[test]
