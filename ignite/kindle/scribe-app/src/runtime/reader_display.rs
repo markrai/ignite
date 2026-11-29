@@ -156,6 +156,8 @@ impl ReaderTouch {
                     let ms = at.saturating_duration_since(self.clock).as_millis() as u64;
                     let blocked = blocked
                         || stale
+                        || at.saturating_duration_since(self.last_pen)
+                            < Duration::from_millis(crate::touch::STYLUS_QUIET_MS)
                         || input.tool_in_proximity() != Some(false)
                         || input.backlog() != 0;
                     if let Some(gesture) = self.tracker.frame(&frame, mapping, ms, blocked) {
@@ -406,6 +408,7 @@ pub(super) fn run_library(
     }
     let geo = devices.ctrl.transport().geometry();
     let mut list = BookList::new(paths);
+    let mut finger = ReaderTouch::new(geo.xres, devices.touch);
     let mut previews = PreviewWorker::start(paths.clone()).ok();
     let mut preview_dirty = false;
     let mut last_paint = Instant::now();
@@ -476,6 +479,7 @@ pub(super) fn run_library(
             && down.is_none()
             && devices.input.backlog() == 0
             && devices.input.tool_in_proximity() == Some(false)
+            && finger.idle_for_repaint(devices.touch)
             && last_paint.elapsed() >= Duration::from_millis(750);
         if painted != Some(current) || refresh_previews {
             ready = false;
@@ -488,6 +492,7 @@ pub(super) fn run_library(
                     && !devices.stop.load(Ordering::SeqCst)
                 {
                     let (_, collision) = transport.refresh_full()?;
+                    finger.reset(devices.touch);
                     if devices.display.reader_observation() == current {
                         if collision != 0 {
                             return Err("book library refresh collision".into());
@@ -499,15 +504,10 @@ pub(super) fn run_library(
                 }
             }
         }
-        if let Some((pump, _)) = devices.touch {
-            for _ in 0..64 {
-                if pump.try_next().is_none() {
-                    break;
-                }
-            }
-        }
+        let mut selected = None;
         match devices.input.poll_event() {
             Ok(SourcePoll::Event(event)) => {
+                finger.note_pen();
                 let point = UiPoint::from_page(device_to_page(
                     devices.calibration,
                     event.device.x,
@@ -529,24 +529,13 @@ pub(super) fn run_library(
                         {
                             continue;
                         }
-                        match hit {
-                            Some(action @ (LibraryAction::Notebooks | LibraryAction::Open(_))) => {
-                                pending = Some(action);
-                            }
-                            Some(action) => {
-                                pending = None;
-                                list.navigate(action, paths);
-                                preview_dirty = false;
-                                painted = None;
-                                ready = false;
-                            }
-                            None => {}
-                        }
+                        selected = hit;
                     }
                     _ => {}
                 }
             }
             Ok(SourcePoll::StreamGap { .. }) => {
+                finger.note_pen();
                 down = None;
                 ready = false;
             }
@@ -557,6 +546,32 @@ pub(super) fn run_library(
             }
             Ok(SourcePoll::EndOfStream) | Err(_) => {
                 return Err("book library lost pen stream".into());
+            }
+        }
+        let touch_allowed = painted == Some(current)
+            && current.awake
+            && pending.is_none()
+            && !devices.stop.load(Ordering::SeqCst);
+        let gesture = finger.poll(devices.touch, devices.input, touch_allowed);
+        if selected.is_none() {
+            selected = gesture.and_then(|gesture| list.gesture(&geo, gesture));
+        }
+        if painted == Some(devices.display.reader_observation())
+            && !devices.stop.load(Ordering::SeqCst)
+        {
+            match selected {
+                Some(action @ (LibraryAction::Notebooks | LibraryAction::Open(_))) => {
+                    pending = Some(action);
+                }
+                Some(action) => {
+                    pending = None;
+                    list.navigate(action, paths);
+                    preview_dirty = false;
+                    painted = None;
+                    ready = false;
+                    finger.reset(devices.touch);
+                }
+                None => {}
             }
         }
         if pending.is_none() && painted == Some(current) && current.awake {
