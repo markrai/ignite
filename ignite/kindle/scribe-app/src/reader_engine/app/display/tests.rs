@@ -429,3 +429,13 @@ fn finger_navigation_preserves_pen_targets_and_reserves_edges() {
         None
     );
 }
+
+#[test]
+fn margin_view_bounds_shrink_without_changing_navigation_zones() {
+    let geo = geometry();
+    let view = Viewport::new(&geo).unwrap();
+    let wide = view.with_margins(Margins::Wide);
+    assert_eq!(wide.render_box(), (68, 72));
+    assert_eq!(wide.action(65, 2), view.action(65, 2));
+    assert_eq!(wide.action(40, 2), Some(Action::Home));
+}
