@@ -245,7 +245,13 @@ fn finger_selection_uses_exact_card_and_swipes_page_only_inside_content() {
         y: layout.row(1).y + 20,
     };
     assert_eq!(
-        list.gesture(&geo, Gesture::Tap { start: p, end: second }),
+        list.gesture(
+            &geo,
+            Gesture::Tap {
+                start: p,
+                end: second
+            }
+        ),
         None
     );
     let start = UiPoint {
