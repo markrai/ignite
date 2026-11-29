@@ -5,18 +5,27 @@ use crate::reader_engine::app::gesture::{Gesture, Tracker};
 use crate::reader_engine::app::library::{
     preview::Worker as PreviewWorker, BookList, LibraryAction,
 };
+use crate::reader_engine::app::preferences::{self, ReadingPreferences};
 use crate::reader_engine::app::{ReaderMode, ReaderPaths, DEFAULT_READER_ROOT};
 use crate::reader_engine::coordinator::SavePolicy;
-use crate::reader_engine::session::PageLayout;
 
 pub(super) struct Launch {
     paths: ReaderPaths,
     book: PathBuf,
+    preferences: Option<ReadingPreferences>,
 }
 
 impl Launch {
-    pub(super) fn for_book(paths: ReaderPaths, book: PathBuf) -> Self {
-        Self { paths, book }
+    pub(super) fn for_book(
+        paths: ReaderPaths,
+        book: PathBuf,
+        preferences: ReadingPreferences,
+    ) -> Self {
+        Self {
+            paths,
+            book,
+            preferences: Some(preferences),
+        }
     }
 
     pub(super) fn parse(
@@ -66,7 +75,14 @@ impl Launch {
         let paths = ReaderPaths::new(&root, protected)?;
         if let Some(book) = book {
             paths.book(&book)?;
-            Ok((Some(Self { paths, book }), None))
+            Ok((
+                Some(Self {
+                    paths,
+                    book,
+                    preferences: None,
+                }),
+                None,
+            ))
         } else {
             Ok((None, Some(paths)))
         }
@@ -187,12 +203,17 @@ pub(super) fn run(
         return Err("reader display requires idle disarmed ownership".into());
     }
     let geo = devices.ctrl.transport().geometry();
-    let view = Viewport::new(&geo)?;
-    let layout = PageLayout {
-        width: 550.0,
-        height: 720.0,
-        em: 12.0,
-    };
+    let preferences = launch
+        .preferences
+        .unwrap_or_else(|| {
+            preferences::load(&launch.paths).unwrap_or_else(|error| {
+                eprintln!("reading_preferences_load_failed detail={error}");
+                ReadingPreferences::default()
+            })
+        })
+        .for_book(&launch.book);
+    let view = Viewport::new(&geo)?.with_margins(preferences.margins);
+    let layout = preferences.layout();
     let mut mode = ReaderMode::start(launch.paths, SavePolicy::default())
         .map_err(|error| error.to_string())?;
     mode.enter(&launch.book, layout)
@@ -312,7 +333,7 @@ pub(super) fn run(
                 }
                 let transport = devices.ctrl.transport_mut();
                 if let Err(error) =
-                    display::compose(transport.fb.as_slice_mut(), &geo, pixels, total)
+                    display::compose_with_view(transport.fb.as_slice_mut(), &geo, pixels, total, view)
                 {
                     return Presentation::Failed(error);
                 }
@@ -450,7 +471,8 @@ pub(super) fn run_library(
                         let Some(book) = list.book(index) else {
                             continue;
                         };
-                        let launch = Launch::for_book(paths.clone(), book.name.clone());
+                        let launch =
+                            Launch::for_book(paths.clone(), book.name.clone(), list.preferences());
                         let result = run(
                             launch,
                             Devices {
