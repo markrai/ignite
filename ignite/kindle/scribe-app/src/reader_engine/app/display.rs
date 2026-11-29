@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use kindle_platform::FbGeometry;
 
+use super::gesture::Gesture;
 use super::{ModeError, ModeState, ReaderMode};
 use crate::reader_engine::coordinator::{CoordinatorError, Event};
 use crate::reader_engine::session::SaveStatus;
@@ -36,6 +37,47 @@ impl Viewport {
 
     pub fn render_box(self) -> (u32, u32) {
         (self.width, self.height - self.bar)
+    }
+
+    pub fn gesture(self, gesture: Gesture) -> Option<Action> {
+        let content = |p: crate::ui_gfx::UiPoint| {
+            p.x < self.width && p.y >= self.bar && p.y < self.height
+        };
+        let tap = |p: crate::ui_gfx::UiPoint| {
+            if let Some(action) = self.action(p.x, p.y) {
+                return Some(action);
+            }
+            if !content(p) {
+                return None;
+            }
+            if p.x < self.width / 3 {
+                Some(Action::Previous)
+            } else if p.x >= self.width - self.width / 3 {
+                Some(Action::Next)
+            } else {
+                None
+            }
+        };
+        match gesture {
+            Gesture::Tap { start, end } => {
+                let action = tap(start)?;
+                (tap(end) == Some(action)).then_some(action)
+            }
+            Gesture::Swipe { start, end } => {
+                let edge = self.width * 8 / 100;
+                if !content(start) || !content(end) || start.x < edge || start.x >= self.width - edge
+                {
+                    return None;
+                }
+                if end.x < start.x {
+                    Some(Action::Next)
+                } else if end.x > start.x {
+                    Some(Action::Previous)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn action(self, x: u32, y: u32) -> Option<Action> {
