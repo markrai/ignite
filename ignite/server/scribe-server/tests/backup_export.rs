@@ -114,7 +114,7 @@ fn download_path(id: &str) -> String {
     format!("{EXPORTS}/{id}/download")
 }
 
-/// Start an export and wait until it is no longer preparing; returns its final summary.
+/// Start an export and wait for its terminal summary and generation-slot release.
 fn prepared(srv: &Srv, h: &H) -> Value {
     let r = start_export(srv, h);
     assert_eq!(r.status, 202, "{}", r.body);
@@ -124,7 +124,7 @@ fn prepared(srv: &Srv, h: &H) -> Value {
     let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         last = status(srv, &id, h).body;
-        if last["state"] != "preparing" {
+        if last["state"] != "preparing" && !srv.running().plane.exports.generating() {
             return last;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -617,8 +617,8 @@ fn one_generation_at_a_time_and_per_admin_and_total_caps() {
 
     *exports.hooks.generation_gate.lock().unwrap() = None;
     resume.send(()).unwrap();
-    eventually("A is ready", || {
-        status(&srv, &id_a, &ha).body["state"] == "ready"
+    eventually("A is ready and generation has finished", || {
+        status(&srv, &id_a, &ha).body["state"] == "ready" && !exports.generating()
     });
     assert!(!exports.generating());
 
