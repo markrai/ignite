@@ -230,6 +230,7 @@ impl ReaderMode {
 #[cfg(unix)]
 pub mod diagnostic;
 pub mod display;
+pub mod gesture;
 pub mod library;
 
 #[cfg(test)]
