@@ -285,3 +285,82 @@ fn finger_selection_uses_exact_card_and_swipes_page_only_inside_content() {
         None
     );
 }
+
+#[test]
+fn reading_settings_draft_is_modal_and_only_apply_changes_preferences() {
+    let fixture = Fixture::new();
+    fixture.add("book.epub");
+    let mut list = BookList::new(&fixture.paths);
+    let geo = geometry();
+    let layout = Layout::new(&geo).unwrap();
+    let point = UiPoint {
+        x: layout.title.x + 1,
+        y: layout.title.y + 1,
+    };
+    assert_eq!(list.hit(&geo, point), Some(LibraryAction::ReadingSettings));
+    list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
+    assert!(list.next_preview().is_none());
+    for (rect, action, _) in settings_controls(&layout) {
+        assert_eq!(
+            list.hit(
+                &geo,
+                UiPoint {
+                    x: rect.x + 1,
+                    y: rect.y + 1,
+                }
+            ),
+            Some(action)
+        );
+    }
+    let controls = layout.row(1);
+    let font = UiPoint {
+        x: controls.x + controls.w * 3 / 4 + 1,
+        y: controls.y + 1,
+    };
+    assert_eq!(
+        list.gesture(
+            &geo,
+            Gesture::Tap {
+                start: font,
+                end: font
+            }
+        ),
+        Some(LibraryAction::SetFont(FontSize::ExtraLarge))
+    );
+    list.navigate(LibraryAction::SetFont(FontSize::ExtraLarge), &fixture.paths);
+    list.navigate(LibraryAction::SetMargins(Margins::Wide), &fixture.paths);
+    assert_eq!(list.preferences(), ReadingPreferences::default());
+    list.navigate(LibraryAction::CancelSettings, &fixture.paths);
+    assert!(list.draft.is_none());
+    assert!(!fixture.paths.preferences_path().unwrap().exists());
+
+    list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
+    list.navigate(LibraryAction::SetFont(FontSize::Large), &fixture.paths);
+    list.navigate(LibraryAction::SetMargins(Margins::Medium), &fixture.paths);
+    list.navigate(LibraryAction::ApplySettings, &fixture.paths);
+    let saved = ReadingPreferences {
+        font: FontSize::Large,
+        margins: Margins::Medium,
+    };
+    assert_eq!(list.preferences(), saved);
+    assert_eq!(BookList::new(&fixture.paths).preferences(), saved);
+    assert!(list.draft.is_none());
+    assert_eq!(list.book(0).unwrap().name, PathBuf::from("book.epub"));
+}
+
+#[test]
+fn failed_settings_apply_keeps_active_value_and_draft() {
+    let fixture = Fixture::new();
+    let mut list = BookList::new(&fixture.paths);
+    let path = fixture.paths.preferences_path().unwrap();
+    fs::create_dir(&path).unwrap();
+    list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
+    list.navigate(LibraryAction::SetFont(FontSize::Large), &fixture.paths);
+    list.navigate(LibraryAction::ApplySettings, &fixture.paths);
+    assert_eq!(list.preferences(), ReadingPreferences::default());
+    assert_eq!(list.draft.unwrap().font, FontSize::Large);
+    assert!(list.preference_error);
+    assert!(path.is_dir());
+    list.navigate(LibraryAction::ResetSettings, &fixture.paths);
+    assert_eq!(list.draft, Some(ReadingPreferences::default()));
+}

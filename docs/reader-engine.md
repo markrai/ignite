@@ -853,6 +853,60 @@ tests remain required. D.3 covers typography and reading preferences;
 E covers real-device gesture traces, latency, sleep/wake and resource
 qualification.
 
+### Reading preferences and EPUB typography (D.3)
+
+The experimental Books library exposes Aa SETTINGS in its center header.
+The settings screen is a modal catalog state, operated by the same pen
+and single-finger tap gates as the library. It offers four EPUB font
+sizes (Small 10 pt, Normal 12 pt, Large 16 pt and XL 20 pt) and three
+outer margin presets (Default, Medium and Wide). Selected values are
+highlighted. Reset restores the draft defaults, Cancel discards the
+draft, and Apply commits both values. An unsuccessful write keeps the
+prior active settings and leaves the draft open with an error. Catalog
+swipes and new background preview requests are disabled in this screen.
+
+Preferences are library-wide and local to the reader root. They are
+loaded only when entering Books or opening the direct-book diagnostic,
+never by the ordinary notebook startup path. Missing records use
+defaults. Unreadable, malformed, oversized, or unknown-version records
+are not rewritten on read: the library uses defaults and reports an
+error, while the diagnostic logs the failure. Explicit Apply may
+replace an invalid regular record but refuses unsafe file types and
+symlinks. The versioned reading-preferences-v1.json record is capped
+at 1024 bytes on read. A separate regular staging file is written,
+synced and renamed over the committed file. This is atomic replacement
+under the trusted single-owner filesystem contract, not a qualified
+power-loss durability guarantee (the directory is not fsynced).
+Preference writes happen synchronously on Apply, not during rendering.
+
+The default EPUB layout remains 550 x 720 pt at 12 pt. Medium/Wide
+add respectively 4%/8% inset per edge to the page rendering box and
+reduce the layout dimensions proportionally so the font scale does
+not intentionally shrink with the margins. These are extra outer
+margins; publisher CSS and the native layout engine still determine
+internal spacing. PDF and CBZ retain their existing rendering settings;
+the preference gate uses the validated book filename extension. The
+reader bar, hit targets, page acknowledgment and fixed-layout positions
+are unchanged. Thumbnail generation retains its independent fixed layout.
+
+To change typography while reading, use Back to close the reader, enter
+Aa SETTINGS in Books, Apply, and reopen the book. This deliberately
+uses the existing save/close barrier and the content-anchor restore
+path, not a live mutation of a document with outstanding renders.
+A changed layout can change page numbers. Exact or relocated anchors
+are restored according to the existing location policy; unresolved
+fallbacks remain protected and must not overwrite the saved position.
+The preference file contains no page number or reading identity.
+
+Host tests exercise defaults, bounded validation, round trips, symlink
+refusal, staging failure, modal hit targets, draft cancel/apply/reset,
+render-box bounds and saved EPUB anchor preservation across presets.
+No physical memory, visual readability or gesture qualification is
+claimed. Font family overrides, publisher CSS overrides, line spacing,
+per-book settings and live in-reader typography are not included in
+this conservative first preferences slice. Phase E qualifies the
+feature-enabled Kindle runtime before customer activation.
+
 ### Document identity ownership
 
 `Book::open_path_identified(path, known)` binds the identity while opening. The existing path

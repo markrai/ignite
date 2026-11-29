@@ -43,6 +43,12 @@ impl ReaderPaths {
         &self.books
     }
 
+    pub fn preferences_path(&self) -> Result<PathBuf, String> {
+        let parent = self.books.parent().ok_or("missing reader root")?;
+        let root = checked_directory(parent, false)?;
+        Ok(root.join("reading-preferences-v1.json"))
+    }
+
     pub fn preview_cache(&self) -> Result<PathBuf, String> {
         let parent = self.books.parent().ok_or("missing reader root")?;
         let cache = parent.join("preview-cache-v1");
@@ -232,6 +238,7 @@ pub mod diagnostic;
 pub mod display;
 pub mod gesture;
 pub mod library;
+pub mod preferences;
 
 #[cfg(test)]
 mod tests;

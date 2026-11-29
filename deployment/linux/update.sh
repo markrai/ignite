@@ -107,7 +107,10 @@ INTERRUPTED=""
 cleanup() {
   local rc=$?
   trap '' INT TERM HUP
-  [ -n "$PAUSE_PID" ] && kill "$PAUSE_PID" 2>/dev/null
+  if [ -n "$PAUSE_PID" ]; then
+    kill "$PAUSE_PID" 2>/dev/null || true
+    wait "$PAUSE_PID" 2>/dev/null || true
+  fi
   [ -n "$WORK" ] && rm -rf -- "$WORK"
   if [ "$INSTALL_RAN" = 0 ]; then
     if [ -n "$BACKUP" ] && [ "$BACKUP_DONE" = 0 ]; then
@@ -278,9 +281,9 @@ make_backup() {
       && (cd "$BACKUP" && sha256sum state.tar.gz software.tar.gz >SHA256SUMS)
   ) || return 1
   if [ -n "$BACKUP_PAUSE" ]; then
-    : >"$BACKUP_PAUSE"
-    sleep 60 &
+    sleep 60 9>&- &
     PAUSE_PID=$!
+    : >"$BACKUP_PAUSE"
     wait "$PAUSE_PID" || true
     PAUSE_PID=""
   fi

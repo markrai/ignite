@@ -241,8 +241,17 @@ for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, signal
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$UPDATE" --root="$R" --yes \
     </dev/null >"$BASE/int-$sig.out" 2>"$BASE/int-$sig.err" &
   pid=$!
-  for _ in $(seq 100); do [ -e "$BASE/paused" ] && break; sleep 0.1; done
-  [ -e "$BASE/paused" ] || fail "$sig: the backup never paused"
+  for _ in $(seq 100); do
+    [ -e "$BASE/paused" ] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [ ! -e "$BASE/paused" ]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    set +e; wait "$pid"; RC=$?; set -e
+    cat "$BASE/int-$sig.out" "$BASE/int-$sig.err" >&2
+    fail "$sig: the backup never paused (updater rc=$RC)"
+  fi
   kill -s "$sig" "$pid"
   set +e; wait "$pid"; RC=$?; set -e
   case "$sig" in INT) want=130 ;; TERM) want=143 ;; HUP) want=129 ;; esac

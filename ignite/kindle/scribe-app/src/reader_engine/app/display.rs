@@ -3,6 +3,7 @@ use std::time::Duration;
 use kindle_platform::FbGeometry;
 
 use super::gesture::Gesture;
+use super::preferences::Margins;
 use super::{ModeError, ModeState, ReaderMode};
 use crate::reader_engine::coordinator::{CoordinatorError, Event};
 use crate::reader_engine::session::SaveStatus;
@@ -21,6 +22,7 @@ pub struct Viewport {
     width: u32,
     height: u32,
     bar: u32,
+    margins: Margins,
 }
 
 impl Viewport {
@@ -32,11 +34,22 @@ impl Viewport {
             width: geo.xres,
             height: geo.yres,
             bar: (geo.yres / 8).min(130),
+            margins: Margins::Default,
         })
     }
 
+    pub fn with_margins(mut self, margins: Margins) -> Self {
+        self.margins = margins;
+        self
+    }
+
     pub fn render_box(self) -> (u32, u32) {
-        (self.width, self.height - self.bar)
+        let height = self.height - self.bar;
+        let percent = self.margins.percent();
+        (
+            self.width - 2 * (self.width / 100 * percent + self.width % 100 * percent / 100),
+            height - 2 * (height / 100 * percent + height % 100 * percent / 100),
+        )
     }
 
     pub fn gesture(self, gesture: Gesture) -> Option<Action> {
@@ -102,7 +115,19 @@ pub fn compose(
     page: &PagePixels,
     total: u32,
 ) -> Result<(), String> {
-    let view = Viewport::new(geo)?;
+    compose_with_view(fb, geo, page, total, Viewport::new(geo)?)
+}
+
+pub fn compose_with_view(
+    fb: &mut [u8],
+    geo: &FbGeometry,
+    page: &PagePixels,
+    total: u32,
+    view: Viewport,
+) -> Result<(), String> {
+    if view.width != geo.xres || view.height != geo.yres {
+        return Err("reader viewport does not match framebuffer".into());
+    }
     let (width, height) = view.render_box();
     let expected = (page.width as usize)
         .checked_mul(page.height as usize)
@@ -122,7 +147,7 @@ pub fn compose(
     {
         let mut canvas = Canvas::new(fb, geo)?;
         canvas.fill_all(WHITE);
-        let third = width / 3;
+        let third = view.width / 3;
         let scale = (view.bar / 14).clamp(1, 8);
         let previous_ink = if page.page == 0 { GRAY } else { BLACK };
         let next_ink = if page.page + 1 == total { GRAY } else { BLACK };
@@ -135,14 +160,14 @@ pub fn compose(
         let label = format!("BACK {}/{}", page.page + 1, total);
         canvas.text_centered(Rect::new(third, 0, third, view.bar), scale, &label, BLACK);
         canvas.text_centered(
-            Rect::new(third * 2, 0, width - third * 2, view.bar),
+            Rect::new(third * 2, 0, view.width - third * 2, view.bar),
             scale,
             "NEXT",
             next_ink,
         );
     }
-    let x = geo.xoffset + (width - page.width) / 2;
-    let y = geo.yoffset + view.bar + (height - page.height) / 2;
+    let x = geo.xoffset + (view.width - page.width) / 2;
+    let y = geo.yoffset + view.bar + (view.height - view.bar - page.height) / 2;
     for (row, pixels) in page.pixels.chunks_exact(page.width as usize).enumerate() {
         let start = (y as usize + row) * geo.line_length as usize + x as usize;
         fb[start..start + pixels.len()].copy_from_slice(pixels);
