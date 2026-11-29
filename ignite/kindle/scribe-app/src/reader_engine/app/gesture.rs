@@ -43,11 +43,7 @@ impl Tracker {
     }
 
     pub fn reset(&mut self, all_up: bool) {
-        self.state = if all_up {
-            State::Idle
-        } else {
-            State::Poisoned
-        };
+        self.state = if all_up { State::Idle } else { State::Poisoned };
     }
 
     pub fn poison_active(&mut self) {
@@ -128,7 +124,9 @@ impl Tracker {
         let State::Tracking(contact) = &mut self.state else {
             return None;
         };
-        if contact.slot != current.slot || contact.id != current.tracking_id || now_ms < contact.since
+        if contact.slot != current.slot
+            || contact.id != current.tracking_id
+            || now_ms < contact.since
         {
             self.state = State::Poisoned;
             return None;
