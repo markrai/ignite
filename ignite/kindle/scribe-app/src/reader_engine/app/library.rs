@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use kindle_platform::FbGeometry;
 
+use super::gesture::Gesture;
 use super::ReaderPaths;
 use crate::ui_gfx::{Canvas, Rect, UiPoint, BLACK, GRAY, WHITE};
 
@@ -202,6 +203,39 @@ impl BookList {
 
     fn layout(&self, geo: &FbGeometry) -> Result<Layout, String> {
         Layout::new(geo)
+    }
+
+    pub fn gesture(&self, geo: &FbGeometry, gesture: Gesture) -> Option<LibraryAction> {
+        match gesture {
+            Gesture::Tap { start, end } => {
+                let action = self.hit(geo, start)?;
+                (self.hit(geo, end) == Some(action)).then_some(action)
+            }
+            Gesture::Swipe { start, end } => {
+                let layout = self.layout(geo).ok()?;
+                let bounds = Rect::new(
+                    layout.margin,
+                    layout.row_top,
+                    layout.width,
+                    layout.row_height * ROWS as u32,
+                );
+                let edge = geo.xres * 8 / 100;
+                if !bounds.contains(start.x, start.y)
+                    || !bounds.contains(end.x, end.y)
+                    || start.x < edge
+                    || start.x >= geo.xres - edge
+                {
+                    return None;
+                }
+                if end.x < start.x && self.page + 1 < self.pages() {
+                    Some(LibraryAction::Next)
+                } else if end.x > start.x && self.page > 0 {
+                    Some(LibraryAction::Previous)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn hit(&self, geo: &FbGeometry, p: UiPoint) -> Option<LibraryAction> {
