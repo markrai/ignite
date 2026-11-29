@@ -129,11 +129,12 @@ pub struct TouchPump {
     max_backlog: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     produced_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     consumed_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    contact_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl TouchPump {
     pub fn start(mut src: LinuxEvdevTouch) -> Self {
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
         use std::sync::Arc;
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -141,6 +142,8 @@ impl TouchPump {
         let max_backlog = Arc::new(AtomicUsize::new(0));
         let produced_seq = Arc::new(AtomicU64::new(0));
         let consumed_seq = Arc::new(AtomicU64::new(0));
+        let contact_state = Arc::new(AtomicU8::new(0));
+        let contact_t = Arc::clone(&contact_state);
         let stop_t = Arc::clone(&stop);
         let backlog_t = Arc::clone(&backlog);
         let max_t = Arc::clone(&max_backlog);
@@ -153,6 +156,14 @@ impl TouchPump {
                     }
                     Ok(item) => {
                         let end = item == TouchPoll::EndOfStream;
+                        contact_t.store(
+                            match &item {
+                                TouchPoll::Frame(frame) if frame.contacts.is_empty() => 1,
+                                TouchPoll::Frame(_) => 2,
+                                _ => 0,
+                            },
+                            Ordering::SeqCst,
+                        );
                         let n = backlog_t.fetch_add(1, Ordering::SeqCst) + 1;
                         max_t.fetch_max(n, Ordering::SeqCst);
                         produced_t.fetch_add(1, Ordering::SeqCst);
@@ -161,6 +172,7 @@ impl TouchPump {
                         }
                     }
                     Err(_) => {
+                        contact_t.store(0, Ordering::SeqCst);
                         let n = backlog_t.fetch_add(1, Ordering::SeqCst) + 1;
                         max_t.fetch_max(n, Ordering::SeqCst);
                         produced_t.fetch_add(1, Ordering::SeqCst);
@@ -178,6 +190,15 @@ impl TouchPump {
             max_backlog,
             produced_seq,
             consumed_seq,
+            contact_state,
+        }
+    }
+
+    pub fn contacts_clear(&self) -> Option<bool> {
+        match self.contact_state.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
         }
     }
 
