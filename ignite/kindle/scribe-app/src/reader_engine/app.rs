@@ -8,7 +8,7 @@ use super::worker::{DisplayToken, PageRequestId};
 
 pub const DEFAULT_READER_ROOT: &str = "/mnt/us/ignite-reader";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ReaderPaths {
     books: PathBuf,
     positions: PathBuf,
@@ -37,6 +37,10 @@ impl ReaderPaths {
             return Err("reader book must be a single filename".into());
         }
         Ok(self.books.join(leaf))
+    }
+
+    pub fn books(&self) -> &Path {
+        &self.books
     }
 
     pub fn positions(&self) -> &Path {
@@ -214,6 +218,7 @@ impl ReaderMode {
 #[cfg(unix)]
 pub mod diagnostic;
 pub mod display;
+pub mod library;
 
 #[cfg(test)]
 mod tests;

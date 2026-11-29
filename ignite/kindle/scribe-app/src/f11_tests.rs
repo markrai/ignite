@@ -286,6 +286,8 @@ mod tests {
                 selected_index: total + 5,
                 page: 99,
                 sync: false,
+                #[cfg(feature = "reader")]
+                books: false,
                 reveal: false,
             };
             stale.normalize(total, vp);

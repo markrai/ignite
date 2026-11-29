@@ -1018,6 +1018,8 @@ pub struct RuntimeConfig {
     pub device_dir: Option<PathBuf>,
     #[cfg(feature = "reader")]
     reader_launch: Option<reader_display::Launch>,
+    #[cfg(feature = "reader")]
+    reader_library: Option<crate::reader_engine::app::ReaderPaths>,
 }
 
 /// Load `texts.jsonl` + `links.jsonl` and derive the overlay from that same texts vec.
@@ -3898,6 +3900,8 @@ fn execute_ui_command(
 ) -> Result<(), String> {
     match cmd {
         UiCommand::None => Ok(()),
+        #[cfg(feature = "reader")]
+        UiCommand::OpenBooks => Err("Books requires the runtime display owner".into()),
         UiCommand::Redraw(Redraw::Full) => present_ui(x, ctrl, None),
         UiCommand::Redraw(Redraw::Region(r)) => present_ui(x, ctrl, Some(r)),
         UiCommand::OpenTools => {
@@ -4552,7 +4556,7 @@ pub fn run_page_session(
     } else {
         println!("display_events=none (first-contact fail-safe only)");
         #[cfg(feature = "reader")]
-        if cfg.reader_launch.is_some() {
+        if cfg.reader_launch.is_some() || cfg.reader_library.is_some() {
             return abort_after_loading("reader display requires powerd monitoring");
         }
     }
@@ -4727,6 +4731,10 @@ pub fn run_page_session(
     let launch_cards = home_cards(&library);
     crate::launch_clock::mark("home_cards_end");
     let mut ui = UiState::launch_home(active_notebook_index(&library), launch_cards.len());
+    #[cfg(feature = "reader")]
+    {
+        ui.home.books = cfg.reader_library.is_some();
+    }
     let prefs_path = prefs::preferences_path(cfg.sync_dir.as_deref(), cfg.device_dir.as_deref());
     ui.side_button = prefs::load_side_button(&prefs_path);
     if product_sync {
@@ -4827,9 +4835,12 @@ pub fn run_page_session(
             },
         );
         let result = result.and_then(|authority| {
-            let Some(authority) = authority else {
+            let Some((authority, book_error)) = authority else {
                 return Ok(false);
             };
+            if let Some(error) = book_error {
+                return Err(error);
+            }
             if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
                 return Err("reader handoff lost display ownership".into());
             }
@@ -5034,6 +5045,77 @@ pub fn run_page_session(
         // disarmed (never mid-stroke, never while stylus mode is armed).
         if structure_eligible {
             if let Some(cmd) = pending_ui.take() {
+                #[cfg(feature = "reader")]
+                if cmd == UiCommand::OpenBooks {
+                    if let Some(paths) = cfg.reader_library.as_ref() {
+                        if ui.view != AppView::Home
+                            || ui.modal_open()
+                            || import_run.is_some()
+                            || paper_change_run.is_some()
+                            || paper_gate_job.is_some()
+                            || update_check.is_some()
+                            || download_job.is_some()
+                        {
+                            continue;
+                        }
+                        touch_arb.cancel();
+                        let result = reader_display::run_library(
+                            paths,
+                            reader_display::Devices {
+                                ctrl: &mut ctrl,
+                                input: &mut src,
+                                touch: touch.as_ref(),
+                                display: &mut display_rx,
+                                calibration: &cal,
+                                stop: &stop,
+                            },
+                        );
+                        let result = result.and_then(|authority| {
+                            let Some(authority) = authority else {
+                                return Ok(false);
+                            };
+                            if display_rx.reader_observation() != authority
+                                || stop.load(Ordering::SeqCst)
+                            {
+                                return Err("Books handoff lost display ownership".into());
+                            }
+                            present_ui(&mut ui_exec!(), &mut ctrl, None)?;
+                            reader_display::drain_after_reader(&mut src)?;
+                            if let Some((pump, _)) = touch.as_ref() {
+                                reader_display::drain_touch_after_reader(pump)?;
+                            }
+                            touch_arb.cancel();
+                            router.on_stream_gap();
+                            let _ = display_rx.take();
+                            if display_rx.reader_observation() != authority
+                                || stop.load(Ordering::SeqCst)
+                            {
+                                return Err("Books handoff lost display ownership".into());
+                            }
+                            Ok(true)
+                        });
+                        match result {
+                            Ok(true) => {
+                                router.display_presented();
+                                continue;
+                            }
+                            Ok(false) => {
+                                let (code, safe, disarm_fail) = finish_shutdown(&mut ctrl, true);
+                                shutdown_safe = safe;
+                                stylus_mode_disarm_failed = disarm_fail;
+                                break code;
+                            }
+                            Err(error) => {
+                                eprintln!("book_library_failed detail={error}");
+                                let (_, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
+                                shutdown_safe = safe;
+                                stylus_mode_disarm_failed = disarm_fail;
+                                break 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let label = format!("{cmd:?}");
                 if cmd != UiCommand::Undo {
                     lasso.clear();
@@ -6544,7 +6626,7 @@ pub fn default_config(
         .find(|w| w[0] == "--device-dir")
         .map(|w| PathBuf::from(&w[1]));
     #[cfg(feature = "reader")]
-    let reader_launch = {
+    let (reader_launch, reader_library) = {
         let mut protected = vec![
             data_dir.as_path(),
             Path::new(crate::store::DEFAULT_DATA_DIR),
@@ -6572,5 +6654,7 @@ pub fn default_config(
         device_dir,
         #[cfg(feature = "reader")]
         reader_launch,
+        #[cfg(feature = "reader")]
+        reader_library,
     })
 }
