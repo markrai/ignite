@@ -88,10 +88,7 @@ fn visible_rows_map_to_exact_entries_and_refresh_clamps_page() {
     let geo = geometry();
     let layout = Layout::new(&geo).unwrap();
     let row = layout.row(0);
-    let point = UiPoint {
-        x: row.x,
-        y: row.y,
-    };
+    let point = UiPoint { x: row.x, y: row.y };
     assert_eq!(list.hit(&geo, point), Some(LibraryAction::Open(0)));
     list.navigate(LibraryAction::Next, &fixture.paths);
     assert_eq!(list.hit(&geo, point), Some(LibraryAction::Open(6)));
