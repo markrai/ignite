@@ -43,6 +43,18 @@ impl ReaderPaths {
         &self.books
     }
 
+    pub fn preview_cache(&self) -> Result<PathBuf, String> {
+        let parent = self.books.parent().ok_or("missing reader root")?;
+        let cache = parent.join("preview-cache-v1");
+        checked_directory(&cache, true)?;
+        match fs::create_dir(&cache) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        checked_directory(&cache, false)
+    }
+
     pub fn positions(&self) -> &Path {
         &self.positions
     }
