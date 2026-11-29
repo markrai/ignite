@@ -266,15 +266,15 @@ impl BookList {
                 .and_then(|preview| preview.title.as_deref())
                 .unwrap_or(&book.title);
             let author = preview.and_then(|preview| preview.author.as_deref());
-            if let Some(author) = author {
-                let half = text.h / 2;
-                let title_rect = Rect::new(text.x, text.y, text.w, half);
-                let author_rect = Rect::new(text.x, text.y + half, text.w, text.h - half);
-                canvas.text_centered(title_rect, scale, title, BLACK);
-                canvas.text_centered(author_rect, (scale / 2).max(1), author, GRAY);
-            } else {
-                canvas.text_centered(text, scale, title, BLACK);
-            }
+            let meta = author.map_or_else(
+                || book.format.label().to_owned(),
+                |author| format!("{author} | {}", book.format.label()),
+            );
+            let half = text.h / 2;
+            let title_rect = Rect::new(text.x, text.y, text.w, half);
+            let meta_rect = Rect::new(text.x, text.y + half, text.w, text.h - half);
+            canvas.text_centered(title_rect, scale, title, BLACK);
+            canvas.text_centered(meta_rect, (scale / 2).max(1), &meta, GRAY);
         }
         let message = self.message.as_deref().unwrap_or(if self.books.is_empty() {
             "No PDF, EPUB or CBZ books found."
@@ -304,7 +304,7 @@ fn paint_thumbnail(canvas: &mut Canvas<'_>, rect: Rect, thumb: &Thumbnail) {
             let source_y = y * thumb.height / height;
             let source_x = x * thumb.width / width;
             let index = (source_y * thumb.width + source_x) as usize;
-            canvas.fill(Rect::new(left + x, top + y, 1, 1), thumb.pixels[index]);
+            canvas.put(left + x, top + y, thumb.pixels[index]);
         }
     }
 }
