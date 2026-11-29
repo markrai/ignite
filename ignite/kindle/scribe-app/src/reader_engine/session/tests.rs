@@ -440,3 +440,37 @@ fn dropping_session_does_not_autosave() {
     let reopened = fixture.open(NARROW);
     assert_eq!(reopened.status(), &OpenStatus::New);
 }
+
+#[test]
+fn user_typography_presets_reopen_same_saved_content_anchor() {
+    use crate::reader_engine::app::preferences::{FontSize, Margins, ReadingPreferences};
+    let fixture = Fixture::new("book.epub", &epub_fixture("Typography"));
+    let original = ReadingPreferences {
+        font: FontSize::ExtraLarge,
+        margins: Margins::Wide,
+    };
+    let mut session = fixture.open(original.layout());
+    assert!(session.page_count() > 4);
+    let page = session.page_count() / 2;
+    session.navigate_to(page).unwrap();
+    fixture.confirm(&mut session);
+    assert_eq!(session.save_displayed().unwrap(), SaveStatus::Saved(1));
+    let identity = session.book.identity().unwrap();
+    let saved = fixture.store().load(&identity).unwrap().unwrap();
+    let original_count = session.page_count();
+    drop(session);
+
+    let next = ReadingPreferences {
+        font: FontSize::Small,
+        margins: Margins::Default,
+    };
+    let mut session = fixture.open(next.layout());
+    assert!(session.page_count() < original_count);
+    match session.status() {
+        OpenStatus::Saved(Restore::Exact { position, .. }) => assert_eq!(position, &saved),
+        other => panic!("expected exact EPUB restoration: {other:?}"),
+    }
+    fixture.confirm(&mut session);
+    assert_eq!(session.save_displayed().unwrap(), SaveStatus::Unchanged);
+    assert_eq!(fixture.store().load(&identity).unwrap(), Some(saved));
+}
