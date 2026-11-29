@@ -609,7 +609,10 @@ impl HomeLayout {
             return Some(HomeHit::Tools);
         }
         #[cfg(feature = "reader")]
-        if self.books_button.is_some_and(|rect| rect.contains(p.x, p.y)) {
+        if self
+            .books_button
+            .is_some_and(|rect| rect.contains(p.x, p.y))
+        {
             return Some(HomeHit::Books);
         }
         // Main list only: clear has priority over the search field. Inside a folder the
