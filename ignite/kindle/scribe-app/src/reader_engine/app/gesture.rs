@@ -1,6 +1,6 @@
 use kindle_platform::TouchFrame;
 
-use crate::touch::{TouchMapping, TAP_MAX_MS, TAP_MAX_TRAVEL_PX, SWIPE_MAX_MS};
+use crate::touch::{TouchMapping, SWIPE_MAX_MS, TAP_MAX_MS, TAP_MAX_TRAVEL_PX};
 use crate::ui_gfx::UiPoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,8 @@ impl Tracker {
         }
     }
 
-    pub fn idle(&self) -> bool {
+    #[cfg(test)]
+    fn idle(&self) -> bool {
         matches!(self.state, State::Idle)
     }
 
