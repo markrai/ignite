@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use kindle_platform::FbGeometry;
 
 use super::gesture::Gesture;
+use super::preferences::{self, FontSize, Margins, ReadingPreferences};
 use super::ReaderPaths;
 use crate::ui_gfx::{Canvas, Rect, UiPoint, BLACK, GRAY, WHITE};
 
@@ -97,6 +98,12 @@ pub enum LibraryAction {
     Previous,
     Next,
     Open(usize),
+    ReadingSettings,
+    SetFont(FontSize),
+    SetMargins(Margins),
+    ResetSettings,
+    ApplySettings,
+    CancelSettings,
 }
 
 pub struct BookList {
@@ -106,10 +113,14 @@ pub struct BookList {
     generation: u64,
     previews: [Option<Preview>; ROWS],
     attempted: [bool; ROWS],
+    preferences: ReadingPreferences,
+    draft: Option<ReadingPreferences>,
+    preference_error: bool,
 }
 
 impl BookList {
     pub fn new(paths: &ReaderPaths) -> Self {
+        let loaded = preferences::load(paths);
         let mut list = Self {
             books: Vec::new(),
             page: 0,
@@ -117,8 +128,14 @@ impl BookList {
             generation: 0,
             previews: std::array::from_fn(|_| None),
             attempted: [false; ROWS],
+            preferences: loaded.as_ref().copied().unwrap_or_default(),
+            draft: None,
+            preference_error: loaded.is_err(),
         };
         list.refresh(paths);
+        if list.preference_error {
+            list.report("Reading settings could not be loaded; using defaults.".into());
+        }
         list
     }
 
@@ -144,6 +161,9 @@ impl BookList {
     }
 
     pub fn next_preview(&mut self) -> Option<Request> {
+        if self.draft.is_some() {
+            return None;
+        }
         for row in 0..ROWS {
             let index = self.page * ROWS + row;
             let book = self.books.get(index)?;
@@ -173,7 +193,11 @@ impl BookList {
             return false;
         }
         self.previews[row] = response.preview;
-        self.previews[row].is_some()
+        self.draft.is_none() && self.previews[row].is_some()
+    }
+
+    pub fn preferences(&self) -> ReadingPreferences {
+        self.preferences
     }
 
     pub fn book(&self, index: usize) -> Option<&BookEntry> {
@@ -189,6 +213,35 @@ impl BookList {
     }
 
     pub fn navigate(&mut self, action: LibraryAction, paths: &ReaderPaths) {
+        if let Some(draft) = self.draft.as_mut() {
+            match action {
+                LibraryAction::SetFont(font) => draft.font = font,
+                LibraryAction::SetMargins(margins) => draft.margins = margins,
+                LibraryAction::ResetSettings => *draft = ReadingPreferences::default(),
+                LibraryAction::CancelSettings => self.draft = None,
+                LibraryAction::ApplySettings => {
+                    let next = *draft;
+                    match preferences::save(paths, next) {
+                        Ok(()) => {
+                            self.preferences = next;
+                            self.preference_error = false;
+                            self.message = None;
+                            self.draft = None;
+                        }
+                        Err(error) => {
+                            eprintln!("reading_preferences_save_failed detail={error}");
+                            self.preference_error = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if action == LibraryAction::ReadingSettings {
+            self.draft = Some(self.preferences);
+            return;
+        }
         let old_page = self.page;
         match action {
             LibraryAction::Refresh => self.refresh(paths),
@@ -212,6 +265,9 @@ impl BookList {
                 (self.hit(geo, end) == Some(action)).then_some(action)
             }
             Gesture::Swipe { start, end } => {
+                if self.draft.is_some() {
+                    return None;
+                }
                 let layout = self.layout(geo).ok()?;
                 let bounds = Rect::new(
                     layout.margin,
@@ -240,8 +296,14 @@ impl BookList {
 
     pub fn hit(&self, geo: &FbGeometry, p: UiPoint) -> Option<LibraryAction> {
         let layout = self.layout(geo).ok()?;
+        if self.draft.is_some() {
+            return settings_controls(&layout).into_iter().find_map(|(rect, action, _)| {
+                rect.contains(p.x, p.y).then_some(action)
+            });
+        }
         for (rect, action) in [
             (layout.back, LibraryAction::Notebooks),
+            (layout.title, LibraryAction::ReadingSettings),
             (layout.refresh, LibraryAction::Refresh),
             (layout.previous, LibraryAction::Previous),
             (layout.next, LibraryAction::Next),
@@ -264,6 +326,10 @@ impl BookList {
         let mut canvas = Canvas::new(fb, geo)?;
         canvas.fill_all(WHITE);
         let scale = layout.unit.max(1);
+        if let Some(draft) = self.draft {
+            paint_settings(&mut canvas, &layout, draft, self.preference_error);
+            return Ok(());
+        }
         for (rect, label) in [
             (layout.back, "NOTEBOOKS"),
             (layout.refresh, "REFRESH"),
@@ -273,7 +339,8 @@ impl BookList {
             canvas.frame(rect, 2, BLACK);
             canvas.text_centered(rect.inset(4), scale, label, BLACK);
         }
-        canvas.text_centered(layout.title, scale, "BOOKS", BLACK);
+        canvas.frame(layout.title, 2, BLACK);
+        canvas.text_centered(layout.title.inset(4), scale, "Aa SETTINGS", BLACK);
         let pager = format!("{}/{}", self.page + 1, self.pages());
         canvas.text_centered(layout.pager, scale, &pager, BLACK);
         for row in 0..ROWS {
@@ -317,6 +384,59 @@ impl BookList {
         });
         canvas.text_centered(layout.message, scale, message, BLACK);
         Ok(())
+    }
+}
+
+fn settings_controls(layout: &Layout) -> Vec<(Rect, LibraryAction, &'static str)> {
+    let mut controls = vec![
+        (layout.back, LibraryAction::CancelSettings, "CANCEL"),
+        (layout.refresh, LibraryAction::ApplySettings, "APPLY"),
+        (layout.pager, LibraryAction::ResetSettings, "RESET"),
+    ];
+    for (row, count) in [(1, FontSize::ALL.len()), (3, Margins::ALL.len())] {
+        let band = layout.row(row);
+        let width = band.w / count as u32;
+        for index in 0..count {
+            let rect = Rect::new(band.x + index as u32 * width, band.y, width, band.h);
+            let (action, label) = if row == 1 {
+                let font = FontSize::ALL[index];
+                (LibraryAction::SetFont(font), font.label())
+            } else {
+                let margins = Margins::ALL[index];
+                (LibraryAction::SetMargins(margins), margins.label())
+            };
+            controls.push((rect, action, label));
+        }
+    }
+    controls
+}
+
+fn paint_settings(
+    canvas: &mut Canvas<'_>,
+    layout: &Layout,
+    draft: ReadingPreferences,
+    error: bool,
+) {
+    let scale = layout.unit;
+    canvas.text_centered(layout.title, scale, "READING", BLACK);
+    canvas.text_centered(layout.row(0), scale, "EPUB FONT SIZE", BLACK);
+    canvas.text_centered(layout.row(2), scale, "EPUB MARGINS", BLACK);
+    canvas.text_centered(layout.row(4), scale, "Applies when a book opens", BLACK);
+    canvas.text_centered(layout.row(5), scale, "PDF and CBZ unchanged", GRAY);
+    for (rect, action, label) in settings_controls(layout) {
+        let selected = match action {
+            LibraryAction::SetFont(font) => draft.font == font,
+            LibraryAction::SetMargins(margins) => draft.margins == margins,
+            _ => false,
+        };
+        canvas.frame(rect, 2, BLACK);
+        if selected {
+            canvas.fill(rect.inset(3), BLACK);
+        }
+        canvas.text_centered(rect.inset(5), scale, label, if selected { WHITE } else { BLACK });
+    }
+    if error {
+        canvas.text_centered(layout.message, scale, "Settings not saved or unreadable", BLACK);
     }
 }
 
