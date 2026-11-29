@@ -1,7 +1,7 @@
 use super::*;
 use crate::display_events::ReaderObservation;
 use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
-use crate::reader_engine::app::library::{BookList, LibraryAction};
+use crate::reader_engine::app::library::{preview::Worker as PreviewWorker, BookList, LibraryAction};
 use crate::reader_engine::app::{ReaderMode, ReaderPaths, DEFAULT_READER_ROOT};
 use crate::reader_engine::coordinator::SavePolicy;
 use crate::reader_engine::session::PageLayout;
@@ -295,6 +295,10 @@ pub(super) fn run_library(
     }
     let geo = devices.ctrl.transport().geometry();
     let mut list = BookList::new(paths);
+    let mut previews = PreviewWorker::start(paths.clone()).ok();
+    let mut preview_dirty = false;
+    let mut last_paint = Instant::now();
+    let mut pending = None;
     let mut painted = None;
     let mut ready = false;
     let mut down = None;
@@ -306,7 +310,60 @@ pub(super) fn run_library(
         if !current.watcher_alive {
             return Err("book library display watcher stopped".into());
         }
-        if painted != Some(current) {
+        if let Some(worker) = previews.as_mut() {
+            match worker.poll() {
+                Ok(Some(response)) => preview_dirty |= list.apply_preview(response),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("book_preview_worker_failed detail={error}");
+                    previews = None;
+                }
+            }
+        }
+        let preview_idle = previews.as_ref().is_none_or(|worker| !worker.busy());
+        if pending.is_some() && preview_idle {
+            let action = pending.take().unwrap();
+            if painted == Some(current) && current.awake {
+                match action {
+                    LibraryAction::Notebooks => return Ok(painted),
+                    LibraryAction::Open(index) => {
+                        let Some(book) = list.book(index) else {
+                            continue;
+                        };
+                        let launch = Launch::for_book(paths.clone(), book.name.clone());
+                        let result = run(
+                            launch,
+                            Devices {
+                                ctrl: &mut *devices.ctrl,
+                                input: &mut *devices.input,
+                                touch: devices.touch,
+                                display: &mut *devices.display,
+                                calibration: devices.calibration,
+                                stop: devices.stop,
+                            },
+                        )?;
+                        let Some((_, error)) = result else {
+                            return Ok(None);
+                        };
+                        list.refresh(paths);
+                        if let Some(error) = error {
+                            eprintln!("book_open_failed detail={error}");
+                            list.report("Book could not be opened or rendered.".into());
+                        }
+                        painted = None;
+                        ready = false;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let refresh_previews = preview_dirty
+            && pending.is_none()
+            && down.is_none()
+            && devices.input.backlog() == 0
+            && devices.input.tool_in_proximity() == Some(false)
+            && last_paint.elapsed() >= Duration::from_millis(750);
+        if painted != Some(current) || refresh_previews {
             ready = false;
             down = None;
             painted = None;
@@ -322,6 +379,8 @@ pub(super) fn run_library(
                             return Err("book library refresh collision".into());
                         }
                         painted = Some(current);
+                        preview_dirty = false;
+                        last_paint = Instant::now();
                     }
                 }
             }
@@ -357,35 +416,13 @@ pub(super) fn run_library(
                             continue;
                         }
                         match hit {
-                            Some(LibraryAction::Notebooks) => return Ok(painted),
-                            Some(LibraryAction::Open(index)) => {
-                                let Some(book) = list.book(index) else {
-                                    continue;
-                                };
-                                let launch = Launch::for_book(paths.clone(), book.name.clone());
-                                let result = run(
-                                    launch,
-                                    Devices {
-                                        ctrl: &mut *devices.ctrl,
-                                        input: &mut *devices.input,
-                                        touch: devices.touch,
-                                        display: &mut *devices.display,
-                                        calibration: devices.calibration,
-                                        stop: devices.stop,
-                                    },
-                                )?;
-                                let Some((_, error)) = result else {
-                                    return Ok(None);
-                                };
-                                if let Some(error) = error {
-                                    eprintln!("book_open_failed detail={error}");
-                                    list.report("Book could not be opened or rendered.".into());
-                                }
-                                painted = None;
-                                ready = false;
+                            Some(action @ (LibraryAction::Notebooks | LibraryAction::Open(_))) => {
+                                pending = Some(action);
                             }
                             Some(action) => {
+                                pending = None;
                                 list.navigate(action, paths);
+                                preview_dirty = false;
                                 painted = None;
                                 ready = false;
                             }
@@ -406,6 +443,16 @@ pub(super) fn run_library(
             }
             Ok(SourcePoll::EndOfStream) | Err(_) => {
                 return Err("book library lost pen stream".into());
+            }
+        }
+        if pending.is_none() && painted == Some(current) && current.awake {
+            if let Some(worker) = previews.as_mut().filter(|worker| !worker.busy()) {
+                if let Some(request) = list.next_preview() {
+                    if let Err(error) = worker.submit(request) {
+                        eprintln!("book_preview_submit_failed detail={error}");
+                        previews = None;
+                    }
+                }
             }
         }
         thread::sleep(Duration::from_millis(2));
