@@ -159,3 +159,26 @@ fn metadata_is_sanitized_and_bounded() {
     assert!(clean_text("\n\t ".into()).is_none());
     assert_eq!(clean_text("x".repeat(1000)).unwrap().len(), MAX_TEXT_CHARS);
 }
+
+#[cfg(unix)]
+#[test]
+fn cache_slot_is_stable_but_replacement_changes_the_key() {
+    let fixture = Fixture::new();
+    let path = fixture.write("book.pdf", &rectangle_pdf());
+    let mut before = file_identity(&path).unwrap();
+    before.ctime = 0;
+    before.ctime_nsec = 0;
+    let (slot, key) = cache_location(&fixture.paths, &path, &before).unwrap();
+    store_cache(&slot, key.clone(), &sample()).unwrap();
+    let replacement = fixture.write("replacement.pdf", &rectangle_pdf());
+    fs::rename(replacement, &path).unwrap();
+    let mut after = file_identity(&path).unwrap();
+    after.ctime = 0;
+    after.ctime_nsec = 0;
+    let (new_slot, new_key) = cache_location(&fixture.paths, &path, &after).unwrap();
+    assert_eq!(slot, new_slot);
+    assert_ne!(key, new_key);
+    assert!(load_cache(&new_slot, &new_key).is_none());
+    fs::remove_file(&path).unwrap();
+    assert!(preview(&fixture.paths, Path::new("book.pdf")).is_err());
+}
