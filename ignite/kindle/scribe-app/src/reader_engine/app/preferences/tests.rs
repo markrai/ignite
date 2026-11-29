@@ -84,7 +84,8 @@ fn malformed_unknown_and_oversized_records_are_not_rewritten_on_read() {
         b"bad".as_slice(),
         br#"{"version":2,"preferences":{"font":"normal","margins":"default"}}"#.as_slice(),
         br#"{"version":1,"preferences":{"font":"huge","margins":"default"}}"#.as_slice(),
-        br#"{"version":1,"preferences":{"font":"normal","margins":"default","extra":1}}"#.as_slice(),
+        br#"{"version":1,"preferences":{"font":"normal","margins":"default","extra":1}}"#
+            .as_slice(),
     ] {
         fs::write(&path, bytes).unwrap();
         assert!(load(&fixture.paths).is_err());
