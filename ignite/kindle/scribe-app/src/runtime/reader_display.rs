@@ -332,9 +332,13 @@ pub(super) fn run(
                     return Presentation::Interrupted;
                 }
                 let transport = devices.ctrl.transport_mut();
-                if let Err(error) =
-                    display::compose_with_view(transport.fb.as_slice_mut(), &geo, pixels, total, view)
-                {
+                if let Err(error) = display::compose_with_view(
+                    transport.fb.as_slice_mut(),
+                    &geo,
+                    pixels,
+                    total,
+                    view,
+                ) {
                     return Presentation::Failed(error);
                 }
                 if devices.display.reader_observation() != before
