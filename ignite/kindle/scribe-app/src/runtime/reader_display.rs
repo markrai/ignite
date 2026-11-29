@@ -1,7 +1,9 @@
 use super::*;
 use crate::display_events::ReaderObservation;
 use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
-use crate::reader_engine::app::library::{preview::Worker as PreviewWorker, BookList, LibraryAction};
+use crate::reader_engine::app::library::{
+    preview::Worker as PreviewWorker, BookList, LibraryAction,
+};
 use crate::reader_engine::app::{ReaderMode, ReaderPaths, DEFAULT_READER_ROOT};
 use crate::reader_engine::coordinator::SavePolicy;
 use crate::reader_engine::session::PageLayout;
