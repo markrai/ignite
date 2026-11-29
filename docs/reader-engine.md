@@ -654,8 +654,8 @@ The pen gate requires a drained queue and observed out-of-proximity state
 after a page refresh or stream gap before accepting new taps. Returning to
 Home additionally requires the pen to leave proximity within two seconds,
 discards queued touch events, cancels the touch arbiter, and verifies the
-same awake generation and watcher across the handoff. Touch input remains
-disabled in the reader.
+same awake generation and watcher across the handoff. Touch input was disabled at this stage; D.2 below adds reader-specific
+finger navigation.
 
 Shutdown continues to prefer a durable close. Three failed save replies
 during a requested close exhaust the developer-mode retry policy. The
@@ -712,7 +712,7 @@ embedded metadata or an extracted cover. Non-UTF-8 filenames are retained
 as native paths but rendered lossily. The directory is trusted and must not
 be replaced concurrently. This is not a recursive catalog or import tool.
 
-The browser uses the C.4C display generations, pen quarantine and exclusive
+The D.1A browser uses the C.4C display generations, pen quarantine and exclusive
 transport ownership. It observes sleep/wake and repaints only on an awake
 generation; no notebook command runs in the nested browser/reader loop.
 Returning to Notebooks verifies display authority, restores Home and
@@ -786,6 +786,72 @@ remain unqualified. Host regressions exercise actual PDF/EPUB/CBZ extraction,
 cache validation and replacement, symlink refusal, worker admission and
 failure isolation, stale generation handling, and grayscale thumbnail
 composition. D.2 and D.3 remain the navigation and typography phases.
+
+### Reader controls and single-finger navigation (D.2)
+
+The experimental reader retains the existing pen-operated top bar and
+adds finger navigation through the same ReaderScreen actions. The bar is
+up to 130 panel pixels high, with PREV, BACK plus the current/total page
+count, and NEXT. Previous and next labels are gray at their respective
+document boundaries. BACK returns to Books (or Home for the direct-book
+diagnostic). Pen taps remain confined to the bar.
+
+In the reader:
+
+- Finger tap in the left third of page content goes to the previous page;
+  the right third goes to the next page. The middle third is inert.
+- A leftward horizontal swipe in page content advances one page; a
+  rightward swipe goes back one page.
+- Finger taps on the top bar use its existing controls. A tap must
+  begin and end in the same action zone.
+- Swipes must begin and end inside page content and must not originate
+  in the outer eight-percent horizontal edge zones.
+
+In Books, finger taps select the same exact cards, REFRESH, NOTEBOOKS,
+PREV and NEXT targets as the pen. Horizontal swipes within the card
+area move between catalog pages, bounded at both ends. Neither a
+metadata repaint nor a delayed preview result changes card identity.
+Preview-only repaints additionally require an empty touch backlog and
+no observed active finger contact.
+
+The reader-specific classifier consumes the existing read-only touch
+pump and rotation-aware mapping, not the notebook lasso or pen state
+machines. A gesture is admitted only on a matching slot/tracking-id
+lift. Taps are at most 700 ms with travel bounded per axis to roughly
+one thirty-sixth of the viewport width (maximum 50 pixels).
+Swipes are at most 1200 ms with horizontal displacement of at least
+one fifth of the viewport width and at least twice the vertical travel.
+A substantial reverse excursion invalidates a swipe. Long holds,
+vertical/diagonal drags, palms, malformed coordinates, slot/id changes,
+and multi-contact sequences do not navigate. Two, three and four-finger
+gestures are deliberately unassigned, preserving Phase F's associated
+notebook/page gesture space.
+
+The touch pump publishes the latest observed contact state (unknown,
+all-up, or active) without changing existing notebook input routing.
+Entry, refresh, display-generation change, and input gaps establish
+quarantine boundaries. A known active or unknown contact state
+requires an observed all-up frame before a new finger gesture can
+start; this can consume the first contact if no prior all-up frame
+exists. Pre-boundary frames and frames more than 250 ms old are
+blocked. Pen events and observed proximity transitions suppress touch
+for the existing 700 ms quiet interval. Unknown pen proximity also
+blocks finger actions; queued pen events take priority. A blocked
+gesture remains poisoned until all contacts lift. Display authority
+and pen quietness are checked again before admission. Touch EOF
+disables finger actions for that screen without disabling pen controls.
+
+These are observed-event safety gates, not a hardware synchronization
+lease or proof of palm rejection. The thresholds and unknown-contact
+policy are provisional pending physical Kindle qualification. There
+is no new touch grab, input worker, gesture dependency, persisted
+preference, release activation, or notebook behavior change.
+Host regressions cover lift correlation, thresholds, poison/reset,
+malformed input, multi-finger suppression, reader and library action
+mapping and page boundaries. Existing reader persistence and worker
+tests remain required. D.3 covers typography and reading preferences;
+E covers real-device gesture traces, latency, sleep/wake and resource
+qualification.
 
 ### Document identity ownership
 
