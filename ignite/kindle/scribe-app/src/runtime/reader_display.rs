@@ -310,6 +310,9 @@ pub(super) fn run_library(
         if !current.watcher_alive {
             return Err("book library display watcher stopped".into());
         }
+        if painted != Some(current) {
+            pending = None;
+        }
         if let Some(worker) = previews.as_mut() {
             match worker.poll() {
                 Ok(Some(response)) => preview_dirty |= list.apply_preview(response),
@@ -321,8 +324,8 @@ pub(super) fn run_library(
             }
         }
         let preview_idle = previews.as_ref().is_none_or(|worker| !worker.busy());
-        if pending.is_some() && preview_idle {
-            let action = pending.take().unwrap();
+        if let Some(action) = pending.filter(|_| preview_idle) {
+            pending = None;
             if painted == Some(current) && current.awake {
                 match action {
                     LibraryAction::Notebooks => return Ok(painted),
