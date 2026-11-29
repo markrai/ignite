@@ -145,3 +145,79 @@ fn home_books_control_is_opt_in_and_does_not_overlap_search() {
     };
     assert_eq!(layout.hit(point, &state, 1), Some(HomeHit::Books));
 }
+
+fn test_preview(title: &str) -> Preview {
+    Preview {
+        title: Some(title.into()),
+        author: Some("An Author".into()),
+        thumbnail: Some(Thumbnail {
+            width: 2,
+            height: 2,
+            pixels: vec![0, 100, 200, 255],
+        }),
+    }
+}
+
+#[test]
+fn only_visible_entries_are_scheduled_and_old_page_results_are_rejected() {
+    let fixture = Fixture::new();
+    for index in 0..8 {
+        fixture.add(&format!("{index}.pdf"));
+    }
+    let mut list = BookList::new(&fixture.paths);
+    let old = list.next_preview().unwrap();
+    assert_eq!(old.index, 0);
+    list.navigate(LibraryAction::Next, &fixture.paths);
+    assert!(!list.apply_preview(Response {
+        request: old,
+        preview: Some(test_preview("stale")),
+    }));
+    let current = list.next_preview().unwrap();
+    assert_eq!(current.index, 6);
+    assert!(list.apply_preview(Response {
+        request: current,
+        preview: Some(test_preview("current")),
+    }));
+    assert_eq!(
+        list.previews[0].as_ref().unwrap().title.as_deref(),
+        Some("current")
+    );
+    assert_eq!(list.next_preview().unwrap().index, 7);
+    assert!(list.next_preview().is_none());
+    assert!(list.previews[1..].iter().all(Option::is_none));
+}
+
+#[test]
+fn explicit_refresh_rejects_in_flight_result_and_preserves_filename_identity() {
+    let fixture = Fixture::new();
+    fixture.add("book.pdf");
+    let mut list = BookList::new(&fixture.paths);
+    let old = list.next_preview().unwrap();
+    list.refresh(&fixture.paths);
+    assert!(!list.apply_preview(Response {
+        request: old,
+        preview: Some(test_preview("obsolete")),
+    }));
+    let request = list.next_preview().unwrap();
+    assert!(list.apply_preview(Response {
+        request,
+        preview: Some(test_preview("Embedded title")),
+    }));
+    assert_eq!(list.book(0).unwrap().name, PathBuf::from("book.pdf"));
+    assert_eq!(list.book(0).unwrap().title, "book.pdf");
+}
+
+#[test]
+fn thumbnail_composition_centers_gray_pixels_without_touching_padding() {
+    let geo = geometry();
+    let mut fb = vec![0x5a; geo.smem_len as usize];
+    let mut canvas = Canvas::new(&mut fb, &geo).unwrap();
+    let rect = Rect::new(10, 10, 10, 10);
+    let thumb = test_preview("title").thumbnail.unwrap();
+    paint_thumbnail(&mut canvas, rect, &thumb);
+    let offset = ((geo.yoffset + 14) * geo.line_length + geo.xoffset + 14) as usize;
+    assert_eq!(&fb[offset..offset + 2], &[0, 100]);
+    let next = offset + geo.line_length as usize;
+    assert_eq!(&fb[next..next + 2], &[200, 255]);
+    assert_eq!(fb[offset - 1], 0x5a);
+}

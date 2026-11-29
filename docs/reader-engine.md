@@ -723,10 +723,69 @@ Host regressions cover file filtering, symlink exclusion, limits, stable
 paging, framebuffer padding and the Home opt-in. Existing feature-on host
 and pinned ARM link checks compile the runtime adapter. The full
 Home-to-reader-to-Home path, real display behavior and repeated resource
-usage require device qualification. D.1B will add bounded lazy metadata and
-cover thumbnails; D.2 and D.3 remain separate navigation and reading
+usage require device qualification. D.1B below adds bounded lazy metadata and
+first-page cover previews; D.2 and D.3 remain separate navigation and reading
 preferences work. No storage migration, dependencies, packaging, or
 customer feature activation is introduced.
+
+### Lazy metadata and cover previews (D.1B)
+
+Books initially paints the same filename cards and format placeholders as
+D.1A. Entering the visible page starts one optional preview worker. It
+opens the exact file through the existing file-backed MuPDF reader without
+computing a document identity or touching reading positions. It obtains
+embedded title and author through MuPDF's metadata API, sanitizes control
+characters and caps each string at 200 characters. Missing metadata leaves
+the filename and format in place. Protected documents are not previewed.
+
+The worker renders the first page into a maximum 160 x 224 Gray8 box:
+PDF first page, CBZ first image, and EPUB first page after the existing
+550 x 720 pt / 12 pt layout. EPUB first-page previews are not necessarily
+the publisher's designated cover image; manifest-specific cover extraction
+is deferred because the current binding exposes no dedicated EPUB cover
+lookup. No new EPUB parser or dependency is introduced.
+
+At most one request/result is outstanding and only the current six
+visible cards retain previews (at most 215,040 thumbnail bytes plus
+metadata). Request generation, index and native filename must match the
+current catalog before the response is applied. Pagination and refresh
+discard old generations. No new preview starts during observed sleep or
+when a book-open/return-to-Notebooks action is pending. The latter waits
+for the single admitted preview to finish, so native preview extraction
+does not overlap a reader session. Selection remains bound to the
+filename, not metadata or sort changes. The browser refreshes the list
+after returning from a book. Preview completion requests a coalesced
+repaint no more often than every 750 ms, only while the pen is out of
+proximity and its queue is empty; normal navigation retains its existing
+paint behavior. No worker or native preview extraction occurs at startup.
+
+The optional disposable cache lives in reader-root/preview-cache-v1.
+It is created lazily only for a settled Unix file stamp. It uses 64
+deterministic slots by native path hash, schema version, and full file
+stamp (device, inode, length, mtime and ctime); both cache hits and
+fresh extraction revalidate the file identity afterward. Recently changed
+files skip persistent reuse, following the reader's existing three-second
+stamp safety window. A changed or removed file cannot retrieve its old
+record on the next discovery/request; stale slots are reclaimed by
+replacement rather than unbounded deletion scans. Catalog discovery is
+not a continuous filesystem watcher. Each slot is capped at 160 KiB and
+a single staging file is renamed into place; maximum application-created
+cache content is 10 MiB plus one 160 KiB staging record. The cache does
+not require durable fsync: missing, corrupt, oversized or stale records
+regenerate, and inaccessible or symlinked cache paths fall back to uncached
+previews. Cache records never supply reading identity or position authority.
+The cache assumes the same trusted non-concurrently-replaced directory
+contract as C.4A. Non-Unix builds do not persist stamp-based cache records.
+
+Native MuPDF parsing and decoding may allocate more than the bounded output
+pixels; this is not a hard native memory cap, a sandbox, or a preemptible
+deadline. An admitted extraction can delay leaving Books or entering a
+book, and worker teardown joins the outstanding work. Physical Kindle
+memory, latency, repaint frequency, and cache behavior on its filesystem
+remain unqualified. Host regressions exercise actual PDF/EPUB/CBZ extraction,
+cache validation and replacement, symlink refusal, worker admission and
+failure isolation, stale generation handling, and grayscale thumbnail
+composition. D.2 and D.3 remain the navigation and typography phases.
 
 ### Document identity ownership
 

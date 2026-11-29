@@ -6,6 +6,9 @@ use kindle_platform::FbGeometry;
 use super::ReaderPaths;
 use crate::ui_gfx::{Canvas, Rect, UiPoint, BLACK, GRAY, WHITE};
 
+pub mod preview;
+use preview::{Preview, Request, Response, Thumbnail};
+
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_BOOKS: usize = 512;
 const ROWS: usize = 6;
@@ -99,6 +102,9 @@ pub struct BookList {
     books: Vec<BookEntry>,
     page: usize,
     message: Option<String>,
+    generation: u64,
+    previews: [Option<Preview>; ROWS],
+    attempted: [bool; ROWS],
 }
 
 impl BookList {
@@ -107,6 +113,9 @@ impl BookList {
             books: Vec::new(),
             page: 0,
             message: None,
+            generation: 0,
+            previews: std::array::from_fn(|_| None),
+            attempted: [false; ROWS],
         };
         list.refresh(paths);
         list
@@ -124,6 +133,46 @@ impl BookList {
             }
         }
         self.page = self.page.min(self.pages() - 1);
+        self.reset_previews();
+    }
+
+    fn reset_previews(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.previews = std::array::from_fn(|_| None);
+        self.attempted = [false; ROWS];
+    }
+
+    pub fn next_preview(&mut self) -> Option<Request> {
+        for row in 0..ROWS {
+            let index = self.page * ROWS + row;
+            let book = self.books.get(index)?;
+            if !self.attempted[row] {
+                self.attempted[row] = true;
+                return Some(Request {
+                    generation: self.generation,
+                    index,
+                    name: book.name.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn apply_preview(&mut self, response: Response) -> bool {
+        let request = response.request;
+        if request.generation != self.generation
+            || self.books.get(request.index).map(|book| &book.name) != Some(&request.name)
+        {
+            return false;
+        }
+        let Some(row) = request.index.checked_sub(self.page * ROWS) else {
+            return false;
+        };
+        if row >= ROWS || !self.attempted[row] {
+            return false;
+        }
+        self.previews[row] = response.preview;
+        self.previews[row].is_some()
     }
 
     pub fn book(&self, index: usize) -> Option<&BookEntry> {
@@ -139,11 +188,15 @@ impl BookList {
     }
 
     pub fn navigate(&mut self, action: LibraryAction, paths: &ReaderPaths) {
+        let old_page = self.page;
         match action {
             LibraryAction::Refresh => self.refresh(paths),
             LibraryAction::Previous => self.page = self.page.saturating_sub(1),
             LibraryAction::Next => self.page = (self.page + 1).min(self.pages() - 1),
             _ => {}
+        }
+        if self.page != old_page && action != LibraryAction::Refresh {
+            self.reset_previews();
         }
     }
 
@@ -196,15 +249,32 @@ impl BookList {
             let rect = layout.row(row);
             let cover = Rect::new(rect.x + 4, rect.y + 4, rect.h / 2, rect.h - 8);
             canvas.frame(rect, 2, GRAY);
-            canvas.fill(cover, GRAY);
-            canvas.text_centered(cover, scale, book.format.label(), BLACK);
+            let preview = self.previews[row].as_ref();
+            if let Some(thumb) = preview.and_then(|preview| preview.thumbnail.as_ref()) {
+                paint_thumbnail(&mut canvas, cover, thumb);
+            } else {
+                canvas.fill(cover, GRAY);
+                canvas.text_centered(cover, scale, book.format.label(), BLACK);
+            }
             let text = Rect::new(
                 cover.right() + 8,
                 rect.y,
                 rect.right().saturating_sub(cover.right() + 12),
                 rect.h,
             );
-            canvas.text_centered(text, scale, &book.title, BLACK);
+            let title = preview
+                .and_then(|preview| preview.title.as_deref())
+                .unwrap_or(&book.title);
+            let author = preview.and_then(|preview| preview.author.as_deref());
+            let meta = author.map_or_else(
+                || book.format.label().to_owned(),
+                |author| format!("{author} | {}", book.format.label()),
+            );
+            let half = text.h / 2;
+            let title_rect = Rect::new(text.x, text.y, text.w, half);
+            let meta_rect = Rect::new(text.x, text.y + half, text.w, text.h - half);
+            canvas.text_centered(title_rect, scale, title, BLACK);
+            canvas.text_centered(meta_rect, (scale / 2).max(1), &meta, GRAY);
         }
         let message = self.message.as_deref().unwrap_or(if self.books.is_empty() {
             "No PDF, EPUB or CBZ books found."
@@ -213,6 +283,29 @@ impl BookList {
         });
         canvas.text_centered(layout.message, scale, message, BLACK);
         Ok(())
+    }
+}
+
+fn paint_thumbnail(canvas: &mut Canvas<'_>, rect: Rect, thumb: &Thumbnail) {
+    if !thumb.valid() {
+        return;
+    }
+    let width = rect.w.min(thumb.width);
+    let height = rect.h.min(thumb.height);
+    let (width, height) = if width * thumb.height <= height * thumb.width {
+        (width, (width * thumb.height / thumb.width).max(1))
+    } else {
+        ((height * thumb.width / thumb.height).max(1), height)
+    };
+    let left = rect.x + (rect.w - width) / 2;
+    let top = rect.y + (rect.h - height) / 2;
+    for y in 0..height {
+        for x in 0..width {
+            let source_y = y * thumb.height / height;
+            let source_x = x * thumb.width / width;
+            let index = (source_y * thumb.width + source_x) as usize;
+            canvas.put(left + x, top + y, thumb.pixels[index]);
+        }
     }
 }
 
