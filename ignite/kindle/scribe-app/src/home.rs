@@ -1614,14 +1614,8 @@ mod tests {
         let rows = plain_rows(3);
         for sync in [false, true] {
             st.sync = sync;
-            let layout = HomeLayout::for_rows(
-                &g,
-                &st,
-                &rows,
-                false,
-                false,
-                HomeViewport::standard(&g),
-            );
+            let layout =
+                HomeLayout::for_rows(&g, &st, &rows, false, false, HomeViewport::standard(&g));
             let rect = layout.books_button.expect("Books control");
             let inner = rect.inset(8);
             assert_eq!(fit_text("BOOKS", BOOKS_TEXT_SCALE, inner.w), "BOOKS");
