@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use super::location::PositionStore;
 use super::session::{
@@ -24,6 +25,8 @@ pub struct PagePixels {
     pub width: u32,
     pub height: u32,
     pub pixels: Box<[u8]>,
+    pub render_elapsed: Duration,
+    pub copy_elapsed: Duration,
 }
 
 #[derive(Debug)]
@@ -300,7 +303,10 @@ fn run(commands: Receiver<Work>, replies: SyncSender<Response>, wanted: &AtomicU
     }
 }
 
-fn owned_pixels(id: u64, rendered: RenderedPage) -> PagePixels {
+fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> PagePixels {
+    let copy_start = Instant::now();
+    let pixels = rendered.image.pixels().into();
+    let copy_elapsed = copy_start.elapsed();
     PagePixels {
         page: rendered.page,
         token: DisplayToken {
@@ -309,7 +315,9 @@ fn owned_pixels(id: u64, rendered: RenderedPage) -> PagePixels {
         },
         width: rendered.image.width,
         height: rendered.image.height,
-        pixels: rendered.image.pixels().into(),
+        pixels,
+        render_elapsed,
+        copy_elapsed,
     }
 }
 
@@ -329,12 +337,14 @@ fn execute_page(
         if !current() {
             return Ok(None);
         }
+        let render_start = Instant::now();
         let rendered = session.render_selected(request.width, request.height)?;
+        let render_elapsed = render_start.elapsed();
         if !current() {
             session.invalidate_render();
             return Ok(None);
         }
-        Ok(Some(owned_pixels(*id, rendered)))
+        Ok(Some(owned_pixels(*id, rendered, render_elapsed)))
     })();
     if !current() {
         return Reply::PageCancelled(request.id);
@@ -388,8 +398,13 @@ fn execute(active: &mut Option<(u64, ReaderSession)>, command: Command) -> Respo
                     Ok(Reply::Navigated)
                 }
                 Command::Render { width, height } => {
+                    let render_start = Instant::now();
                     let rendered = session.render_selected(width, height)?;
-                    Ok(Reply::Rendered(owned_pixels(*id, rendered)))
+                    Ok(Reply::Rendered(owned_pixels(
+                        *id,
+                        rendered,
+                        render_start.elapsed(),
+                    )))
                 }
                 Command::Acknowledge(token) => {
                     if token.session != *id {
