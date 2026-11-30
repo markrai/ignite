@@ -1023,13 +1023,11 @@ pub struct RuntimeConfig {
     reader_library: Option<crate::reader_engine::app::ReaderPaths>,
 }
 
-impl RuntimeConfig {
-    fn peek_dev_trigger<T>(&self, peek: impl FnOnce(&Path) -> Option<T>) -> Option<T> {
-        if self.enable_dev_triggers {
-            peek(&self.data_dir)
-        } else {
-            None
-        }
+fn peek_dev_trigger<T>(enabled: bool, peek: impl FnOnce() -> Option<T>) -> Option<T> {
+    if enabled {
+        peek()
+    } else {
+        None
     }
 }
 
@@ -5341,6 +5339,7 @@ pub fn run_page_session(
         }
 
         // Developer-only triggers (diagnostics/tests). Not part of the product UI.
+        let dev_triggers = cfg.enable_dev_triggers;
         let mut handled_library_op = false;
         if structure_eligible
             && !restore_flow_open(&ui)
@@ -5349,7 +5348,8 @@ pub fn run_page_session(
                 LassoState::LassoDrawing { .. } | LassoState::Moving { .. }
             )
         {
-            if let Some(op) = cfg.peek_dev_trigger(peek_dev_library_op) {
+            let op = peek_dev_trigger(dev_triggers, || peek_dev_library_op(&cfg.data_dir));
+            if let Some(op) = op {
                 handled_library_op = true;
                 consume_dev_library_op(&cfg.data_dir, op);
                 let total = library.manifest().notebook_ids.len();
@@ -5452,7 +5452,8 @@ pub fn run_page_session(
                 LassoState::LassoDrawing { .. } | LassoState::Moving { .. }
             )
         {
-            if let Some(op) = cfg.peek_dev_trigger(peek_dev_notebook_op) {
+            let op = peek_dev_trigger(dev_triggers, || peek_dev_notebook_op(&cfg.data_dir));
+            if let Some(op) = op {
                 consume_dev_notebook_op(&cfg.data_dir, op);
                 let op_result = match op {
                     DevNotebookOp::MoveLeft => move_current_page(
@@ -6688,8 +6689,10 @@ mod dev_trigger_tests {
         let args = vec!["--confirm-write".to_owned()];
         let cfg = default_config(8000, false, &args).unwrap();
         assert!(!cfg.enable_dev_triggers);
-        let library: Option<DevLibraryOp> = cfg.peek_dev_trigger(|_| panic!("unexpected probe"));
-        let notebook: Option<DevNotebookOp> = cfg.peek_dev_trigger(|_| panic!("unexpected probe"));
+        let enabled = cfg.enable_dev_triggers;
+        let library: Option<DevLibraryOp> = peek_dev_trigger(enabled, || panic!("unexpected probe"));
+        let notebook: Option<DevNotebookOp> =
+            peek_dev_trigger(enabled, || panic!("unexpected probe"));
         assert!(library.is_none());
         assert!(notebook.is_none());
     }
@@ -6706,15 +6709,15 @@ mod dev_trigger_tests {
         let cfg = default_config(8000, false, &args).unwrap();
         assert!(cfg.enable_dev_triggers);
         assert_eq!(
-            cfg.peek_dev_trigger(|path| {
-                assert_eq!(path, root.as_path());
+            peek_dev_trigger(cfg.enable_dev_triggers, || {
+                assert_eq!(cfg.data_dir, root);
                 Some(DevLibraryOp::Home)
             }),
             Some(DevLibraryOp::Home)
         );
         assert_eq!(
-            cfg.peek_dev_trigger(|path| {
-                assert_eq!(path, root.as_path());
+            peek_dev_trigger(cfg.enable_dev_triggers, || {
+                assert_eq!(cfg.data_dir, root);
                 Some(DevNotebookOp::DeleteCurrent)
             }),
             Some(DevNotebookOp::DeleteCurrent)
