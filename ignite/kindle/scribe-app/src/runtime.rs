@@ -6688,12 +6688,8 @@ mod dev_trigger_tests {
         let args = vec!["--confirm-write".to_owned()];
         let cfg = default_config(8000, false, &args).unwrap();
         assert!(!cfg.enable_dev_triggers);
-        let library: Option<DevLibraryOp> = cfg.peek_dev_trigger(|_| {
-            panic!("disabled library trigger probe must not run")
-        });
-        let notebook: Option<DevNotebookOp> = cfg.peek_dev_trigger(|_| {
-            panic!("disabled notebook trigger probe must not run")
-        });
+        let library: Option<DevLibraryOp> = cfg.peek_dev_trigger(|_| panic!("unexpected probe"));
+        let notebook: Option<DevNotebookOp> = cfg.peek_dev_trigger(|_| panic!("unexpected probe"));
         assert!(library.is_none());
         assert!(notebook.is_none());
     }
