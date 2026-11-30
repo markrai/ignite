@@ -34,6 +34,8 @@ const NEW_W: u32 = 280;
 /// D1: the Sync entry point (product mode only), left of "+ NEW".
 const SYNC_W: u32 = 230;
 const TOOLS_W: u32 = BAR_H;
+#[cfg(feature = "reader")]
+const BOOKS_TEXT_SCALE: u32 = 6;
 const DIVIDER_Y: u32 = 196;
 const CARDS_TOP: u32 = 232;
 const CARD_GAP: u32 = 24;
@@ -1064,7 +1066,7 @@ pub fn render_home_view_with(
     #[cfg(feature = "reader")]
     if let Some(rect) = layout.books_button {
         c.frame(rect, 4, BLACK);
-        c.text_centered(rect.inset(8), 7, "BOOKS", BLACK);
+        c.text_centered(rect.inset(8), BOOKS_TEXT_SCALE, "BOOKS", BLACK);
     }
     c.fill(layout.new_button, BLACK);
     c.text_centered(layout.new_button.inset(8), 8, "+ NEW", WHITE);
@@ -1601,6 +1603,36 @@ mod tests {
             y: folder_l.search.y + folder_l.search.h / 2,
         };
         assert_eq!(folder_l.hit(folder_mid, &st, 3), None);
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn books_label_fits_home_control_without_truncation() {
+        let g = panel_geo();
+        let mut st = HomeState::selecting(0, 3);
+        st.books = true;
+        let rows = plain_rows(3);
+        for sync in [false, true] {
+            st.sync = sync;
+            let layout =
+                HomeLayout::for_rows(&g, &st, &rows, false, false, HomeViewport::standard(&g));
+            let rect = layout.books_button.expect("Books control");
+            let inner = rect.inset(8);
+            assert_eq!(fit_text("BOOKS", BOOKS_TEXT_SCALE, inner.w), "BOOKS");
+            assert!(GLYPH_H * BOOKS_TEXT_SCALE <= inner.h);
+            assert!(layout.search.right() <= rect.x);
+            assert_eq!(
+                layout.hit(
+                    UiPoint {
+                        x: rect.x + rect.w / 2,
+                        y: rect.y + rect.h / 2,
+                    },
+                    &st,
+                    3,
+                ),
+                Some(HomeHit::Books)
+            );
+        }
     }
 
     #[test]

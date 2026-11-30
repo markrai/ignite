@@ -332,6 +332,7 @@ pub(super) fn run(
                     return Presentation::Interrupted;
                 }
                 let transport = devices.ctrl.transport_mut();
+                let compose_start = Instant::now();
                 if let Err(error) = display::compose_with_view(
                     transport.fb.as_slice_mut(),
                     &geo,
@@ -341,12 +342,15 @@ pub(super) fn run(
                 ) {
                     return Presentation::Failed(error);
                 }
+                let compose_elapsed = compose_start.elapsed();
                 if devices.display.reader_observation() != before
                     || devices.stop.load(Ordering::SeqCst)
                 {
                     return Presentation::Interrupted;
                 }
+                let refresh_start = Instant::now();
                 let result = transport.refresh_full();
+                let refresh_elapsed = refresh_start.elapsed();
                 finger.reset(devices.touch);
                 let after = devices.display.reader_observation();
                 if after != before || devices.stop.load(Ordering::SeqCst) {
@@ -361,6 +365,14 @@ pub(super) fn run(
                         visible = true;
                         down = None;
                         println!("reader_presented page={} marker={marker}", pixels.page);
+                        println!(
+                            "reader_presentation_timing page={} marker={marker} render_us={} copy_us={} compose_us={} refresh_us={}",
+                            pixels.page,
+                            pixels.render_elapsed.as_micros(),
+                            pixels.copy_elapsed.as_micros(),
+                            compose_elapsed.as_micros(),
+                            refresh_elapsed.as_micros(),
+                        );
                         Presentation::Presented
                     }
                     Ok(_) => Presentation::Failed("reader refresh collision".into()),

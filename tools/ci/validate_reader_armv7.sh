@@ -277,6 +277,7 @@ if [ "${IGNITE_READER_BUILD_APP_RELEASE:-0}" = 1 ]; then
     --features scribe-app/restore_from_server,scribe-app/reader --bin scribe-app
 
   mkdir -p "$APP_OUTPUT_DIR"
+  APP_OUTPUT_DIR="$(cd "$APP_OUTPUT_DIR" && pwd -P)"
   for variant in ordinary reader; do
     case "$variant" in
       ordinary) built="$APP_ORDINARY_DIR/$TARGET/release/scribe-app" ;;
@@ -301,20 +302,34 @@ if [ "${IGNITE_READER_BUILD_APP_RELEASE:-0}" = 1 ]; then
 import sys
 from pathlib import Path
 
+import verify_reader_armv7_elf as elf
 import verify_reader_probe_armv7 as release
 
 out = Path(sys.argv[1])
+ordinary = out / "scribe-app-ordinary"
+ordinary_full = out / "scribe-app-ordinary-unstripped"
+if not elf.verify_elf(ordinary, "stripped ordinary release app")["stripped"]:
+    raise elf.VerificationError("ordinary deployment copy must be stripped")
+ordinary_libs = elf.verify_dynamic_libraries(ordinary, "stripped ordinary release app")
+ordinary_full_libs = elf.verify_dynamic_libraries(ordinary_full, "ordinary release app")
+if {name for name, _ in ordinary_libs} != {name for name, _ in ordinary_full_libs}:
+    raise elf.VerificationError("stripping changed ordinary dynamic dependencies")
+_, ordinary_max = elf.glibc_requirements(ordinary, "stripped ordinary release app")
+_, ordinary_full_max = elf.glibc_requirements(ordinary_full, "ordinary release app")
+if ordinary_max != ordinary_full_max:
+    raise elf.VerificationError("stripping changed ordinary GLIBC requirements")
 report = release.verify_release_probe(
     out / "scribe-app-reader-unstripped",
     out / "scribe-app-reader",
-    out / "scribe-app-ordinary-unstripped",
+    ordinary_full,
 )
 for key, value in report.items():
     print(f"{key.replace('reader_probe_', 'reader_app_release_')}={value}")
 PY
   )
 
-  for artifact in "$APP_OUTPUT_DIR"/scribe-app-*; do
+  for name in scribe-app-ordinary scribe-app-ordinary-unstripped scribe-app-reader scribe-app-reader-unstripped; do
+    artifact="$APP_OUTPUT_DIR/$name"
     printf '%s sha256=%s bytes=%s\n' "$(basename "$artifact")" \
       "$(sha256sum "$artifact" | cut -d' ' -f1)" "$(stat -c %s "$artifact")"
   done
