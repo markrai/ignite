@@ -1002,6 +1002,7 @@ pub struct RuntimeConfig {
     pub du_override: bool,
     pub confirm_write: bool,
     pub data_dir: PathBuf,
+    pub enable_dev_triggers: bool,
     /// Developer: log Down/Up/StreamGap inter-stroke dispatch diagnostics.
     pub trace_interstroke: bool,
     /// Developer: per completed stroke pressure sample summary (F6 characterization).
@@ -1020,6 +1021,14 @@ pub struct RuntimeConfig {
     reader_launch: Option<reader_display::Launch>,
     #[cfg(feature = "reader")]
     reader_library: Option<crate::reader_engine::app::ReaderPaths>,
+}
+
+fn peek_dev_trigger<T>(enabled: bool, peek: impl FnOnce() -> Option<T>) -> Option<T> {
+    if enabled {
+        peek()
+    } else {
+        None
+    }
 }
 
 /// Load `texts.jsonl` + `links.jsonl` and derive the overlay from that same texts vec.
@@ -4423,7 +4432,14 @@ pub fn run_page_session(
     println!(
         "library=dev triggers `{DEV_HOME_TRIGGER}` / `{DEV_LIBRARY_NEXT_TRIGGER}` / `{DEV_LIBRARY_PREV_TRIGGER}` / `{DEV_LIBRARY_OPEN_TRIGGER}` / `{DEV_CREATE_NOTEBOOK_TRIGGER}` / `{DEV_DELETE_NOTEBOOK_TRIGGER}` (idle only; priority home>next>prev>open>create>delete)"
     );
-    println!("dev_triggers=developer-only (diagnostics); product UI is pen-operated Home + chrome");
+    println!(
+        "dev_triggers={} (opt in with --enable-dev-triggers); product UI is pen-operated Home + chrome",
+        if cfg.enable_dev_triggers {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     println!("ui=launch Home; pen taps: modal > notebook chrome > Home > page ink");
     println!(
         "notebook=fullscreen (F11.3): finger tap reveals chrome; auto-hide {} ms; content tap / pen Down / swipe hides; stylus proximity suppresses touch",
@@ -5323,6 +5339,7 @@ pub fn run_page_session(
         }
 
         // Developer-only triggers (diagnostics/tests). Not part of the product UI.
+        let dev_triggers = cfg.enable_dev_triggers;
         let mut handled_library_op = false;
         if structure_eligible
             && !restore_flow_open(&ui)
@@ -5331,7 +5348,8 @@ pub fn run_page_session(
                 LassoState::LassoDrawing { .. } | LassoState::Moving { .. }
             )
         {
-            if let Some(op) = peek_dev_library_op(&cfg.data_dir) {
+            let op = peek_dev_trigger(dev_triggers, || peek_dev_library_op(&cfg.data_dir));
+            if let Some(op) = op {
                 handled_library_op = true;
                 consume_dev_library_op(&cfg.data_dir, op);
                 let total = library.manifest().notebook_ids.len();
@@ -5434,7 +5452,8 @@ pub fn run_page_session(
                 LassoState::LassoDrawing { .. } | LassoState::Moving { .. }
             )
         {
-            if let Some(op) = peek_dev_notebook_op(&cfg.data_dir) {
+            let op = peek_dev_trigger(dev_triggers, || peek_dev_notebook_op(&cfg.data_dir));
+            if let Some(op) = op {
                 consume_dev_notebook_op(&cfg.data_dir, op);
                 let op_result = match op {
                     DevNotebookOp::MoveLeft => move_current_page(
@@ -6603,6 +6622,7 @@ pub fn default_config(
         .unwrap_or_else(|| PREFERRED_STYLUS_PATH.into());
     let ink_request = parse_ink_request(args)?;
     let confirm_write = args.iter().any(|a| a == "--confirm-write");
+    let enable_dev_triggers = args.iter().any(|a| a == "--enable-dev-triggers");
     let trace_interstroke = args.iter().any(|a| a == "--trace-interstroke");
     let trace_pressure = args.iter().any(|a| a == "--trace-pressure");
     let display_events_stdin = args.iter().any(|a| a == "--display-events-stdin");
@@ -6646,6 +6666,7 @@ pub fn default_config(
         du_override,
         confirm_write,
         data_dir,
+        enable_dev_triggers,
         trace_interstroke,
         trace_pressure,
         display_events_stdin,
@@ -6657,4 +6678,50 @@ pub fn default_config(
         #[cfg(feature = "reader")]
         reader_library,
     })
+}
+
+#[cfg(test)]
+mod dev_trigger_tests {
+    use super::*;
+
+    #[test]
+    fn normal_runtime_never_calls_developer_trigger_probe() {
+        let args = vec!["--confirm-write".to_owned()];
+        let cfg = default_config(8000, false, &args).unwrap();
+        assert!(!cfg.enable_dev_triggers);
+        let enabled = cfg.enable_dev_triggers;
+        let library: Option<DevLibraryOp> =
+            peek_dev_trigger(enabled, || panic!("unexpected probe"));
+        let notebook: Option<DevNotebookOp> =
+            peek_dev_trigger(enabled, || panic!("unexpected probe"));
+        assert!(library.is_none());
+        assert!(notebook.is_none());
+    }
+
+    #[test]
+    fn developer_trigger_opt_in_probes_configured_data_directory() {
+        let root = std::env::temp_dir().join(format!("scribe-dev-gate-{}", uuid::Uuid::now_v7()));
+        let args = vec![
+            "--confirm-write".to_owned(),
+            "--data-dir".to_owned(),
+            root.to_string_lossy().into_owned(),
+            "--enable-dev-triggers".to_owned(),
+        ];
+        let cfg = default_config(8000, false, &args).unwrap();
+        assert!(cfg.enable_dev_triggers);
+        assert_eq!(
+            peek_dev_trigger(cfg.enable_dev_triggers, || {
+                assert_eq!(cfg.data_dir, root);
+                Some(DevLibraryOp::Home)
+            }),
+            Some(DevLibraryOp::Home)
+        );
+        assert_eq!(
+            peek_dev_trigger(cfg.enable_dev_triggers, || {
+                assert_eq!(cfg.data_dir, root);
+                Some(DevNotebookOp::DeleteCurrent)
+            }),
+            Some(DevNotebookOp::DeleteCurrent)
+        );
+    }
 }

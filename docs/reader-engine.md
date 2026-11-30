@@ -982,9 +982,67 @@ repeated samples and preserve the raw evidence. Only then propose a targeted
 change, with pen latency, touch arbitration, lifecycle and notebook
 regression tests. E.1A does not alter the idle cadence.
 
+#### E.1B.1 attribution and E.1B.2 trigger opt-in
+
+The operator reported `E1B1_CPU_ATTRIBUTED` from three 60-second windows
+per state on the isolated Kindle, again under an authorized production-device
+exception rather than normal preflight approval. CPU values are normalized
+to one logical CPU.
+
+| State | Ignite CPU | Main thread | FUSE daemon (fsp) |
+| --- | ---: | ---: | ---: |
+| Ordinary Home | 28.1% | 23.2% | 29.0% |
+| Reader-enabled Home | 28.3% | 23.5% | 29.1% |
+| Reader-enabled notebook | 31.8% | 27.2% | 35.0% |
+| Settled Books | 6.6% | 1.8% | 0.3% |
+| PDF / EPUB | 6.8% | 2.0% | 0.3% |
+| Ordinary Home, disposable tmpfs data | 15.9% | 11.8% | 0.3% |
+| Production Home reference | 27.6% | 23.0% | 28.9% |
+
+The reported Home trace contained 2,602 failed `fstatat64` calls per
+second for absent developer trigger files (six per loop, ten in a notebook),
+with two unsupported `statx` attempts per check. Moving disposable data
+to tmpfs removed almost all FUSE daemon load without changing the binary.
+The main thread accounted for almost all of the app CPU difference.
+Home actually woke less frequently than Books; changing the 1 ms idle
+sleep alone is not the first corrective action. Kernel symbols were
+unavailable, so kernel attribution is at syscall level. Pen/touch pumps
+accounted for approximately 4.8% CPU across states.
+
+E.1B.2 disables both developer trigger-file probes by default, independently
+of the reader feature, through an explicit runtime option:
+
+```text
+scribe-app --confirm-write --data-dir /absolute/disposable-library --enable-dev-triggers
+```
+
+Existing developer harnesses that use `.scribe-dev-*` files must opt in at
+launch and should inspect/remove stale trigger files before enabling the
+option. Without it, neither trigger lookup is invoked and trigger files
+are not consumed or removed by this mechanism. The normal customer
+launcher need not change. Existing trigger priorities and safe-point
+eligibility are unchanged when explicitly enabled. This does not gate
+ordinary product UI commands, synchronization, ink or display handling.
+
+The reported post-removal CPU estimate (9–15% app CPU at Home, near-zero
+FUSE overhead from trigger polling) is a hypothesis, not a measured
+result. E.1B.3 must compare equivalent ordinary and reader-enabled Home
+and notebook samples against the E.1B.1 baseline, verify no trigger-file
+probes in a default trace, verify developer opt-in behavior on disposable
+data, and check normal UI/input/lifecycle behavior and production restoration.
+No polling cadence, input-pump, clock, or event-loop changes are included.
+Investigate residual costs only after the isolated comparison.
+
+The operator also recovered the earlier findings: D1 is hosted reader
+launch incompatibility with `--display-events-stdin`; D2 is the production
+preferences fallback when an isolated run omits `--device-dir`; D4 is
+the QA SSH username (use `root@kindle` for this operator's device).
+D1 and D2 require separate corrective work before supported reader
+deployment; D4 is an operator configuration issue. The reported temporary
+production RSS rise during sync catch-up also remains a separate
+unqualified observation, not evidence of a reader memory regression.
+
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
-The reported D1, D2 and D4 details are not available in the summary and need
-to be recovered from the private E.1 report before closing their triage.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
 

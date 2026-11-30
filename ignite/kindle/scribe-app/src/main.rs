@@ -306,6 +306,7 @@ Options:
                         Existing: omitted → use persisted; explicit must match.
   --du-interval-us N    Developer cadence override: 25000|16000|12000|8000
                         Default 8000
+  --enable-dev-triggers Enable developer trigger-file polling (off by default)
   --trace-interstroke   Log Down/Up/StreamGap dispatch diagnostics (F4.1)
   --trace-pressure      Per completed stroke: pressure min/max/mean/p50/p95 (F6)
   --fb PATH             Framebuffer (default /dev/fb0)
@@ -341,6 +342,7 @@ Navigation (F2/F4): hold BTN_STYLUS + Pen Down —
 A pristine trailing blank page refuses further RightNav creates.
 Eraser end: partial-stroke capsule erase (F7). Undo does not restore eraser deletions.
 DEVELOPER-ONLY trigger files (diagnostics/tests; not the product UI):
+Requires --enable-dev-triggers at startup. Otherwise files are ignored and left untouched.
 Page delete (F8): touch `{{data-dir}}/.scribe-dev-delete-current-page` while idle.
   Refuses when only one page remains. Quarantines under `.page-trash/` (not navigable).
 Home/library (F10), root-level idle-only triggers:
