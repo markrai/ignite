@@ -256,3 +256,69 @@ if [ "${IGNITE_READER_BUILD_PROBE:-0}" = 1 ]; then
   echo "reader_probe_artifact=$PROBE_STRIPPED"
   echo "reader_probe_distribution=developer_only_not_published"
 fi
+
+if [ "${IGNITE_READER_BUILD_APP_RELEASE:-0}" = 1 ]; then
+  # Developer-only physical-QA comparison pair. Both variants share the release profile,
+  # compiler, path remapping and customer feature set (tools/docker_build_armv7hf.sh); only
+  # `reader` differs. RUSTFLAGS replaces the target rustflags, so the libstdc++ link argument
+  # is repeated here and applied to both variants. Neither output is packaged or published.
+  echo "== Release-optimized ordinary and reader-enabled ARMv7 applications"
+  APP_ORDINARY_DIR="${IGNITE_READER_APP_ORDINARY_DIR:-/tmp/ignite-reader-app-ordinary}"
+  APP_READER_DIR="${IGNITE_READER_APP_READER_DIR:-/tmp/ignite-reader-app-reader}"
+  APP_OUTPUT_DIR="${IGNITE_READER_APP_OUTPUT_DIR:-/tmp/ignite-reader-app-output}"
+  APP_RUSTFLAGS="--remap-path-prefix=$ROOT=. --remap-path-prefix=/usr/local/cargo/registry=deps --remap-path-prefix=/usr/local/cargo/git=deps -C link-arg=-static-libstdc++"
+  printf 'reader_app_release_rustflags=%s\n' "$APP_RUSTFLAGS"
+
+  RUSTFLAGS="$APP_RUSTFLAGS" CARGO_PROFILE_RELEASE_STRIP=none CARGO_TARGET_DIR="$APP_ORDINARY_DIR" \
+    cargo build -p scribe-app --locked --release --target "$TARGET" \
+    --features scribe-app/restore_from_server --bin scribe-app
+  RUSTFLAGS="$APP_RUSTFLAGS" CARGO_PROFILE_RELEASE_STRIP=none CARGO_TARGET_DIR="$APP_READER_DIR" \
+    cargo build -p scribe-app --locked --release --target "$TARGET" \
+    --features scribe-app/restore_from_server,scribe-app/reader --bin scribe-app
+
+  mkdir -p "$APP_OUTPUT_DIR"
+  for variant in ordinary reader; do
+    case "$variant" in
+      ordinary) built="$APP_ORDINARY_DIR/$TARGET/release/scribe-app" ;;
+      reader) built="$APP_READER_DIR/$TARGET/release/scribe-app" ;;
+    esac
+    test -f "$built"
+    install -m 0755 "$built" "$APP_OUTPUT_DIR/scribe-app-$variant-unstripped"
+    install -m 0755 "$built" "$APP_OUTPUT_DIR/scribe-app-$variant"
+    arm-linux-gnueabihf-strip --strip-all "$APP_OUTPUT_DIR/scribe-app-$variant"
+  done
+
+  if arm-linux-gnueabihf-nm --defined-only "$APP_OUTPUT_DIR/scribe-app-ordinary-unstripped" \
+    | grep -E 'scribe_app(13|::)reader_engine|mupdf|[[:space:]][Tt][[:space:]]+fz_'; then
+    echo "ordinary release scribe-app contains reader or MuPDF symbols" >&2
+    exit 1
+  fi
+  echo "reader_app_release_ordinary_reader_symbols=absent"
+
+  # Reuse the reviewed release-artifact checks: ELF32 ARM hard-float, stripped/unstripped roles,
+  # forbidden symbols, linked MuPDF, approved added libraries and no higher GLIBC requirement.
+  (cd tools/ci && python3 - "$APP_OUTPUT_DIR" <<'PY'
+import sys
+from pathlib import Path
+
+import verify_reader_probe_armv7 as release
+
+out = Path(sys.argv[1])
+report = release.verify_release_probe(
+    out / "scribe-app-reader-unstripped",
+    out / "scribe-app-reader",
+    out / "scribe-app-ordinary-unstripped",
+)
+for key, value in report.items():
+    print(f"{key.replace('reader_probe_', 'reader_app_release_')}={value}")
+PY
+  )
+
+  for artifact in "$APP_OUTPUT_DIR"/scribe-app-*; do
+    printf '%s sha256=%s bytes=%s\n' "$(basename "$artifact")" \
+      "$(sha256sum "$artifact" | cut -d' ' -f1)" "$(stat -c %s "$artifact")"
+  done
+  echo "reader_app_release_output=$APP_OUTPUT_DIR"
+  echo "reader_app_release_distribution=developer_only_not_published"
+  echo "READER_APP_ARMV7_RELEASE_OK"
+fi
