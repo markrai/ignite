@@ -907,6 +907,87 @@ per-book settings and live in-reader typography are not included in
 this conservative first preferences slice. Phase E qualifies the
 feature-enabled Kindle runtime before customer activation.
 
+### Physical baseline and follow-up (E.1 / E.1A)
+
+The operator reported `E1_PHYSICAL_BASELINE_PASS` for a supervised first-generation
+Kindle Scribe (firmware 5.18.6) experiment. The normal production-device preflight
+remained blocked; this was an explicitly authorized exception using an isolated
+mount namespace with a fail-closed write gate. The operator reported that the
+production file manifest (1,753 files), launcher and application registration
+matched before relaunch and that ordinary Ignite returned to Home. Private
+backups and evidence remain off-device and outside the repository.
+
+Reported measurements for the release-optimized comparison pair:
+
+| Metric | Ordinary | Reader enabled |
+| --- | ---: | ---: |
+| Home RSS / PSS | 25.8 / 19.8 MB | 25.5 / 19.8 MB |
+| Warm start to ready | 0.86–0.89 s | 0.87–0.88 s |
+| Executable size | 8.6 MB | 14.6 MB |
+| Books RSS | — | 29.5 MB |
+| Reading process high-water RSS | — | 40.9 MB |
+
+Reported page-turn latency was 360 ms for PDF, 360 ms for EPUB and 700 ms
+for CBZ; 300 injected page turns, 15 opens and 17 returns to Books succeeded.
+Memory grew about 0.8 MB over five cycles; thread and descriptor counts returned
+to their starting values. Retained RSS after book close is not proof of a leak
+or proof of its absence. No OOM, watchdog stop or refresh collision was reported.
+Xorg retained passive framebuffer/input handles; exclusive hardware ownership
+and physical finger behavior are not qualified by this experiment.
+
+E.1A addresses the missing presentation-stage instrumentation and truncated
+Home Books label. The existing `reader_presented page=N marker=M` log line
+remains unchanged. An additional line, emitted only after a successful,
+non-colliding refresh and unchanged observed display generation, has the form:
+
+```text
+reader_presentation_timing page=N marker=M render_us=R copy_us=C compose_us=P refresh_us=F
+```
+
+All durations are monotonic elapsed microseconds. Render measures
+`ReaderSession::render_selected` (not just a native decoder), copy measures
+the owned pixel allocation/copy, compose measures framebuffer composition,
+and refresh measures the blocking full refresh call. These stages exclude
+open/layout, request scheduling, worker-to-UI delivery, input handling,
+and position acknowledgment/persistence; their sum is not end-to-end
+page-turn latency. No timings are emitted for discarded or interrupted
+presentations. The Books control retains its existing geometry and hit area;
+its label uses scale 6 to fit without ellipsis.
+
+The optional `IGNITE_READER_BUILD_APP_RELEASE=1` validator produces ordinary
+and reader-enabled release artifacts with matched flags. E.1A normalizes the
+output directory to an absolute path before invoking the verifier, additionally
+checks the stripped ordinary executable against its inspectable counterpart,
+and lists hashes for exactly the four current artifacts. It remains a
+developer-only build path, not customer release packaging.
+
+#### Idle CPU investigation (D5), not a runtime optimization
+
+The operator reported about 28% CPU at notebook Home (including production)
+and 7% in Books/reader. The notebook runtime's WouldBlock path sleeps 1 ms;
+the nested reader/library loops sleep 2 ms. The outer runtime also repeatedly
+checks display authority, control/job state, touch arbitration and input.
+This is a source-level lead, not attribution of the measured CPU difference.
+
+Before changing polling cadence or input behavior, capture matched, bounded
+idle samples of ordinary and reader-enabled Home, Books and an open book
+on the isolated device. Record CPU normalization (one core vs system-wide),
+per-thread user/system CPU deltas, context-switch rates, runnable state and
+available memory. Where supported, capture a short sampling profile with
+symbols matching the exact binary; otherwise report profiling unavailable.
+Separate the main runtime thread from input pumps, display watcher and
+sync workers. Keep equivalent firmware, screen state, pen proximity,
+touch activity, sync configuration and background workloads. Compare
+repeated samples and preserve the raw evidence. Only then propose a targeted
+change, with pen latency, touch arbitration, lifecycle and notebook
+regression tests. E.1A does not alter the idle cadence.
+
+E.2 must requalify the changed binary and visual/latency behavior on hardware.
+The reported D1, D2 and D4 details are not available in the summary and need
+to be recovered from the private E.1 report before closing their triage.
+E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
+soak. The reader remains off by default.
+
 ### Document identity ownership
 
 `Book::open_path_identified(path, known)` binds the identity while opening. The existing path
