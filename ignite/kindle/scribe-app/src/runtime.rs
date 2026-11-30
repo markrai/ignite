@@ -6690,7 +6690,8 @@ mod dev_trigger_tests {
         let cfg = default_config(8000, false, &args).unwrap();
         assert!(!cfg.enable_dev_triggers);
         let enabled = cfg.enable_dev_triggers;
-        let library: Option<DevLibraryOp> = peek_dev_trigger(enabled, || panic!("unexpected probe"));
+        let library: Option<DevLibraryOp> =
+            peek_dev_trigger(enabled, || panic!("unexpected probe"));
         let notebook: Option<DevNotebookOp> =
             peek_dev_trigger(enabled, || panic!("unexpected probe"));
         assert!(library.is_none());
