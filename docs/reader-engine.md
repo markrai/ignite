@@ -1096,6 +1096,78 @@ resume where possible; do not claim these passed from injected input.
 Only then decide whether event-driven main-loop scheduling or clock
 consolidation is worthwhile.
 
+#### E.1B.5 measured qualification and E.1B.6 idle clock consolidation
+
+The operator reported `E1B5_OPTIMIZATION_PASS` under the supervised
+production-device exception. Three 60-second windows per state were
+compared, with the old binary rerun in the same session. CPU is
+normalized to one logical CPU.
+
+| State | App CPU before | App CPU after | Input pumps after |
+| --- | ---: | ---: | ---: |
+| Ordinary Home | 7.13% | 3.73% | 0.17% combined |
+| Reader-enabled Home | 7.19% | 3.69% | 0.17% combined |
+| Notebook | 7.35% | 3.81% | 0.18% combined |
+| Books/PDF/EPUB | 6.5–6.9% | 5.0–5.5% | 0.27–0.28% combined |
+
+The reported fsp CPU was 0.32%, context switches and interrupts roughly
+halved, and memory was unchanged. All three provisional CPU targets
+were met. Idle pumps performed approximately 20 syscalls/s each,
+with poll timeouts 100.2 ms apart. Typical pen delivery to the pump
+improved from 0.65 ms to 0.17 ms; worst observed delivery improved from
+2.6 ms to 1.0 ms. Injected pen, eraser, ordering, persistence, palm
+arbitration, silent proximity exit, reader and backlog checks passed.
+Injected pen contact-to-first-screen-change p95 was 50 ms versus 51 ms.
+Artificial extreme bursts overflowed the kernel queue on both builds;
+stroke cancellation was clean. This does not establish physical input
+or suspend/resume qualification. D1 remains a deployment blocker.
+
+Shutdown was safe, without input, and took 0.30–0.36 s versus 0.17 s
+before. The bounded pump wait is retained. Production was restored
+with an identical 1,835-file manifest. The operator reported deletion
+of redundant interim evidence copies; complete verified device logs
+were retained, but the evidence handling rule was violated and the
+report records the incident.
+
+The remaining Home cost is primarily the runtime loop, with estimated
+clock-read cost of 1.5–2.0 CPU points. The Books/reader main thread
+unexpectedly increased from about 1.9% to 5.2%; CPU frequency and
+idle-state changes are a hypothesis, not established attribution.
+
+E.1B.6 makes three limited changes in the ordinary runtime:
+
+- Skip the launch diagnostics clock once the one-shot statistics
+  record has been emitted.
+- Skip inbound quiet-time and apply timing checks when sync is not
+  configured. Preserve the existing sync-enabled guard, readiness,
+  apply start/end measurement and materialization behavior.
+- Reuse the proximity sample for the subsequent touch timer tick
+  only when the touch queue produced no item. After any dequeued
+  item, take a fresh timestamp. Existing input-event, display,
+  persistence and active-operation timestamps remain fresh.
+
+This does not cache time across an input drain or a blocking
+operation, change clock domains, alter polling cadence, introduce
+new synchronization, or modify reader-loop scheduling. The effect
+in a sync-enabled production configuration may be smaller than in
+an isolated no-sync run.
+
+E.1B.7 must compare the previous and new release builds under
+matched conditions, including disposable sync-off and sync-enabled
+configurations where feasible. Measure per-thread CPU, actual
+clock syscall counts, dispatch latency, context switches and
+read-only CPU frequency/idle-state statistics where available.
+Verify touch timers, stationary long press, pen quiet windows,
+inbound sync quiet-time and apply timing, reader handoff, and safe
+shutdown. Do not infer battery runtime directly from CPU percentages
+or claim physical pen/touch or sleep/wake passed from injection.
+Determine the next optimization from the measured residual cost.
+
+Existing production memory readings (121–131 MB plateau, variable
+startup and approximately 55 MB allocation) are a separate lead,
+not a confirmed leak or reader regression. No additional production
+memory tests were performed in E.1B.5.
+
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
