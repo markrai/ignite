@@ -44,6 +44,10 @@ impl OwnedFd {
         self.0
     }
 
+    pub fn wait_readable(&self) -> PlatformResult<()> {
+        wait_readable(self.0, 100).map(|_| ())
+    }
+
     /// `read(2)` into `buf`. Returns `Ok(None)` for `EAGAIN`/`EWOULDBLOCK`, `Ok(Some(0))` for EOF.
     pub fn read(&self, buf: &mut [u8]) -> PlatformResult<Option<usize>> {
         loop {
@@ -59,6 +63,38 @@ impl OwnedFd {
             }
         }
     }
+}
+
+fn wait_readable(fd: i32, timeout_ms: i32) -> PlatformResult<bool> {
+    let mut entry = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut entry, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(PlatformError::Io(format!("input poll: {err}")));
+    }
+    if rc == 0 {
+        return Ok(false);
+    }
+    if entry.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(PlatformError::Io(format!(
+            "input poll failed: revents={:#x}",
+            entry.revents
+        )));
+    }
+    if entry.revents & libc::POLLIN != 0 {
+        return Ok(true);
+    }
+    Err(PlatformError::Io(format!(
+        "input poll ended: revents={:#x}",
+        entry.revents
+    )))
 }
 
 impl Drop for OwnedFd {
@@ -209,4 +245,44 @@ pub fn query_device_snapshot(
         y,
         pressure,
     })
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[test]
+    fn idle_readiness_times_out_and_pending_bytes_are_not_consumed() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        assert!(!wait_readable(reader.as_raw_fd(), 10).unwrap());
+        writer.write_all(b"ab").unwrap();
+        assert!(wait_readable(reader.as_raw_fd(), 100).unwrap());
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ab");
+        assert!(!wait_readable(reader.as_raw_fd(), 10).unwrap());
+    }
+
+    #[test]
+    fn readiness_wakes_for_new_input() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            writer.write_all(b"x").unwrap();
+        });
+        assert!(wait_readable(reader.as_raw_fd(), 2000).unwrap());
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_descriptor_is_a_terminal_error() {
+        assert!(wait_readable(i32::MAX, 0).is_err());
+    }
 }

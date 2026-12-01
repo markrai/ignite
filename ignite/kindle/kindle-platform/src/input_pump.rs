@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+#[cfg(test)]
 use std::time::Duration;
 
 use crate::error::{PlatformError, PlatformResult};
@@ -67,7 +68,11 @@ impl InputPump {
                 prox_t.store(encode_proximity(src.tool_in_proximity()), Ordering::SeqCst);
                 match polled {
                     Ok(SourcePoll::WouldBlock) => {
-                        thread::sleep(Duration::from_millis(1));
+                        if let Err(e) = src.wait_for_input() {
+                            prox_t.store(PROX_UNKNOWN, Ordering::SeqCst);
+                            let _ = tx.send(PumpMsg::Err(e.to_string()));
+                            break;
+                        }
                     }
                     Ok(item) => {
                         let is_end = matches!(item, SourcePoll::EndOfStream);
@@ -401,6 +406,35 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(seen_in && seen_out, "in={seen_in} out={seen_out}");
+        pump.stop_and_join();
+    }
+
+    struct FailedWaitSource;
+
+    impl StylusSource for FailedWaitSource {
+        fn poll_event(&mut self) -> PlatformResult<SourcePoll> {
+            Ok(SourcePoll::WouldBlock)
+        }
+
+        fn wait_for_input(&self) -> PlatformResult<()> {
+            Err(PlatformError::Io("readiness failure".into()))
+        }
+
+        fn tool_in_proximity(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn readiness_failure_invalidates_proximity_and_ends_pump() {
+        let mut pump = InputPump::start(FailedWaitSource);
+        let result = recv_timeout(&mut pump, Duration::from_secs(2));
+        assert!(matches!(result, Err(PlatformError::Io(_))));
+        assert_eq!(pump.tool_in_proximity(), None);
+        assert!(matches!(
+            recv_timeout(&mut pump, Duration::from_secs(2)).unwrap(),
+            Some(SourcePoll::EndOfStream)
+        ));
         pump.stop_and_join();
     }
 

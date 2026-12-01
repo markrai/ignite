@@ -1042,6 +1042,60 @@ deployment; D4 is an operator configuration issue. The reported temporary
 production RSS rise during sync catch-up also remains a separate
 unqualified observation, not evidence of a reader memory regression.
 
+#### E.1B.3 measured qualification and E.1B.4 input readiness
+
+The operator reported E.1B.3 PASS under the supervised production-device
+exception. The old build was rerun in the same session, and explicit
+trigger opt-in on the new build reproduced the old CPU/FUSE cost.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Ordinary Home app CPU | 28.1% | 7.1% |
+| Notebook app CPU | 31.8% | 7.35% |
+| fsp CPU | 29–35% | 0.28% |
+| Home app + fsp CPU | 57% | 7.4% |
+| System context switches/s | 15,100 | 5,000 |
+| Books/PDF/EPUB app CPU | ~6.7% | unchanged |
+
+Default mode made zero trigger-file probes, even with all ten files
+present; opt-in retained one-shot, priority and idle-only behavior.
+Injected notebook, ink persistence, undo, eraser, touch suppression,
+reader position restore and shutdown regressions passed. Reported pen
+latency was unchanged (30 ms typical, 50 ms p95). Production was restored
+with data unchanged. Physical gestures and sleep/wake remain unqualified.
+The reported production RSS of 131 MB after three hours is a separate
+memory investigation.
+
+The residual Home load was attributed to input pumps (4.0 CPU points)
+and the main runtime loop (3.1 points, roughly one third clock reads).
+Consequently input readiness precedes main-loop scheduling work.
+
+E.1B.4 keeps the evdev sources nonblocking and drains their buffered
+records and kernel queue as before. Only after WouldBlock do Linux
+input pumps wait for descriptor readiness via poll(2), with a bounded
+100 ms timeout to recheck the existing shutdown flag. A readable
+descriptor wakes the wait immediately, not after the timeout. EINTR
+returns to the pump loop; terminal poll errors flow through the existing
+error/end-of-stream paths. Pen wait failure invalidates proximity.
+Generic stylus sources retain the prior 1 ms fallback wait. No change
+to decoder, FIFO ordering, touch observation versus pen grab ownership,
+main-loop cadence, display authority, or persistence is intended.
+
+Host tests cover idle timeout, readiness after input, non-consuming
+readiness and invalid descriptor failure, plus stylus pump readiness
+failure. The new timeout limits idle wait, not total join duration
+under a busy source or scheduler stall. Host CI is not physical evidence.
+
+Next: repeat matched E.1B.3 measurements on the new binaries, record
+per-pump CPU and idle read/poll syscall counts, verify FIFO delivery,
+pen proximity including silent exit, gap recovery, touch arbitration,
+shutdown without input, and input dispatch latency. Exercise device
+loss/error using a safe disposable host fixture, not by interfering
+with production Kindle devices. Verify actual pen/touch and suspend/
+resume where possible; do not claim these passed from injected input.
+Only then decide whether event-driven main-loop scheduling or clock
+consolidation is worthwhile.
+
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
