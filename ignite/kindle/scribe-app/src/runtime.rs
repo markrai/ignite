@@ -1023,6 +1023,14 @@ pub struct RuntimeConfig {
     reader_library: Option<crate::reader_engine::app::ReaderPaths>,
 }
 
+fn touch_tick_ms(proximity_ms: u64, touch_item_seen: bool, now_ms: impl FnOnce() -> u64) -> u64 {
+    if touch_item_seen {
+        now_ms()
+    } else {
+        proximity_ms
+    }
+}
+
 fn peek_dev_trigger<T>(enabled: bool, peek: impl FnOnce() -> Option<T>) -> Option<T> {
     if enabled {
         peek()
@@ -3366,20 +3374,25 @@ fn present_ui(
 /// S2C: apply staged inbound server operations at an idle safe point (no gesture, no modal,
 /// display valid), then reload the durable library/notebook/page and present ONE coherent
 /// frame. Materialization never authors local sync operations (RemoteMaterialization origin).
-/// Sync problems fault sync only; the notebook keeps working. `Ok(true)` = something ran.
-fn apply_inbound_at_safe_point(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<bool, String> {
-    let Some(result) =
-        crate::sync_outbound::with_global(|s| s.inbound_ready().then(|| s.apply_inbound()))
-            .flatten()
+/// Sync problems fault sync only; the notebook keeps working. `Some` carries the apply start time.
+fn apply_inbound_at_safe_point(
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+) -> Result<Option<u64>, String> {
+    let Some((t_apply, result)) = crate::sync_outbound::with_global(|s| {
+        s.inbound_ready()
+            .then(|| (ctrl.transport().now_us(), s.apply_inbound()))
+    })
+    .flatten()
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let applied = match result {
         Ok(Some(a)) => a,
-        Ok(None) => return Ok(false),
+        Ok(None) => return Ok(None),
         Err(e) => {
             eprintln!("sync_inbound_fault detail={e}");
-            return Ok(false);
+            return Ok(None);
         }
     };
     println!(
@@ -3392,11 +3405,11 @@ fn apply_inbound_at_safe_point(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Res
         applied.report
     );
     if !applied.report.changed() {
-        return Ok(true);
+        return Ok(Some(t_apply));
     }
     reload_after_inbound(x, ctrl)
         .map_err(|e| format!("FATAL: inbound materialized but reload failed: {e}"))?;
-    Ok(true)
+    Ok(Some(t_apply))
 }
 
 /// Rebind the runtime to the (remotely changed) durable state. Replica-local UI state (view,
@@ -5299,6 +5312,7 @@ pub fn run_page_session(
             && pending_ui.is_none()
             && !ui.modal_open()
             && import_run.is_none()
+            && cfg.sync_dir.is_some()
             && !matches!(
                 lasso,
                 LassoState::LassoDrawing { .. } | LassoState::Moving { .. }
@@ -5309,9 +5323,8 @@ pub fn run_page_session(
                 src.backlog(),
             )
         {
-            let t_apply = ctrl.transport().now_us();
             let applied = apply_inbound_at_safe_point(&mut ui_exec!(), &mut ctrl);
-            if matches!(applied, Ok(true)) {
+            if let Ok(Some(t_apply)) = &applied {
                 // A real remote materialization invalidates replica-local object addresses.
                 // The materializer's presentation has already replaced any transient overlay.
                 lasso.clear();
@@ -5319,15 +5332,15 @@ pub fn run_page_session(
                 cached_move_ids = None;
                 last_move_undo = None;
                 let end = ctrl.transport().now_us();
-                let dur = end.saturating_sub(t_apply);
+                let dur = end.saturating_sub(*t_apply);
                 inbound_apply_count += 1;
                 inbound_apply_max_us = inbound_apply_max_us.max(dur);
                 input_lag.blocked("inbound_apply", dur, end);
                 println!("sync_inbound_main_thread_ms={}", dur / 1000);
             }
             match applied {
-                Ok(true) => continue,
-                Ok(false) => {}
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
                 Err(e) => {
                     eprintln!("error: {e}");
                     let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
@@ -5503,15 +5516,18 @@ pub fn run_page_session(
         // F11.3 palm arbitration: sample tool proximity (the parser emits no event when the pen
         // leaves range). Suppression poisons any finger contact already down.
         let proximity = src.tool_in_proximity();
-        touch_arb.on_proximity(proximity, ms_since_start(Instant::now()));
+        let proximity_ms = ms_since_start(Instant::now());
+        touch_arb.on_proximity(proximity, proximity_ms);
         if proximity.is_some() && proximity != logged_proximity {
             println!("stylus_proximity in_range={}", proximity == Some(true));
             logged_proximity = proximity;
         }
         let mut touch_ended = false;
+        let mut touch_item_seen = false;
         let mut touch_fatal: Option<String> = None;
         if let Some((pump, mapping)) = touch.as_ref() {
             while let Some((at, item)) = pump.try_next() {
+                touch_item_seen = true;
                 if touch_fatal.is_some() {
                     break;
                 }
@@ -5749,7 +5765,9 @@ pub fn run_page_session(
             }
         }
         if touch_fatal.is_none() {
-            let tick_ms = ms_since_start(Instant::now());
+            let tick_ms = touch_tick_ms(proximity_ms, touch_item_seen, || {
+                ms_since_start(Instant::now())
+            });
             if let Some(action) = touch_arb.on_tick(tick_ms, router.display_valid()) {
                 if let Err(e) = handle_lasso_action(
                     action,
@@ -6723,5 +6741,20 @@ mod dev_trigger_tests {
             }),
             Some(DevNotebookOp::DeleteCurrent)
         );
+    }
+}
+
+#[cfg(test)]
+mod idle_clock_tests {
+    use super::*;
+
+    #[test]
+    fn empty_touch_drain_reuses_proximity_sample() {
+        assert_eq!(touch_tick_ms(42, false, || panic!("unexpected clock")), 42);
+    }
+
+    #[test]
+    fn touch_drain_with_items_requires_fresh_clock() {
+        assert_eq!(touch_tick_ms(42, true, || 142), 142);
     }
 }
