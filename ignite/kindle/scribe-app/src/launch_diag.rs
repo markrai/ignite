@@ -366,7 +366,13 @@ impl LaunchDiag {
 
     /// Once after the diagnostic window, even if no further touch frames arrive.
     pub fn maybe_emit_stats(&mut self) {
-        self.maybe_emit_stats_at(launch_clock::elapsed_ms());
+        self.maybe_emit_stats_with(launch_clock::elapsed_ms);
+    }
+
+    fn maybe_emit_stats_with(&mut self, elapsed_ms: impl FnOnce() -> u128) {
+        if !self.stats_emitted {
+            self.maybe_emit_stats_at(elapsed_ms());
+        }
     }
 
     pub fn maybe_emit_stats_at(&mut self, launch_ms: u128) {
@@ -424,6 +430,16 @@ mod tests {
     use super::*;
     use kindle_platform::{KernelTimestamp, TouchContact, TouchFrame, TouchLift};
     use std::time::Duration;
+
+    #[test]
+    fn emitted_stats_do_not_read_clock_again() {
+        let mut diag = LaunchDiag::new();
+        diag.maybe_emit_stats_with(|| WINDOW_MS);
+        assert!(!diag.stats_emitted());
+        diag.maybe_emit_stats_with(|| WINDOW_MS + 1);
+        assert!(diag.stats_emitted());
+        diag.maybe_emit_stats_with(|| panic!("unexpected diagnostic clock"));
+    }
 
     fn frame_n(n: usize) -> TouchFrame {
         TouchFrame {
