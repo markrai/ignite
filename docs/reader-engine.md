@@ -1168,6 +1168,136 @@ startup and approximately 55 MB allocation) are a separate lead,
 not a confirmed leak or reader regression. No additional production
 memory tests were performed in E.1B.5.
 
+#### E.1B.7 qualification of the v0.9.25 source candidate
+
+The operator reported `E1B7_QUALIFICATION_PASS` for source candidate
+`1989504` (still versioned 0.9.24 at the time) under the supervised
+production-device exception. The candidate was not installed over production.
+The 77551a7 baseline was rerun in the same session; its results reproduced
+E.1B.5 within 0.02 CPU points. The values below are means of three 60-second
+idle windows, normalized to one logical CPU.
+
+| State | 77551a7 | 1989504 | Change |
+| --- | ---: | ---: | ---: |
+| Ordinary Home | 3.73% | 3.19% | −15% |
+| Ordinary Home, official customer binary | — | 3.19% | — |
+| Reader-enabled Home | 3.69% | 3.16% | −14% |
+| Notebook | 3.81% | 3.25% | −15% |
+| Books / PDF / EPUB | 5.00 / 5.46 / 5.47% | 4.98 / 5.48 / 5.41% | unchanged |
+| Ordinary Home, sync enabled | 4.03% | 3.83% | −5% |
+
+fsp stayed at 0.2–0.4%. RSS, PSS and thread counts were unchanged.
+
+Clock reads were measured on the main thread. Each read on this kernel costs
+two syscalls: `clock_gettime64` fails with ENOSYS, then `clock_gettime` runs.
+
+| State | Reads per loop before | after | App syscalls/s before → after |
+| --- | ---: | ---: | ---: |
+| Home | 5 | 1 | 9,236 → 2,631 |
+| Notebook | 6 | 2 | 10,812 → 4,331 |
+| Home, sync enabled | 5 | 3 | 9,242 → 6,033 |
+| Books / PDF / EPUB | 2 | 2 | ≈1,935 (unchanged) |
+
+The sync-enabled runs used a disposable development ledger and token
+(developer `config.json`, so pairing and discovery were not exercised).
+The operator reported:
+
+- Outbound capture, upload and acknowledgement worked.
+- A remote stroke from a second disposable replica was staged while the pen
+  hovered, held, and applied 1.56 s after proximity exit (the quiet window is
+  1.5 s). With no pen present, it was applied 70 ms after staging.
+- Strokes persisted across relaunch and matched the server snapshot.
+- Without `--sync-dir`, the inbound quiet-time check no longer runs.
+
+Injected tests on the official customer binary passed:
+
+- ordering, rapid strokes, eraser, undo and side-button navigation;
+- silent proximity exit, finger after withdrawal, hover and palm arbitration;
+- chrome auto-hide at 3,000 ms;
+- stationary long press: 600 ms and 1,000 ms holds entered lasso, a 300 ms
+  hold remained a tap.
+
+There were 52 durable strokes. Pen contact-to-first-framebuffer-change was
+40/50 ms (p50/p95), against 40/51 ms on 77551a7. Pump delivery and
+Down-to-display timings were equivalent.
+
+In an operator-assisted physical session on the customer binary, the operator
+reported that all ten pen and touch steps behaved as expected, and a repeated
+finger-after-withdrawal step confirmed the 700 ms window and toolbar timer.
+The app recorded 27/27 durable strokes, including fast scribbling, with no
+input-stream gaps. One unexplained 9 ms finger contact before pen arrival
+produced no action, consistent with palm reclassification but unconfirmed.
+
+The Books/reader main-thread increase observed in E.1B.5 was attributed with
+read-only cpuidle and cpufreq data. The governor is `ondemand` (600 MHz–2 GHz);
+the idle states are WFI, mcdi-cpu, mcdi-cluster and dpidle.
+
+| PDF idle | ae7b54c | 77551a7 / 1989504 |
+| --- | ---: | ---: |
+| App (main) CPU | 6.69% (1.94%) | 5.44–5.48% (5.17–5.20%) |
+| dpidle residency | 1% | 38–39% |
+| WFI residency | 49% | 5% |
+| Interrupts/s | 2,392 | 879–888 |
+| Frequency median | 1,702 MHz | 1,588 MHz |
+
+Without 1–2 ms pump wakeups, CPUs reach the deepest idle state between the
+reader loop's ~389 wakeups/s, and each wakeup bears the exit and cold-cache
+cost. Frequency differences (≈4% mean) do not explain the increase. Total app
+CPU and interrupts still fell. This is residency attribution, not an energy
+measurement.
+
+Lifecycle results are reported separately because they qualify different
+things:
+
+- **Harness:** passed on the customer binary and matched 77551a7. A lifecycle
+  harness drove the app side of the hosted protocol through
+  `--display-events-stdin` from a private FIFO; no system events were sent.
+  Invalidate drew the sleep screen and made pen input inert, restore
+  re-presented the UI, and host EOF ended the session cleanly in 0.26 s with
+  the grab released. This does not qualify genuine Kindle suspend/resume.
+- **Production sleep/wake:** an attempt on the installed v0.9.24 was
+  `NOT_OBSERVED`, because powerd never entered the screensaver.
+- **Customer lifecycle host:** the `scribe-lifecycle` binary is
+  byte-identical to the v0.9.24 host, and all display-event additions since
+  v0.9.24 are behind the `reader` feature.
+- **Genuine suspend/resume of the new version:** remains unqualified until
+  checked immediately after a supervised OTA, with rollback available.
+
+Shutdown was safe in every run: 0.20–0.35 s without sync, and 0.45–0.54 s
+with sync enabled. The operator reported that production was restored with
+an identical 1,835-file manifest and the unchanged v0.9.24 executable. The
+production memory plateau remains a separate investigation and was not
+retested.
+
+Evidence handling had limitations. The raw 1 Hz power-state samples from the
+production sleep attempt were deleted on the device after only a summary was
+retained, and E.1B.5 interim copies were deleted earlier. The conclusions do
+not depend on them, but the evidence rule was again not met.
+
+The official customer build contains no MuPDF or reader-engine symbols. Its
+package contains no reader components, and `validate_stage.py` passes.
+
+The E.1A fixes from PR #48 are implemented in source:
+
+- **D3:** `reader_presentation_timing` lines appeared on hardware in E.1B.3
+  through E.1B.7, for example render 16–32 ms, compose about 4.5 ms and
+  refresh about 369 ms.
+- **D6:** the scale-6 Books label rendered untruncated in a device
+  framebuffer capture.
+
+Neither has been physically qualified by an operator.
+
+Experimental reader blockers remain:
+
+- D1: the standalone reader requires the Amazon GUI to be stopped, so there
+  is no hosted lifecycle or sleep/wake path.
+- Physical qualification of reader navigation, D3 and D6.
+- Reader-state idle cost (≈5% at about 389 loop wakeups/s).
+- The MuPDF distribution and licensing items listed under Remaining
+  limitations.
+
+The reader stays disabled in customer builds.
+
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
