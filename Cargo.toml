@@ -45,7 +45,7 @@ exclude = ["vendor/mupdf", "vendor/mupdf-sys"]
 [workspace.package]
 edition = "2021"
 license = "AGPL-3.0-only"
-version = "0.9.24"
+version = "0.9.25"
 [workspace.dependencies]
 notebook-core = { path = "ignite/core/notebook-core", default-features = false }
 sync-protocol = { path = "ignite/core/sync-protocol" }
