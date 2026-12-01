@@ -150,10 +150,14 @@ impl TouchPump {
         let produced_t = Arc::clone(&produced_seq);
         let join = std::thread::spawn(move || {
             while !stop_t.load(Ordering::SeqCst) {
-                match src.poll() {
+                let polled = match src.poll() {
                     Ok(TouchPoll::WouldBlock) => {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        src.fd.wait_readable().map(|()| TouchPoll::WouldBlock)
                     }
+                    other => other,
+                };
+                match polled {
+                    Ok(TouchPoll::WouldBlock) => {}
                     Ok(item) => {
                         let end = item == TouchPoll::EndOfStream;
                         contact_t.store(
