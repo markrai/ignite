@@ -236,6 +236,10 @@ impl StylusSource for LinuxEvdevStylus {
         }
     }
 
+    fn wait_for_input(&self) -> PlatformResult<()> {
+        self.fd.wait_readable()
+    }
+
     fn mode(&self) -> SourceMode {
         self.mode
     }
