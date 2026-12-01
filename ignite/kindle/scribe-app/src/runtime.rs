@@ -3374,25 +3374,20 @@ fn present_ui(
 /// S2C: apply staged inbound server operations at an idle safe point (no gesture, no modal,
 /// display valid), then reload the durable library/notebook/page and present ONE coherent
 /// frame. Materialization never authors local sync operations (RemoteMaterialization origin).
-/// Sync problems fault sync only; the notebook keeps working. `Some` carries the apply start time.
-fn apply_inbound_at_safe_point(
-    x: &mut UiExec<'_>,
-    ctrl: &mut KindleCtrl,
-) -> Result<Option<u64>, String> {
-    let Some((t_apply, result)) = crate::sync_outbound::with_global(|s| {
-        s.inbound_ready()
-            .then(|| (ctrl.transport().now_us(), s.apply_inbound()))
-    })
-    .flatten()
+/// Sync problems fault sync only; the notebook keeps working. `Ok(true)` = something ran.
+fn apply_inbound_at_safe_point(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<bool, String> {
+    let Some(result) =
+        crate::sync_outbound::with_global(|s| s.inbound_ready().then(|| s.apply_inbound()))
+            .flatten()
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let applied = match result {
         Ok(Some(a)) => a,
-        Ok(None) => return Ok(None),
+        Ok(None) => return Ok(false),
         Err(e) => {
             eprintln!("sync_inbound_fault detail={e}");
-            return Ok(None);
+            return Ok(false);
         }
     };
     println!(
@@ -3405,11 +3400,11 @@ fn apply_inbound_at_safe_point(
         applied.report
     );
     if !applied.report.changed() {
-        return Ok(Some(t_apply));
+        return Ok(true);
     }
     reload_after_inbound(x, ctrl)
         .map_err(|e| format!("FATAL: inbound materialized but reload failed: {e}"))?;
-    Ok(Some(t_apply))
+    Ok(true)
 }
 
 /// Rebind the runtime to the (remotely changed) durable state. Replica-local UI state (view,
@@ -5323,8 +5318,9 @@ pub fn run_page_session(
                 src.backlog(),
             )
         {
+            let t_apply = ctrl.transport().now_us();
             let applied = apply_inbound_at_safe_point(&mut ui_exec!(), &mut ctrl);
-            if let Ok(Some(t_apply)) = &applied {
+            if matches!(applied, Ok(true)) {
                 // A real remote materialization invalidates replica-local object addresses.
                 // The materializer's presentation has already replaced any transient overlay.
                 lasso.clear();
@@ -5332,15 +5328,15 @@ pub fn run_page_session(
                 cached_move_ids = None;
                 last_move_undo = None;
                 let end = ctrl.transport().now_us();
-                let dur = end.saturating_sub(*t_apply);
+                let dur = end.saturating_sub(t_apply);
                 inbound_apply_count += 1;
                 inbound_apply_max_us = inbound_apply_max_us.max(dur);
                 input_lag.blocked("inbound_apply", dur, end);
                 println!("sync_inbound_main_thread_ms={}", dur / 1000);
             }
             match applied {
-                Ok(Some(_)) => continue,
-                Ok(None) => {}
+                Ok(true) => continue,
+                Ok(false) => {}
                 Err(e) => {
                     eprintln!("error: {e}");
                     let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
