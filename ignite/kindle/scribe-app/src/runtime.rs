@@ -1023,6 +1023,14 @@ pub struct RuntimeConfig {
     reader_library: Option<crate::reader_engine::app::ReaderPaths>,
 }
 
+fn touch_tick_ms(proximity_ms: u64, touch_item_seen: bool, now_ms: impl FnOnce() -> u64) -> u64 {
+    if touch_item_seen {
+        now_ms()
+    } else {
+        proximity_ms
+    }
+}
+
 fn peek_dev_trigger<T>(enabled: bool, peek: impl FnOnce() -> Option<T>) -> Option<T> {
     if enabled {
         peek()
@@ -5299,6 +5307,7 @@ pub fn run_page_session(
             && pending_ui.is_none()
             && !ui.modal_open()
             && import_run.is_none()
+            && cfg.sync_dir.is_some()
             && !matches!(
                 lasso,
                 LassoState::LassoDrawing { .. } | LassoState::Moving { .. }
@@ -5503,15 +5512,18 @@ pub fn run_page_session(
         // F11.3 palm arbitration: sample tool proximity (the parser emits no event when the pen
         // leaves range). Suppression poisons any finger contact already down.
         let proximity = src.tool_in_proximity();
-        touch_arb.on_proximity(proximity, ms_since_start(Instant::now()));
+        let proximity_ms = ms_since_start(Instant::now());
+        touch_arb.on_proximity(proximity, proximity_ms);
         if proximity.is_some() && proximity != logged_proximity {
             println!("stylus_proximity in_range={}", proximity == Some(true));
             logged_proximity = proximity;
         }
         let mut touch_ended = false;
+        let mut touch_item_seen = false;
         let mut touch_fatal: Option<String> = None;
         if let Some((pump, mapping)) = touch.as_ref() {
             while let Some((at, item)) = pump.try_next() {
+                touch_item_seen = true;
                 if touch_fatal.is_some() {
                     break;
                 }
@@ -5749,7 +5761,9 @@ pub fn run_page_session(
             }
         }
         if touch_fatal.is_none() {
-            let tick_ms = ms_since_start(Instant::now());
+            let tick_ms = touch_tick_ms(proximity_ms, touch_item_seen, || {
+                ms_since_start(Instant::now())
+            });
             if let Some(action) = touch_arb.on_tick(tick_ms, router.display_valid()) {
                 if let Err(e) = handle_lasso_action(
                     action,
@@ -6723,5 +6737,20 @@ mod dev_trigger_tests {
             }),
             Some(DevNotebookOp::DeleteCurrent)
         );
+    }
+}
+
+#[cfg(test)]
+mod idle_clock_tests {
+    use super::*;
+
+    #[test]
+    fn empty_touch_drain_reuses_proximity_sample() {
+        assert_eq!(touch_tick_ms(42, false, || panic!("unexpected clock")), 42);
+    }
+
+    #[test]
+    fn touch_drain_with_items_requires_fresh_clock() {
+        assert_eq!(touch_tick_ms(42, true, || 142), 142);
     }
 }
