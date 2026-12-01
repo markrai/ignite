@@ -174,6 +174,11 @@ pub trait StylusSource {
         SourceMode::NonBlocking
     }
 
+    fn wait_for_input(&self) -> PlatformResult<()> {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        Ok(())
+    }
+
     /// Current `BTN_TOOL_PEN` / `BTN_TOOL_RUBBER` proximity, if the source tracks it.
     ///
     /// Read-only observation of already-parsed tool state: the parser emits no event when a
