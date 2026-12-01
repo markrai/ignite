@@ -409,6 +409,35 @@ mod tests {
         pump.stop_and_join();
     }
 
+    struct FailedWaitSource;
+
+    impl StylusSource for FailedWaitSource {
+        fn poll_event(&mut self) -> PlatformResult<SourcePoll> {
+            Ok(SourcePoll::WouldBlock)
+        }
+
+        fn wait_for_input(&self) -> PlatformResult<()> {
+            Err(PlatformError::Io("readiness failure".into()))
+        }
+
+        fn tool_in_proximity(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn readiness_failure_invalidates_proximity_and_ends_pump() {
+        let mut pump = InputPump::start(FailedWaitSource);
+        let result = recv_timeout(&mut pump, Duration::from_secs(2));
+        assert!(matches!(result, Err(PlatformError::Io(_))));
+        assert_eq!(pump.tool_in_proximity(), None);
+        assert!(matches!(
+            recv_timeout(&mut pump, Duration::from_secs(2)).unwrap(),
+            Some(SourcePoll::EndOfStream)
+        ));
+        pump.stop_and_join();
+    }
+
     #[test]
     fn scripted_sources_report_unknown_proximity() {
         let pump = InputPump::start(ScriptedStylus::new(Vec::new()));
