@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+#[cfg(test)]
 use std::time::Duration;
 
 use crate::error::{PlatformError, PlatformResult};
@@ -67,7 +68,11 @@ impl InputPump {
                 prox_t.store(encode_proximity(src.tool_in_proximity()), Ordering::SeqCst);
                 match polled {
                     Ok(SourcePoll::WouldBlock) => {
-                        thread::sleep(Duration::from_millis(1));
+                        if let Err(e) = src.wait_for_input() {
+                            prox_t.store(PROX_UNKNOWN, Ordering::SeqCst);
+                            let _ = tx.send(PumpMsg::Err(e.to_string()));
+                            break;
+                        }
                     }
                     Ok(item) => {
                         let is_end = matches!(item, SourcePoll::EndOfStream);
