@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.9.25] - 2026-12-01
+
+### Performance
+
+- Substantially reduced idle CPU usage on the Kindle by no longer checking for
+  developer-only trigger files during normal operation. These checks ran many
+  times per second against Kindle storage and also kept the Kindle's storage
+  service busy.
+- Pen and touch input now wait for hardware readiness instead of repeatedly
+  polling the input devices.
+- Eliminated redundant clock reads in the idle runtime loop.
+- In controlled testing on a Kindle Scribe, idle CPU usage on the Home screen
+  measured about 3–4%, compared with about 28% before these changes. The
+  associated storage-service CPU overhead (about 29%) was nearly eliminated.
+- Physical handwriting and touch-arbitration testing, together with notebook
+  persistence and sync checks, found no responsiveness regressions. Pen
+  contact to first ink remained about 40 ms.
+
+### Changed
+
+- Developer trigger files (`.scribe-dev-*`) are now ignored and left untouched
+  unless `scribe-app` is started with the explicit developer opt-in
+  `--enable-dev-triggers`. Customer launches do not use this option.
+
 ## [0.9.24] - 2026-11-09
 
 ### Added
