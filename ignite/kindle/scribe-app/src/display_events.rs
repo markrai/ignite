@@ -193,6 +193,7 @@ pub enum ReaderDisplaySource {
 #[cfg(feature = "reader")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReaderObservation {
+    pub source: ReaderDisplaySource,
     pub generation: u64,
     pub awake: bool,
     pub watcher_alive: bool,
@@ -217,6 +218,7 @@ impl DisplayEventReceiver {
             ReaderDisplaySource::Hosted => {
                 let observed = self.hosted_reader_observation();
                 ReaderObservation {
+                    source,
                     generation: observed.generation,
                     awake: observed.ready_awake(),
                     watcher_alive: observed.status == HostedMonitorStatus::Ready,
@@ -229,6 +231,7 @@ impl DisplayEventReceiver {
     pub fn reader_observation(&self) -> ReaderObservation {
         let state = self.counters.reader_state.load(Ordering::SeqCst);
         ReaderObservation {
+            source: ReaderDisplaySource::Standalone,
             generation: state >> 1,
             awake: state & 1 == 0,
             watcher_alive: self.counters.watcher_alive.load(Ordering::SeqCst),
@@ -515,7 +518,15 @@ unknown
         assert!(before.permits_presentation());
         assert!(before.retains_authority(before, false));
         assert!(!before.retains_authority(before, true));
+        let other_source = ReaderObservation {
+            source: ReaderDisplaySource::Standalone,
+            ..before
+        };
+        assert!(!before.retains_authority(other_source, false));
         relay.apply_line(RELAY_INVALIDATE);
+        let asleep = rx.reader_observation_for(ReaderDisplaySource::Hosted);
+        assert!(!asleep.permits_presentation());
+        assert!(!asleep.retains_authority(asleep, false));
         relay.apply_line(RELAY_RESTORE);
         let after = rx.reader_observation_for(ReaderDisplaySource::Hosted);
         assert!(after.permits_presentation());
