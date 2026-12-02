@@ -321,8 +321,7 @@ pub(super) fn run(
             .poll(devices.touch, devices.input, touch_allowed)
             .and_then(|gesture| view.gesture(gesture))
         {
-            if devices.retains_authority(observed) && finger.pen_quiet(devices.input)
-            {
+            if devices.retains_authority(observed) && finger.pen_quiet(devices.input) {
                 screen
                     .action(action)
                     .map_err(|error| format!("reader touch action: {error:?}"))?;
