@@ -1395,6 +1395,59 @@ The snapshot delivery path and actual Kindle powerd subscription
 semantics still require integrated harness and supervised device
 qualification. No physical qualification is claimed by this slice.
 
+##### E.2B.1: source-bound reader authority and handoff checks
+
+The reader display loops now select a display observation source explicitly
+and pass that same source through nested book sessions and the return to
+Home. An observation carries its source identity, generation, awake state
+and watcher status. A presentation or action remains eligible only while
+the original observation is awake, monitored, equal to a freshly sampled
+observation from the same source, and shutdown has not been requested.
+
+The hosted adapter maps the E.2A monitor state into this common observation
+without consulting the standalone watcher. Unknown, asleep, unavailable
+or lost monitoring cannot authorize a presentation. The adapter represents
+observed relay readiness only; it does not establish ongoing provider
+health or initial display authority. The runtime still explicitly selects
+the standalone source, and the existing refusal of hosted reader launch
+options remains in force.
+
+The following boundaries now revalidate the observation:
+
+- Pen-up and touch actions in the page reader.
+- Deferred Books actions after a preview worker settles.
+- Books composition, refresh submission and refresh completion.
+- Preview scheduling and Books navigation or preferences actions.
+- Return to Home before presentation, after presentation and after draining
+  the existing input queues.
+
+After a nested reader returns, Books resamples on a fresh iteration rather
+than composing using the observation from before the book was opened.
+Existing disarmed/idle controller checks, position acknowledgement rules,
+input drain bounds, touch barriers and ownership of framebuffer and input
+devices are retained. An already-requested stop returns before starting
+new reader/library work.
+
+These comparisons narrow stale-observation windows; they are not atomic
+exclusion against the system acquiring the panel between a check and a
+framebuffer write or ioctl. A real hosted handoff still needs the initial
+state, monitor-health and notebook display-authority contract described
+in E.2A, including handling invalidate/restore races and provider loss.
+Do not lift the hosted launch restriction based on the adapter alone.
+
+Host regression coverage checks source separation, unknown and asleep
+states, shutdown, loss of authority, and an invalidate/restore cycle
+between observations even when the final state is again awake.
+Integrated harness and physical regression checks remain required.
+
+Next, obtain narrowly scoped, read-only device evidence about the initial
+powerd state and available provider-loss indications; observe actual
+sleep/wake event ordering in an explicitly authorized session. Do not guess
+property values or infer successful monitoring merely from a live host
+pipe. Use that evidence for E.2B.2 hosted admission, then qualify ownership
+handoff and lifecycle on hardware in E.2C. Keep the experimental device
+directory protections and the ordinary release feature gate intact.
+
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
