@@ -71,9 +71,72 @@ pub fn relay_line_for_powerd_event(event: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayMonitor {
+    #[default]
+    Unavailable,
+    Unknown,
+    Awake,
+    Asleep,
+}
+
+impl DisplayMonitor {
+    pub fn from_subscriptions(invalidate: bool, restore: bool) -> Self {
+        if invalidate && restore {
+            Self::Unknown
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub fn observe(&mut self, event: &str) {
+        if *self == Self::Unavailable {
+            return;
+        }
+        match event {
+            EVENT_GOING_TO_SCREENSAVER => *self = Self::Asleep,
+            EVENT_EXITING_SCREENSAVER => *self = Self::Awake,
+            _ => {}
+        }
+    }
+
+    pub fn snapshot_line(self) -> &'static str {
+        match self {
+            Self::Unavailable => "display-monitor-v1 unavailable unknown",
+            Self::Unknown => "display-monitor-v1 ready unknown",
+            Self::Awake => "display-monitor-v1 ready awake",
+            Self::Asleep => "display-monitor-v1 ready asleep",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_requires_both_subscriptions() {
+        for (invalidate, restore) in [(false, false), (true, false), (false, true)] {
+            let mut monitor = DisplayMonitor::from_subscriptions(invalidate, restore);
+            monitor.observe(EVENT_EXITING_SCREENSAVER);
+            assert_eq!(
+                monitor.snapshot_line(),
+                "display-monitor-v1 unavailable unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_starts_unknown_and_tracks_only_proven_transitions() {
+        let mut monitor = DisplayMonitor::from_subscriptions(true, true);
+        assert_eq!(monitor.snapshot_line(), "display-monitor-v1 ready unknown");
+        monitor.observe("outOfScreenSaver");
+        assert_eq!(monitor, DisplayMonitor::Unknown);
+        monitor.observe(EVENT_GOING_TO_SCREENSAVER);
+        assert_eq!(monitor.snapshot_line(), "display-monitor-v1 ready asleep");
+        monitor.observe(EVENT_EXITING_SCREENSAVER);
+        assert_eq!(monitor.snapshot_line(), "display-monitor-v1 ready awake");
+    }
 
     #[test]
     fn ack_and_runresult_formats() {
