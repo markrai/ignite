@@ -6670,7 +6670,16 @@ pub fn default_config(
         ];
         protected.extend(sync_dir.as_deref());
         protected.extend(device_dir.as_deref());
-        reader_display::Launch::parse(args, &protected)?
+        let selection = reader_display::Launch::parse(args, &protected)?;
+        if selection.0.is_some() || selection.1.is_some() {
+            crate::reader_engine::app::validate_display_state_roots(
+                device_dir.as_deref(),
+                sync_dir.as_deref(),
+                &data_dir,
+                &protected[1..5],
+            )?;
+        }
+        selection
     };
     Ok(RuntimeConfig {
         fb_path,
