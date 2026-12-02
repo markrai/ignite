@@ -1,5 +1,5 @@
 use super::*;
-use crate::display_events::ReaderObservation;
+use crate::display_events::{ReaderDisplaySource, ReaderObservation};
 use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
 use crate::reader_engine::app::gesture::{Gesture, Tracker};
 use crate::reader_engine::app::library::{
@@ -94,8 +94,19 @@ pub(super) struct Devices<'a> {
     pub input: &'a mut InputPump,
     pub touch: Option<&'a (TouchPump, TouchMapping)>,
     pub display: &'a mut DisplayEventReceiver,
+    pub authority_source: ReaderDisplaySource,
     pub calibration: &'a DeviceCalibration,
     pub stop: &'a AtomicBool,
+}
+
+impl Devices<'_> {
+    fn observation(&self) -> ReaderObservation {
+        self.display.reader_observation_for(self.authority_source)
+    }
+
+    fn retains_authority(&self, expected: ReaderObservation) -> bool {
+        expected.retains_authority(self.observation(), self.stop.load(Ordering::SeqCst))
+    }
 }
 
 struct ReaderTouch {
@@ -223,7 +234,7 @@ pub(super) fn run(
     let start = Instant::now();
     let mut down = None;
     let mut visible = false;
-    let mut observed = devices.display.reader_observation();
+    let mut observed = devices.observation();
     let mut input_ready = false;
     let mut failure = None;
     let mut book_error = None;
@@ -232,14 +243,14 @@ pub(super) fn run(
     }
 
     while !screen.is_closed() {
-        let current = devices.display.reader_observation();
+        let current = devices.observation();
         if current.generation != observed.generation {
             screen.suspend();
             finger.reset(devices.touch);
             visible = false;
             input_ready = false;
             down = None;
-            if current.awake && current.watcher_alive {
+            if current.permits_presentation() {
                 screen.resume();
             }
         }
@@ -274,7 +285,7 @@ pub(super) fn run(
                     StylusEventKind::Move if down != action => down = None,
                     StylusEventKind::Up => {
                         if let Some(action) = down.take().filter(|old| Some(*old) == action) {
-                            if observed.awake && observed.watcher_alive && failure.is_none() {
+                            if failure.is_none() && devices.retains_authority(observed) {
                                 screen
                                     .action(action)
                                     .map_err(|error| format!("reader action: {error:?}"))?;
@@ -302,18 +313,12 @@ pub(super) fn run(
             }
         }
 
-        let touch_allowed = visible
-            && observed.awake
-            && observed.watcher_alive
-            && failure.is_none()
-            && !devices.stop.load(Ordering::SeqCst);
+        let touch_allowed = visible && failure.is_none() && devices.retains_authority(observed);
         if let Some(action) = finger
             .poll(devices.touch, devices.input, touch_allowed)
             .and_then(|gesture| view.gesture(gesture))
         {
-            if devices.display.reader_observation() == observed
-                && finger.pen_quiet(devices.input)
-                && !devices.stop.load(Ordering::SeqCst)
+            if devices.retains_authority(observed) && finger.pen_quiet(devices.input)
             {
                 screen
                     .action(action)
@@ -323,12 +328,8 @@ pub(super) fn run(
 
         let notice = screen
             .tick_with(start.elapsed(), |pixels, total| {
-                let before = devices.display.reader_observation();
-                if before != observed
-                    || !before.awake
-                    || !before.watcher_alive
-                    || devices.stop.load(Ordering::SeqCst)
-                {
+                let before = devices.observation();
+                if !observed.retains_authority(before, devices.stop.load(Ordering::SeqCst)) {
                     return Presentation::Interrupted;
                 }
                 let transport = devices.ctrl.transport_mut();
@@ -343,17 +344,17 @@ pub(super) fn run(
                     return Presentation::Failed(error);
                 }
                 let compose_elapsed = compose_start.elapsed();
-                if devices.display.reader_observation() != before
-                    || devices.stop.load(Ordering::SeqCst)
-                {
+                if !before.retains_authority(
+                    devices.display.reader_observation_for(devices.authority_source),
+                    devices.stop.load(Ordering::SeqCst),
+                ) {
                     return Presentation::Interrupted;
                 }
                 let refresh_start = Instant::now();
                 let result = transport.refresh_full();
                 let refresh_elapsed = refresh_start.elapsed();
                 finger.reset(devices.touch);
-                let after = devices.display.reader_observation();
-                if after != before || devices.stop.load(Ordering::SeqCst) {
+                if !devices.retains_authority(before) {
                     visible = false;
                     input_ready = false;
                     down = None;
@@ -404,8 +405,8 @@ pub(super) fn run(
     if devices.stop.load(Ordering::SeqCst) {
         return Ok(None);
     }
-    let current = devices.display.reader_observation();
-    if current != observed || !current.awake || !current.watcher_alive {
+    let current = devices.observation();
+    if !observed.retains_authority(current, devices.stop.load(Ordering::SeqCst)) {
         return Err("reader handoff lost display authority".into());
     }
     Ok(Some((current, book_error)))
@@ -460,7 +461,7 @@ pub(super) fn run_library(
         if devices.stop.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let current = devices.display.reader_observation();
+        let current = devices.observation();
         if !current.watcher_alive {
             return Err("book library display watcher stopped".into());
         }
@@ -480,7 +481,7 @@ pub(super) fn run_library(
         let preview_idle = previews.as_ref().is_none_or(|worker| !worker.busy());
         if let Some(action) = pending.filter(|_| preview_idle) {
             pending = None;
-            if painted == Some(current) && current.awake {
+            if painted == Some(current) && devices.retains_authority(current) {
                 match action {
                     LibraryAction::Notebooks => return Ok(painted),
                     LibraryAction::Open(index) => {
@@ -496,6 +497,7 @@ pub(super) fn run_library(
                                 input: &mut *devices.input,
                                 touch: devices.touch,
                                 display: &mut *devices.display,
+                                authority_source: devices.authority_source,
                                 calibration: devices.calibration,
                                 stop: devices.stop,
                             },
@@ -529,12 +531,13 @@ pub(super) fn run_library(
             if current.awake {
                 let transport = devices.ctrl.transport_mut();
                 list.paint(transport.fb.as_slice_mut(), &geo)?;
-                if devices.display.reader_observation() == current
-                    && !devices.stop.load(Ordering::SeqCst)
-                {
+                if current.retains_authority(
+                    devices.display.reader_observation_for(devices.authority_source),
+                    devices.stop.load(Ordering::SeqCst),
+                ) {
                     let (_, collision) = transport.refresh_full()?;
                     finger.reset(devices.touch);
-                    if devices.display.reader_observation() == current {
+                    if devices.retains_authority(current) {
                         if collision != 0 {
                             return Err("book library refresh collision".into());
                         }
@@ -565,9 +568,7 @@ pub(super) fn run_library(
                     StylusEventKind::Move if down != action => down = None,
                     StylusEventKind::Up => {
                         let hit = down.take().filter(|old| Some(*old) == action);
-                        if painted != Some(devices.display.reader_observation())
-                            || devices.stop.load(Ordering::SeqCst)
-                        {
+                        if !painted.is_some_and(|expected| devices.retains_authority(expected)) {
                             continue;
                         }
                         selected = hit;
@@ -589,17 +590,13 @@ pub(super) fn run_library(
                 return Err("book library lost pen stream".into());
             }
         }
-        let touch_allowed = painted == Some(current)
-            && current.awake
-            && pending.is_none()
-            && !devices.stop.load(Ordering::SeqCst);
+        let touch_allowed =
+            painted == Some(current) && pending.is_none() && devices.retains_authority(current);
         let gesture = finger.poll(devices.touch, devices.input, touch_allowed);
         if selected.is_none() && finger.pen_quiet(devices.input) {
             selected = gesture.and_then(|gesture| list.gesture(&geo, gesture));
         }
-        if painted == Some(devices.display.reader_observation())
-            && !devices.stop.load(Ordering::SeqCst)
-        {
+        if painted.is_some_and(|expected| devices.retains_authority(expected)) {
             match selected {
                 Some(action @ (LibraryAction::Notebooks | LibraryAction::Open(_))) => {
                     pending = Some(action);
@@ -615,7 +612,7 @@ pub(super) fn run_library(
                 None => {}
             }
         }
-        if pending.is_none() && painted == Some(current) && current.awake {
+        if pending.is_none() && painted == Some(current) && devices.retains_authority(current) {
             if let Some(worker) = previews.as_mut().filter(|worker| !worker.busy()) {
                 if let Some(request) = list.next_preview() {
                     if let Err(error) = worker.submit(request) {
