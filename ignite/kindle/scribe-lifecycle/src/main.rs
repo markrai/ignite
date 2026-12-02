@@ -113,7 +113,9 @@ mod unix_main {
                scribe-lifecycle --host [--service com.markrai.ignite] \\\n\
                  [--log HOST_LOG] [--child-log CHILD_LOG] \\\n\
                  --child /mnt/us/scribe-app/bin/scribe-app -- \\\n\
-                 --confirm-write --data-dir /mnt/us/scribe-data\n"
+                 --confirm-write --data-dir /mnt/us/scribe-data\n\n\
+             Experimental host option (does not enable the reader):\n\
+               --experimental-display-monitor\n"
         );
         std::process::exit(2);
     }
