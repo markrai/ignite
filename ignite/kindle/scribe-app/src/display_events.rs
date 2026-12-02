@@ -52,7 +52,7 @@ pub struct HostedDisplayObservation {
 
 #[cfg(feature = "reader")]
 impl HostedDisplayObservation {
-    pub fn can_present(self) -> bool {
+    pub fn ready_awake(self) -> bool {
         self.status == HostedMonitorStatus::Ready && self.display == HostedDisplayState::Awake
     }
 
@@ -301,24 +301,26 @@ static RELAY_TARGET: Mutex<RelayState> = Mutex::new(RelayState::new());
 static RELAY_STARTED: AtomicBool = AtomicBool::new(false);
 static HOST_GONE: AtomicBool = AtomicBool::new(false);
 
-fn relay_until_eof(input: impl BufRead, target: &Mutex<RelayState>) {
-    for line in input.lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        target
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .apply_line(&line);
+fn relay_until_eof(mut input: impl BufRead, target: &Mutex<RelayState>) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(n) if n > 0 && line.ends_with('\n') => {
+                target
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .apply_line(&line);
+            }
+            _ => break,
+        }
     }
 }
 
 fn host_gone(target: &Mutex<RelayState>, gone: &AtomicBool) {
+    let mut relay = target.lock().unwrap_or_else(|p| p.into_inner());
+    relay.host_gone();
     gone.store(true, Ordering::SeqCst);
-    target
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .host_gone();
 }
 
 /// Route the stdin relay to this page session (`counters`, and `stop` on host EOF), starting
@@ -337,8 +339,8 @@ pub fn spawn_stdin_reader(counters: Arc<DisplayEventCounters>, stop: Arc<AtomicB
     }
     std::thread::spawn(|| {
         relay_until_eof(std::io::stdin().lock(), &RELAY_TARGET);
-        println!("display_events=host relay closed; ending the hosted session");
         host_gone(&RELAY_TARGET, &HOST_GONE);
+        println!("display_events=host relay closed; ending the hosted session");
     });
 }
 
@@ -461,9 +463,9 @@ unknown
     #[test]
     fn hosted_monitor_refuses_legacy_or_incomplete_authority() {
         let mut legacy = HostedDisplayObservation::default();
-        assert!(!legacy.can_present());
+        assert!(!legacy.ready_awake());
         legacy.apply_line(RELAY_RESTORE);
-        assert!(!legacy.can_present());
+        assert!(!legacy.ready_awake());
         legacy.apply_line("display-monitor-v1 ready awake");
         assert_eq!(legacy.status, HostedMonitorStatus::Lost);
 
@@ -471,7 +473,7 @@ unknown
         failed.apply_line("display-monitor-v1 unavailable unknown");
         failed.apply_line(RELAY_RESTORE);
         assert_eq!(failed.status, HostedMonitorStatus::Unavailable);
-        assert!(!failed.can_present());
+        assert!(!failed.ready_awake());
     }
 
     #[cfg(feature = "reader")]
@@ -480,23 +482,57 @@ unknown
         let mut monitor = HostedDisplayObservation::default();
         monitor.apply_line("display-monitor-v1 ready unknown");
         assert_eq!(monitor.status, HostedMonitorStatus::Ready);
-        assert!(!monitor.can_present());
+        assert!(!monitor.ready_awake());
         monitor.apply_line(RELAY_RESTORE);
-        assert!(monitor.can_present());
+        assert!(monitor.ready_awake());
         let awake_generation = monitor.generation;
         monitor.apply_line(RELAY_INVALIDATE);
-        assert!(!monitor.can_present());
+        assert!(!monitor.ready_awake());
         monitor.apply_line(RELAY_RESTORE);
-        assert!(monitor.can_present());
+        assert!(monitor.ready_awake());
         assert_eq!(monitor.generation, awake_generation + 2);
         monitor.apply_line("display-monitor-v1 ready awake");
         assert_eq!(monitor.status, HostedMonitorStatus::Lost);
         monitor.apply_line(RELAY_RESTORE);
-        assert!(!monitor.can_present());
+        assert!(!monitor.ready_awake());
 
         let mut malformed = HostedDisplayObservation::default();
         malformed.apply_line("display-monitor-v2 ready awake");
         assert_eq!(malformed.status, HostedMonitorStatus::Lost);
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn hosted_monitor_requires_complete_snapshot_and_preserves_legacy_events() {
+        let target = Mutex::new(RelayState::new());
+        let counters = Arc::new(DisplayEventCounters::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        target
+            .lock()
+            .unwrap()
+            .retarget(Arc::clone(&counters), stop);
+        let mut rx = DisplayEventReceiver::new(counters);
+        relay_until_eof(
+            std::io::Cursor::new("display-monitor-v1 ready awake"),
+            &target,
+        );
+        assert!(!rx.hosted_reader_observation().ready_awake());
+        assert_eq!(
+            rx.hosted_reader_observation().status,
+            HostedMonitorStatus::AwaitingSnapshot
+        );
+        relay_until_eof(
+            std::io::Cursor::new("display-monitor-v1 ready asleep\ndisplay-restore\n"),
+            &target,
+        );
+        assert!(rx.hosted_reader_observation().ready_awake());
+        assert_eq!(
+            rx.take(),
+            DisplayEvents {
+                invalidated: false,
+                restored: true,
+            }
+        );
     }
 
     #[cfg(feature = "reader")]
@@ -516,7 +552,7 @@ unknown
             &target,
         );
         let awake = rx1.hosted_reader_observation();
-        assert!(awake.can_present());
+        assert!(awake.ready_awake());
 
         let second = Arc::new(DisplayEventCounters::default());
         let stop2 = Arc::new(AtomicBool::new(false));
@@ -525,11 +561,11 @@ unknown
             .unwrap()
             .retarget(Arc::clone(&second), Arc::clone(&stop2));
         let rx2 = DisplayEventReceiver::new(second);
-        assert!(!rx1.hosted_reader_observation().can_present());
+        assert!(!rx1.hosted_reader_observation().ready_awake());
         assert_eq!(rx2.hosted_reader_observation(), awake);
 
         host_gone(&target, &gone);
-        assert!(!rx2.hosted_reader_observation().can_present());
+        assert!(!rx2.hosted_reader_observation().ready_awake());
         assert!(gone.load(Ordering::SeqCst));
         assert!(stop2.load(Ordering::SeqCst));
         assert!(!stop1.load(Ordering::SeqCst));
