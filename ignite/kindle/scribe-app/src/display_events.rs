@@ -23,6 +23,103 @@ use std::sync::{Arc, Mutex};
 pub const RELAY_INVALIDATE: &str = "display-invalidate";
 pub const RELAY_RESTORE: &str = "display-restore";
 
+#[cfg(feature = "reader")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostedMonitorStatus {
+    #[default]
+    AwaitingSnapshot,
+    Ready,
+    Unavailable,
+    Lost,
+}
+
+#[cfg(feature = "reader")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostedDisplayState {
+    #[default]
+    Unknown,
+    Awake,
+    Asleep,
+}
+
+#[cfg(feature = "reader")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostedDisplayObservation {
+    pub generation: u64,
+    pub status: HostedMonitorStatus,
+    pub display: HostedDisplayState,
+}
+
+#[cfg(feature = "reader")]
+impl HostedDisplayObservation {
+    pub fn can_present(self) -> bool {
+        self.status == HostedMonitorStatus::Ready && self.display == HostedDisplayState::Awake
+    }
+
+    fn advance(&mut self) {
+        if let Some(next) = self.generation.checked_add(1) {
+            self.generation = next;
+        } else {
+            self.status = HostedMonitorStatus::Lost;
+            self.display = HostedDisplayState::Unknown;
+        }
+    }
+
+    fn lose(&mut self) {
+        self.status = HostedMonitorStatus::Lost;
+        self.display = HostedDisplayState::Unknown;
+        self.advance();
+    }
+
+    fn apply_line(&mut self, line: &str) {
+        let line = line.trim();
+        if self.status == HostedMonitorStatus::Lost {
+            return;
+        }
+        if line.starts_with("display-monitor-") {
+            if self.status != HostedMonitorStatus::AwaitingSnapshot {
+                self.lose();
+                return;
+            }
+            let (status, display) = match line {
+                "display-monitor-v1 ready unknown" => {
+                    (HostedMonitorStatus::Ready, HostedDisplayState::Unknown)
+                }
+                "display-monitor-v1 ready awake" => {
+                    (HostedMonitorStatus::Ready, HostedDisplayState::Awake)
+                }
+                "display-monitor-v1 ready asleep" => {
+                    (HostedMonitorStatus::Ready, HostedDisplayState::Asleep)
+                }
+                "display-monitor-v1 unavailable unknown" => (
+                    HostedMonitorStatus::Unavailable,
+                    HostedDisplayState::Unknown,
+                ),
+                _ => {
+                    self.lose();
+                    return;
+                }
+            };
+            self.status = status;
+            self.display = display;
+            self.advance();
+        } else if matches!(line, RELAY_INVALIDATE | RELAY_RESTORE) {
+            match self.status {
+                HostedMonitorStatus::Ready => {
+                    self.display = if line == RELAY_INVALIDATE {
+                        HostedDisplayState::Asleep
+                    } else {
+                        HostedDisplayState::Awake
+                    };
+                    self.advance();
+                }
+                HostedMonitorStatus::AwaitingSnapshot => self.lose(),
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DisplayEventCounters {
     invalidations: AtomicU64,
@@ -31,6 +128,8 @@ pub struct DisplayEventCounters {
     reader_state: AtomicU64,
     #[cfg(feature = "reader")]
     watcher_alive: AtomicBool,
+    #[cfg(feature = "reader")]
+    hosted_monitor: Mutex<HostedDisplayObservation>,
 }
 
 impl DisplayEventCounters {
@@ -103,6 +202,15 @@ impl DisplayEventReceiver {
         }
     }
 
+    #[cfg(feature = "reader")]
+    pub fn hosted_reader_observation(&self) -> HostedDisplayObservation {
+        *self
+            .counters
+            .hosted_monitor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn new(counters: Arc<DisplayEventCounters>) -> Self {
         let seen = counters.snapshot();
         Self { counters, seen }
@@ -122,34 +230,104 @@ impl DisplayEventReceiver {
 /// Where relay lines go: the current page session's counters and stop flag.
 type RelayTarget = (Arc<DisplayEventCounters>, Arc<AtomicBool>);
 
-static RELAY_TARGET: Mutex<Option<RelayTarget>> = Mutex::new(None);
-static RELAY_STARTED: AtomicBool = AtomicBool::new(false);
-static HOST_GONE: AtomicBool = AtomicBool::new(false);
+struct RelayState {
+    current: Option<RelayTarget>,
+    #[cfg(feature = "reader")]
+    monitor: HostedDisplayObservation,
+}
 
-/// Feed relay lines from `input` to the current target until EOF (or a read error).
-fn relay_until_eof(input: impl BufRead, target: &Mutex<Option<RelayTarget>>) {
-    for line in input.lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        if let Some((counters, _)) = target.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            counters.apply_line(&line);
+impl RelayState {
+    const fn new() -> Self {
+        Self {
+            current: None,
+            #[cfg(feature = "reader")]
+            monitor: HostedDisplayObservation {
+                generation: 0,
+                status: HostedMonitorStatus::AwaitingSnapshot,
+                display: HostedDisplayState::Unknown,
+            },
+        }
+    }
+
+    #[cfg(feature = "reader")]
+    fn publish_monitor(&self) {
+        if let Some((counters, _)) = self.current.as_ref() {
+            *counters
+                .hosted_monitor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = self.monitor;
+        }
+    }
+
+    fn retarget(&mut self, counters: Arc<DisplayEventCounters>, stop: Arc<AtomicBool>) {
+        #[cfg(feature = "reader")]
+        if let Some((old, _)) = self.current.as_ref() {
+            if !Arc::ptr_eq(old, &counters) {
+                old.hosted_monitor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .lose();
+            }
+        }
+        self.current = Some((counters, stop));
+        #[cfg(feature = "reader")]
+        self.publish_monitor();
+    }
+
+    fn apply_line(&mut self, line: &str) {
+        #[cfg(feature = "reader")]
+        {
+            self.monitor.apply_line(line);
+            self.publish_monitor();
+        }
+        if let Some((counters, _)) = self.current.as_ref() {
+            counters.apply_line(line);
+        }
+    }
+
+    fn host_gone(&mut self) {
+        #[cfg(feature = "reader")]
+        {
+            self.monitor.lose();
+            self.publish_monitor();
+        }
+        if let Some((_, stop)) = self.current.as_ref() {
+            stop.store(true, Ordering::SeqCst);
         }
     }
 }
 
-/// The host closed the relay pipe: end the current session and never restart in-process.
-fn host_gone(target: &Mutex<Option<RelayTarget>>, gone: &AtomicBool) {
-    gone.store(true, Ordering::SeqCst);
-    if let Some((_, stop)) = target.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        stop.store(true, Ordering::SeqCst);
+static RELAY_TARGET: Mutex<RelayState> = Mutex::new(RelayState::new());
+static RELAY_STARTED: AtomicBool = AtomicBool::new(false);
+static HOST_GONE: AtomicBool = AtomicBool::new(false);
+
+fn relay_until_eof(input: impl BufRead, target: &Mutex<RelayState>) {
+    for line in input.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply_line(&line);
     }
+}
+
+fn host_gone(target: &Mutex<RelayState>, gone: &AtomicBool) {
+    gone.store(true, Ordering::SeqCst);
+    target
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .host_gone();
 }
 
 /// Route the stdin relay to this page session (`counters`, and `stop` on host EOF), starting
 /// the one process-wide reader on first use.
 pub fn spawn_stdin_reader(counters: Arc<DisplayEventCounters>, stop: Arc<AtomicBool>) {
-    *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = Some((counters, stop));
+    RELAY_TARGET
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retarget(counters, stop);
     if HOST_GONE.load(Ordering::SeqCst) {
         host_gone(&RELAY_TARGET, &HOST_GONE);
         return;
@@ -234,13 +412,16 @@ pub fn stop_powerd_watcher() {
 mod tests {
     #[test]
     fn relay_follows_the_current_session_and_eof_stops_it() {
-        let target: Mutex<Option<RelayTarget>> = Mutex::new(None);
+        let target = Mutex::new(RelayState::new());
         let gone = AtomicBool::new(false);
         let (first, stop1) = (
             Arc::new(DisplayEventCounters::default()),
             Arc::new(AtomicBool::new(false)),
         );
-        *target.lock().unwrap() = Some((Arc::clone(&first), Arc::clone(&stop1)));
+        target
+            .lock()
+            .unwrap()
+            .retarget(Arc::clone(&first), Arc::clone(&stop1));
         relay_until_eof(
             std::io::Cursor::new(
                 "display-invalidate
@@ -254,7 +435,10 @@ mod tests {
             Arc::new(DisplayEventCounters::default()),
             Arc::new(AtomicBool::new(false)),
         );
-        *target.lock().unwrap() = Some((Arc::clone(&second), Arc::clone(&stop2)));
+        target
+            .lock()
+            .unwrap()
+            .retarget(Arc::clone(&second), Arc::clone(&stop2));
         relay_until_eof(
             std::io::Cursor::new(
                 "display-restore
@@ -272,6 +456,96 @@ unknown
     }
 
     use super::*;
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn hosted_monitor_refuses_legacy_or_incomplete_authority() {
+        let mut legacy = HostedDisplayObservation::default();
+        assert!(!legacy.can_present());
+        legacy.apply_line(RELAY_RESTORE);
+        assert!(!legacy.can_present());
+        legacy.apply_line("display-monitor-v1 ready awake");
+        assert_eq!(legacy.status, HostedMonitorStatus::Lost);
+
+        let mut failed = HostedDisplayObservation::default();
+        failed.apply_line("display-monitor-v1 unavailable unknown");
+        failed.apply_line(RELAY_RESTORE);
+        assert_eq!(failed.status, HostedMonitorStatus::Unavailable);
+        assert!(!failed.can_present());
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn hosted_monitor_tracks_transitions_and_rejects_duplicate_or_bad_snapshots() {
+        let mut monitor = HostedDisplayObservation::default();
+        monitor.apply_line("display-monitor-v1 ready unknown");
+        assert_eq!(monitor.status, HostedMonitorStatus::Ready);
+        assert!(!monitor.can_present());
+        monitor.apply_line(RELAY_RESTORE);
+        assert!(monitor.can_present());
+        let awake_generation = monitor.generation;
+        monitor.apply_line(RELAY_INVALIDATE);
+        assert!(!monitor.can_present());
+        monitor.apply_line(RELAY_RESTORE);
+        assert!(monitor.can_present());
+        assert_eq!(monitor.generation, awake_generation + 2);
+        monitor.apply_line("display-monitor-v1 ready awake");
+        assert_eq!(monitor.status, HostedMonitorStatus::Lost);
+        monitor.apply_line(RELAY_RESTORE);
+        assert!(!monitor.can_present());
+
+        let mut malformed = HostedDisplayObservation::default();
+        malformed.apply_line("display-monitor-v2 ready awake");
+        assert_eq!(malformed.status, HostedMonitorStatus::Lost);
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn hosted_monitor_survives_retarget_and_revokes_previous_session_and_eof() {
+        let target = Mutex::new(RelayState::new());
+        let gone = AtomicBool::new(false);
+        let first = Arc::new(DisplayEventCounters::default());
+        let stop1 = Arc::new(AtomicBool::new(false));
+        target
+            .lock()
+            .unwrap()
+            .retarget(Arc::clone(&first), Arc::clone(&stop1));
+        let rx1 = DisplayEventReceiver::new(first);
+        relay_until_eof(
+            std::io::Cursor::new("display-monitor-v1 ready awake\n"),
+            &target,
+        );
+        let awake = rx1.hosted_reader_observation();
+        assert!(awake.can_present());
+
+        let second = Arc::new(DisplayEventCounters::default());
+        let stop2 = Arc::new(AtomicBool::new(false));
+        target
+            .lock()
+            .unwrap()
+            .retarget(Arc::clone(&second), Arc::clone(&stop2));
+        let rx2 = DisplayEventReceiver::new(second);
+        assert!(!rx1.hosted_reader_observation().can_present());
+        assert_eq!(rx2.hosted_reader_observation(), awake);
+
+        host_gone(&target, &gone);
+        assert!(!rx2.hosted_reader_observation().can_present());
+        assert!(gone.load(Ordering::SeqCst));
+        assert!(stop2.load(Ordering::SeqCst));
+        assert!(!stop1.load(Ordering::SeqCst));
+
+        let third = Arc::new(DisplayEventCounters::default());
+        target
+            .lock()
+            .unwrap()
+            .retarget(Arc::clone(&third), Arc::new(AtomicBool::new(false)));
+        assert_eq!(
+            DisplayEventReceiver::new(third)
+                .hosted_reader_observation()
+                .status,
+            HostedMonitorStatus::Lost
+        );
+    }
 
     #[test]
     fn powerd_output_lines_map_to_the_same_relay() {
