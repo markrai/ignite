@@ -6661,13 +6661,14 @@ pub fn default_config(
         .map(|w| PathBuf::from(&w[1]));
     #[cfg(feature = "reader")]
     let (reader_launch, reader_library) = {
-        let mut protected = vec![
-            data_dir.as_path(),
+        let production = [
             Path::new(crate::store::DEFAULT_DATA_DIR),
             Path::new("/mnt/us/scribe-app"),
             Path::new("/mnt/us/scribe-sync"),
             Path::new("/mnt/us/scribe-device"),
         ];
+        let mut protected = vec![data_dir.as_path()];
+        protected.extend(production);
         protected.extend(sync_dir.as_deref());
         protected.extend(device_dir.as_deref());
         let selection = reader_display::Launch::parse(args, &protected)?;
@@ -6676,7 +6677,7 @@ pub fn default_config(
                 device_dir.as_deref(),
                 sync_dir.as_deref(),
                 &data_dir,
-                &protected[1..5],
+                &production,
             )?;
         }
         selection
