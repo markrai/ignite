@@ -569,7 +569,7 @@ qualification remains outstanding.
 The feature-enabled application accepts a developer-only startup selection:
 
 ```sh
-scribe-app --confirm-write --reader-display-book book.pdf --reader-display-root /absolute/reader-root
+scribe-app --confirm-write --device-dir /absolute/qa-device --reader-display-book book.pdf --reader-display-root /absolute/reader-root
 ```
 
 The root defaults to the proposed C.4A root. The selection is validated before
@@ -681,7 +681,7 @@ unchanged; Phase D owns interactive library entry and richer controls.
 The experimental Unix application now supports a standalone library mode:
 
 ```sh
-scribe-app --confirm-write --reader-display-library --reader-display-root /absolute/reader-root
+scribe-app --confirm-write --device-dir /absolute/qa-device --reader-display-library --reader-display-root /absolute/reader-root
 ```
 
 The root defaults to the proposed C.4A reader root. The existing root and
@@ -1297,6 +1297,48 @@ Experimental reader blockers remain:
   limitations.
 
 The reader stays disabled in customer builds.
+
+#### Post-v0.9.25 reader integration: isolation prerequisite and hosted lifecycle
+
+The ordinary v0.9.25 release excludes the reader. Resume experimental
+reader work without changing the customer launch path.
+
+The first prerequisite is QA preferences isolation (physical finding D2).
+The notebook runtime also runs during an experimental reader session.
+Its replica-local preferences resolve to the sync directory if configured,
+then the device directory, otherwise the production app state directory.
+Reader display startup now requires an explicit, existing absolute
+`--device-dir` distinct from notebook data and protected production
+roots. If configured, the sync directory must also exist, be absolute
+and separate from those roots and the device directory. Existing
+ReaderPaths validation rejects overlap with the reader root. Directory
+symlinks are refused by the existing directory validator. Prepare trusted
+disposable directories before launch. This prevents the known default
+preferences fallback; it is not a replacement for supervised device
+isolation and does not establish safety against concurrent directory
+replacement or arbitrary contents of caller-owned directories. Ordinary
+non-reader startup and the read-only reader lifecycle check are unchanged.
+
+The next integration prerequisite is the hosted lifecycle (physical
+finding D1). The existing lifecycle host relays invalidation and restore
+lines over stdin; EOF requests child shutdown. Subscription failures
+are currently logged but nonfatal for ordinary notebook mode. A live
+stdin pipe is therefore insufficient proof that both powerd subscriptions
+succeeded, or that the panel is awake. Do not enable hosted reader entry
+by simply removing the standalone restriction.
+
+Plan the hosted reader contract in small independently tested slices:
+explicit monitoring readiness and initial display state from the host,
+ordered generation and liveness through relay retargeting and EOF,
+then opt-in hosted reader admission and safe ownership handoff. Unknown
+initial state or missing subscription authority must refuse reader
+entry. Retain ordinary notebook behavior and avoid a second framebuffer
+owner or input grab. Verify suspension during open/render/save, invalidation
+during refresh, wake restoration, host loss, input draining and shutdown
+in a host harness before supervised physical testing. Do not equate a
+harness pass with genuine Kindle suspend/resume. Reader remains off in
+customer builds; no public enablement until physical and distribution
+gates are satisfied.
 
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle

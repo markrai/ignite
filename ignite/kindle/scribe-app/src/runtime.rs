@@ -6661,16 +6661,26 @@ pub fn default_config(
         .map(|w| PathBuf::from(&w[1]));
     #[cfg(feature = "reader")]
     let (reader_launch, reader_library) = {
-        let mut protected = vec![
-            data_dir.as_path(),
+        let production = [
             Path::new(crate::store::DEFAULT_DATA_DIR),
             Path::new("/mnt/us/scribe-app"),
             Path::new("/mnt/us/scribe-sync"),
             Path::new("/mnt/us/scribe-device"),
         ];
+        let mut protected = vec![data_dir.as_path()];
+        protected.extend(production);
         protected.extend(sync_dir.as_deref());
         protected.extend(device_dir.as_deref());
-        reader_display::Launch::parse(args, &protected)?
+        let selection = reader_display::Launch::parse(args, &protected)?;
+        if selection.0.is_some() || selection.1.is_some() {
+            crate::reader_engine::app::validate_display_state_roots(
+                device_dir.as_deref(),
+                sync_dir.as_deref(),
+                &data_dir,
+                &production,
+            )?;
+        }
+        selection
     };
     Ok(RuntimeConfig {
         fb_path,
