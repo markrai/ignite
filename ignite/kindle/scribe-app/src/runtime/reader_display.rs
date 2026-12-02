@@ -213,6 +213,9 @@ pub(super) fn run(
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("reader display requires idle disarmed ownership".into());
     }
+    if devices.stop.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
     let geo = devices.ctrl.transport().geometry();
     let preferences = launch
         .preferences
@@ -447,6 +450,9 @@ pub(super) fn run_library(
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("book library requires idle disarmed ownership".into());
     }
+    if devices.stop.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
     let geo = devices.ctrl.transport().geometry();
     let mut list = BookList::new(paths);
     let mut finger = ReaderTouch::new(geo.xres, devices.touch);
@@ -512,6 +518,8 @@ pub(super) fn run_library(
                         }
                         painted = None;
                         ready = false;
+                        down = None;
+                        continue;
                     }
                     _ => unreachable!(),
                 }
@@ -528,7 +536,7 @@ pub(super) fn run_library(
             ready = false;
             down = None;
             painted = None;
-            if current.awake {
+            if devices.retains_authority(current) {
                 let transport = devices.ctrl.transport_mut();
                 list.paint(transport.fb.as_slice_mut(), &geo)?;
                 if current.retains_authority(
