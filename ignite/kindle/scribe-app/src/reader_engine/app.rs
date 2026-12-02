@@ -66,6 +66,7 @@ impl ReaderPaths {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn validate_display_state_roots(
     device: Option<&Path>,
     sync: Option<&Path>,
