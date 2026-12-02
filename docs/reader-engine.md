@@ -1340,6 +1340,61 @@ harness pass with genuine Kindle suspend/resume. Reader remains off in
 customer builds; no public enablement until physical and distribution
 gates are satisfied.
 
+##### E.2A: experimental hosted display-monitor contract
+
+The lifecycle host accepts an explicit `--experimental-display-monitor`
+option in host mode, before the child argument delimiter. Ordinary host
+launches do not emit the new snapshot. This option does not enable
+hosted reader entry, change customer packaging or start another watcher.
+
+After attempting both powerd subscriptions the host records whether both
+succeeded. A new child receives exactly one newline-terminated snapshot
+before any subsequent relayed display event:
+
+| Relay snapshot | Interpretation |
+| --- | --- |
+| `display-monitor-v1 ready unknown` | Both subscriptions succeeded; no proven display transition observed |
+| `display-monitor-v1 ready awake` | Both succeeded; last observed transition was restore |
+| `display-monitor-v1 ready asleep` | Both succeeded; last observed transition was invalidate |
+| `display-monitor-v1 unavailable unknown` | At least one subscription failed |
+
+Initial state is unknown rather than assuming an awake panel. Events
+observed after subscription setup are retained even without a child.
+The existing child-supervisor lock serializes snapshot delivery with
+event relay and child replacement. The two existing event lines and
+ordinary notebook counters remain compatible with older peers.
+
+The reader-feature child records a separate hosted observation containing
+monitor status, display state and a monotonic generation. Missing,
+unsupported, malformed or duplicate snapshots cannot authorize reader
+entry; legacy events alone cannot establish monitoring readiness.
+Only a valid ready snapshot and an observed awake state satisfy the
+new readiness predicate. Subsequent invalidate/restore transitions
+advance the generation, including multiple transitions between polls.
+In-process relay retargeting transfers the current observation and
+revokes the previous session's observation. EOF/read error revokes
+authority and requests the existing hosted shutdown; a truncated line
+cannot establish authority.
+
+This is a setup-readiness and observed-state contract, not a proof
+that the powerd provider remains healthy indefinitely. A successful
+subscription and an open pipe do not detect silent loss of callbacks,
+and no unverified power-state property or value is treated as initial
+awake evidence. A host with no observed transition remains unknown
+until a proven restore/invalidate arrives. Before enabling hosted
+reader admission, review provider-loss detection, initial-state
+acquisition and the handoff with the existing notebook display
+authority; verify them against real Kindle lifecycle behavior.
+The existing standalone reader observation and hosted reader
+restriction remain unchanged.
+
+Host tests cover subscription failure combinations, initial unknown
+state, proven transitions, malformed/duplicate/legacy snapshots,
+incomplete framing, generation changes, retargeting and EOF.
+The snapshot delivery path and actual Kindle powerd subscription
+semantics still require integrated harness and supervised device
+qualification. No physical qualification is claimed by this slice.
+
 E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.

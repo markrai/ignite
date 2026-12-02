@@ -55,7 +55,7 @@ mod unix_main {
     use crate::lipc::{ChildSupervisor, LIPCcode, LifecycleState, LipcHandle, LipcLib, LIPC_OK};
     use crate::protocol::{
         ack_value, relay_line_for_powerd_event, request_id_from_payload, result_property,
-        runresult_value, unrequested_exit_reason, CHILD_DISPLAY_EVENTS_FLAG,
+        runresult_value, unrequested_exit_reason, DisplayMonitor, CHILD_DISPLAY_EVENTS_FLAG,
         EVENT_EXITING_SCREENSAVER, EVENT_GOING_TO_SCREENSAVER, KINDLE_HOME_APP_URI, POWERD,
     };
     use std::ffi::CStr;
@@ -84,6 +84,7 @@ mod unix_main {
     static STATE: OnceLock<LifecycleState> = OnceLock::new();
     static LIB: OnceLock<LipcLib> = OnceLock::new();
     static CHILD_LOG: OnceLock<String> = OnceLock::new();
+    static DISPLAY_MONITOR: Mutex<Option<DisplayMonitor>> = Mutex::new(None);
 
     #[derive(Debug, Clone)]
     struct Args {
@@ -94,6 +95,7 @@ mod unix_main {
         child_args: Vec<String>,
         child_log: String,
         probe: bool,
+        experimental_display_monitor: bool,
     }
 
     fn usage() -> ! {
@@ -111,7 +113,9 @@ mod unix_main {
                scribe-lifecycle --host [--service com.markrai.ignite] \\\n\
                  [--log HOST_LOG] [--child-log CHILD_LOG] \\\n\
                  --child /mnt/us/scribe-app/bin/scribe-app -- \\\n\
-                 --confirm-write --data-dir /mnt/us/scribe-data\n"
+                 --confirm-write --data-dir /mnt/us/scribe-data\n\n\
+             Experimental host option (does not enable the reader):\n\
+               --experimental-display-monitor\n"
         );
         std::process::exit(2);
     }
@@ -124,6 +128,7 @@ mod unix_main {
 
         let mut probe = false;
         let mut host = false;
+        let mut experimental_display_monitor = false;
         let mut service: Option<String> = None;
         let mut log_path: Option<String> = None;
         let mut lipc_so = PathBuf::from(DEFAULT_LIPC_SO);
@@ -140,6 +145,10 @@ mod unix_main {
                 }
                 "--host" => {
                     host = true;
+                    i += 1;
+                }
+                "--experimental-display-monitor" => {
+                    experimental_display_monitor = true;
                     i += 1;
                 }
                 "--service" => {
@@ -177,6 +186,10 @@ mod unix_main {
             eprintln!("error: specify --probe or --host");
             usage();
         }
+        if probe && experimental_display_monitor {
+            eprintln!("error: experimental display monitoring requires --host");
+            usage();
+        }
         if probe && host {
             eprintln!("error: --probe and --host are mutually exclusive");
             usage();
@@ -191,6 +204,7 @@ mod unix_main {
                 child_args: Vec::new(),
                 child_log: DEFAULT_CHILD_LOG.to_string(),
                 probe: true,
+                experimental_display_monitor: false,
             }
         } else {
             Args {
@@ -201,6 +215,7 @@ mod unix_main {
                 child_args,
                 child_log: child_log.unwrap_or_else(|| DEFAULT_CHILD_LOG.to_string()),
                 probe: false,
+                experimental_display_monitor,
             }
         }
     }
@@ -668,6 +683,15 @@ mod unix_main {
                     }
                 });
                 sup.events = child.stdin.take();
+                if let Some(monitor) = *DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner()) {
+                    if let Some(pipe) = sup.events.as_mut() {
+                        let line = monitor.snapshot_line();
+                        if let Err(e) = writeln!(pipe, "{line}").and_then(|()| pipe.flush()) {
+                            state().log(&format!("display_monitor_snapshot_failed err={e}"));
+                            sup.events = None;
+                        }
+                    }
+                }
                 sup.child = Some(child);
                 sup.health = observer;
                 sup.evidence = evidence;
@@ -983,6 +1007,13 @@ mod unix_main {
             Ok(g) => g,
             Err(_) => return,
         };
+        if let Some(monitor) = DISPLAY_MONITOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            monitor.observe(event);
+        }
         let Some(sup) = guard.as_mut() else {
             return;
         };
@@ -1143,11 +1174,23 @@ mod unix_main {
         if !args.probe {
             // Failure is not fatal: scribe-app's first-contact fail-safe still prevents any
             // invisible UI target from activating after a wake.
-            for event in [EVENT_GOING_TO_SCREENSAVER, EVENT_EXITING_SCREENSAVER] {
+            let mut subscribed = [false; 2];
+            for (i, event) in [EVENT_GOING_TO_SCREENSAVER, EVENT_EXITING_SCREENSAVER]
+                .into_iter()
+                .enumerate()
+            {
                 match lib().subscribe(handle, POWERD, event, Some(on_powerd_event as _)) {
-                    Ok(()) => state().log(&format!("subscribed source={POWERD} event={event}")),
+                    Ok(()) => {
+                        subscribed[i] = true;
+                        state().log(&format!("subscribed source={POWERD} event={event}"));
+                    }
                     Err(e) => state().log(&format!("subscribe_failed event={event} err={e}")),
                 }
+            }
+            if args.experimental_display_monitor {
+                let monitor = DisplayMonitor::from_subscriptions(subscribed[0], subscribed[1]);
+                *DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner()) = Some(monitor);
+                state().log(monitor.snapshot_line());
             }
         }
 
