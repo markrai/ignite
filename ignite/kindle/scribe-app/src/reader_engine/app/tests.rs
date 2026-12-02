@@ -89,6 +89,41 @@ fn symlinked_storage_is_rejected() {
 }
 
 #[test]
+fn display_state_roots_require_explicit_separate_directories() {
+    let fixture = Fixture::new();
+    let base = &fixture._files.0;
+    let data = base.join("data");
+    let production = base.join("production");
+    let device = base.join("device");
+    let sync = base.join("sync");
+    for path in [&data, &production, &device, &sync] {
+        fs::create_dir(path).unwrap();
+    }
+    let protected = [production.as_path()];
+    assert!(validate_display_state_roots(None, None, &data, &protected).is_err());
+    assert!(validate_display_state_roots(None, Some(&sync), &data, &protected).is_err());
+    assert!(validate_display_state_roots(Some(&production), None, &data, &protected).is_err());
+    assert!(validate_display_state_roots(Some(&data), None, &data, &protected).is_err());
+    assert!(
+        validate_display_state_roots(Some(&device), Some(&production), &data, &protected).is_err()
+    );
+    assert!(validate_display_state_roots(Some(&device), Some(&device), &data, &protected).is_err());
+    assert!(validate_display_state_roots(Some(&device), None, &data, &protected).is_ok());
+    assert!(validate_display_state_roots(Some(&device), Some(&sync), &data, &protected).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn display_state_roots_reject_symlinked_device_directory() {
+    let fixture = Fixture::new();
+    let base = &fixture._files.0;
+    let data = base.join("data");
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink(&fixture.root, &alias).unwrap();
+    assert!(validate_display_state_roots(Some(&alias), None, &data, &[]).is_err());
+}
+
+#[test]
 fn entering_and_leaving_releases_the_session_without_presenting() {
     let fixture = Fixture::new();
     let mut mode = fixture.mode();
