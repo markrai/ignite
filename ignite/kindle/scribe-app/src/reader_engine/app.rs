@@ -66,6 +66,31 @@ impl ReaderPaths {
     }
 }
 
+pub(crate) fn validate_display_state_roots(
+    device: Option<&Path>,
+    sync: Option<&Path>,
+    data: &Path,
+    production: &[&Path],
+) -> Result<(), String> {
+    let device = device.ok_or("reader display requires an explicit --device-dir")?;
+    let device = checked_directory(device, false)?;
+    let mut protected = vec![checked_directory(data, true)?];
+    for path in production {
+        protected.push(checked_directory(path, true)?);
+    }
+    let overlaps = |path: &Path, other: &Path| path.starts_with(other) || other.starts_with(path);
+    if protected.iter().any(|path| overlaps(&device, path)) {
+        return Err("reader device directory overlaps protected storage".into());
+    }
+    if let Some(sync) = sync {
+        let sync = checked_directory(sync, false)?;
+        if overlaps(&sync, &device) || protected.iter().any(|path| overlaps(&sync, path)) {
+            return Err("reader sync directory overlaps protected storage".into());
+        }
+    }
+    Ok(())
+}
+
 fn checked_directory(path: &Path, may_be_missing: bool) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("reader and protected storage roots must be absolute".into());
