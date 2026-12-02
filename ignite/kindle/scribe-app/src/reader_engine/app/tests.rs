@@ -88,6 +88,7 @@ fn symlinked_storage_is_rejected() {
     assert!(ReaderPaths::new(&alias, &[]).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn display_state_roots_require_explicit_separate_directories() {
     let fixture = Fixture::new();
