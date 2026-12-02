@@ -507,10 +507,7 @@ unknown
         let target = Mutex::new(RelayState::new());
         let counters = Arc::new(DisplayEventCounters::default());
         let stop = Arc::new(AtomicBool::new(false));
-        target
-            .lock()
-            .unwrap()
-            .retarget(Arc::clone(&counters), stop);
+        target.lock().unwrap().retarget(Arc::clone(&counters), stop);
         let mut rx = DisplayEventReceiver::new(counters);
         relay_until_eof(
             std::io::Cursor::new("display-monitor-v1 ready awake"),
