@@ -539,7 +539,9 @@ pub(super) fn run_library(
                 let transport = devices.ctrl.transport_mut();
                 list.paint(transport.fb.as_slice_mut(), &geo)?;
                 if current.retains_authority(
-                    devices.display.reader_observation_for(devices.authority_source),
+                    devices
+                        .display
+                        .reader_observation_for(devices.authority_source),
                     devices.stop.load(Ordering::SeqCst),
                 ) {
                     let (_, collision) = transport.refresh_full()?;
