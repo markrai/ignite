@@ -185,17 +185,53 @@ pub struct DisplayEventReceiver {
 
 #[cfg(feature = "reader")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderDisplaySource {
+    Standalone,
+    Hosted,
+}
+
+#[cfg(feature = "reader")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReaderObservation {
+    pub source: ReaderDisplaySource,
     pub generation: u64,
     pub awake: bool,
     pub watcher_alive: bool,
 }
 
+#[cfg(feature = "reader")]
+impl ReaderObservation {
+    pub fn permits_presentation(self) -> bool {
+        self.awake && self.watcher_alive
+    }
+
+    pub fn retains_authority(self, current: Self, stopping: bool) -> bool {
+        !stopping && self.permits_presentation() && self == current
+    }
+}
+
 impl DisplayEventReceiver {
+    #[cfg(feature = "reader")]
+    pub fn reader_observation_for(&self, source: ReaderDisplaySource) -> ReaderObservation {
+        match source {
+            ReaderDisplaySource::Standalone => self.reader_observation(),
+            ReaderDisplaySource::Hosted => {
+                let observed = self.hosted_reader_observation();
+                ReaderObservation {
+                    source,
+                    generation: observed.generation,
+                    awake: observed.ready_awake(),
+                    watcher_alive: observed.status == HostedMonitorStatus::Ready,
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "reader")]
     pub fn reader_observation(&self) -> ReaderObservation {
         let state = self.counters.reader_state.load(Ordering::SeqCst);
         ReaderObservation {
+            source: ReaderDisplaySource::Standalone,
             generation: state >> 1,
             awake: state & 1 == 0,
             watcher_alive: self.counters.watcher_alive.load(Ordering::SeqCst),
@@ -458,6 +494,48 @@ unknown
     }
 
     use super::*;
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn reader_authority_sources_do_not_fall_back_to_each_other() {
+        let counters = Arc::new(DisplayEventCounters::default());
+        let rx = DisplayEventReceiver::new(Arc::clone(&counters));
+        counters.watcher_alive.store(true, Ordering::SeqCst);
+        assert!(rx
+            .reader_observation_for(ReaderDisplaySource::Standalone)
+            .permits_presentation());
+        assert!(!rx
+            .reader_observation_for(ReaderDisplaySource::Hosted)
+            .permits_presentation());
+        let mut relay = RelayState::new();
+        relay.retarget(counters, Arc::new(AtomicBool::new(false)));
+        relay.apply_line("display-monitor-v1 ready unknown");
+        assert!(!rx
+            .reader_observation_for(ReaderDisplaySource::Hosted)
+            .permits_presentation());
+        relay.apply_line(RELAY_RESTORE);
+        let before = rx.reader_observation_for(ReaderDisplaySource::Hosted);
+        assert!(before.permits_presentation());
+        assert!(before.retains_authority(before, false));
+        assert!(!before.retains_authority(before, true));
+        let other_source = ReaderObservation {
+            source: ReaderDisplaySource::Standalone,
+            ..before
+        };
+        assert!(!before.retains_authority(other_source, false));
+        relay.apply_line(RELAY_INVALIDATE);
+        let asleep = rx.reader_observation_for(ReaderDisplaySource::Hosted);
+        assert!(!asleep.permits_presentation());
+        assert!(!asleep.retains_authority(asleep, false));
+        relay.apply_line(RELAY_RESTORE);
+        let after = rx.reader_observation_for(ReaderDisplaySource::Hosted);
+        assert!(after.permits_presentation());
+        assert!(!before.retains_authority(after, false));
+        relay.host_gone();
+        assert!(!rx
+            .reader_observation_for(ReaderDisplaySource::Hosted)
+            .permits_presentation());
+    }
 
     #[cfg(feature = "reader")]
     #[test]

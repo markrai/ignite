@@ -4585,6 +4585,8 @@ pub fn run_page_session(
         }
     }
     let mut display_rx = DisplayEventReceiver::new(Arc::clone(&display_counters));
+    #[cfg(feature = "reader")]
+    let reader_authority_source = crate::display_events::ReaderDisplaySource::Standalone;
 
     // Move exclusively-owned grabbed source into the input pump thread.
     let mut src = InputPump::start(raw_src);
@@ -4854,6 +4856,7 @@ pub fn run_page_session(
                 input: &mut src,
                 touch: touch.as_ref(),
                 display: &mut display_rx,
+                authority_source: reader_authority_source,
                 calibration: &cal,
                 stop: &stop,
             },
@@ -4865,7 +4868,10 @@ pub fn run_page_session(
             if let Some(error) = book_error {
                 return Err(error);
             }
-            if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
+            if !authority.retains_authority(
+                display_rx.reader_observation_for(reader_authority_source),
+                stop.load(Ordering::SeqCst),
+            ) {
                 return Err("reader handoff lost display ownership".into());
             }
             ctrl.transport_mut().render_home(
@@ -4876,7 +4882,10 @@ pub fn run_page_session(
                 &ui.home,
                 None,
             )?;
-            if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
+            if !authority.retains_authority(
+                display_rx.reader_observation_for(reader_authority_source),
+                stop.load(Ordering::SeqCst),
+            ) {
                 return Err("reader handoff lost display ownership".into());
             }
             reader_display::drain_after_reader(&mut src)?;
@@ -4885,7 +4894,10 @@ pub fn run_page_session(
             }
             touch_arb.cancel();
             let _ = display_rx.take();
-            if display_rx.reader_observation() != authority || stop.load(Ordering::SeqCst) {
+            if !authority.retains_authority(
+                display_rx.reader_observation_for(reader_authority_source),
+                stop.load(Ordering::SeqCst),
+            ) {
                 return Err("reader handoff lost display ownership".into());
             }
             Ok(true)
@@ -5090,6 +5102,7 @@ pub fn run_page_session(
                                 input: &mut src,
                                 touch: touch.as_ref(),
                                 display: &mut display_rx,
+                                authority_source: reader_authority_source,
                                 calibration: &cal,
                                 stop: &stop,
                             },
@@ -5098,12 +5111,19 @@ pub fn run_page_session(
                             let Some(authority) = authority else {
                                 return Ok(false);
                             };
-                            if display_rx.reader_observation() != authority
-                                || stop.load(Ordering::SeqCst)
-                            {
+                            if !authority.retains_authority(
+                                display_rx.reader_observation_for(reader_authority_source),
+                                stop.load(Ordering::SeqCst),
+                            ) {
                                 return Err("Books handoff lost display ownership".into());
                             }
                             present_ui(&mut ui_exec!(), &mut ctrl, None)?;
+                            if !authority.retains_authority(
+                                display_rx.reader_observation_for(reader_authority_source),
+                                stop.load(Ordering::SeqCst),
+                            ) {
+                                return Err("Books handoff lost display ownership".into());
+                            }
                             reader_display::drain_after_reader(&mut src)?;
                             if let Some((pump, _)) = touch.as_ref() {
                                 reader_display::drain_touch_after_reader(pump)?;
@@ -5111,9 +5131,10 @@ pub fn run_page_session(
                             touch_arb.cancel();
                             router.on_stream_gap();
                             let _ = display_rx.take();
-                            if display_rx.reader_observation() != authority
-                                || stop.load(Ordering::SeqCst)
-                            {
+                            if !authority.retains_authority(
+                                display_rx.reader_observation_for(reader_authority_source),
+                                stop.load(Ordering::SeqCst),
+                            ) {
                                 return Err("Books handoff lost display ownership".into());
                             }
                             Ok(true)
