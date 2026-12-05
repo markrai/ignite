@@ -134,6 +134,17 @@ mkdir -p "$LOG_DIR" "$DOCS" 2>/dev/null || true
       echo "(absent)"
     fi
   done
+  # U1B.1a: the running (or last unpersisted) session logs to RAM first; staged executables.
+  RAM_LOG_DIR=${IGNITE_RAM_LOG_DIR:-/dev/shm/ignite-logs}
+  for lf in lifecycle-host.log scribe-app.child.log; do
+    echo "-- ram:$lf --"
+    if [ -f "$RAM_LOG_DIR/$lf" ] && [ ! -L "$RAM_LOG_DIR/$lf" ]; then
+      tail -n 20 "$RAM_LOG_DIR/$lf" 2>/dev/null || true
+    else
+      echo "(absent)"
+    fi
+  done
+  echo "staged_generations=$(ls -d "${IGNITE_RUNTIME_DIR:-/dev/shm/ignite-runtime}"/gen-* 2>/dev/null | wc -l | tr -d ' ')"
 
   echo "--- live appmgrd (no notebook open) ---"
   if command -v lipc-get-prop >/dev/null 2>&1; then

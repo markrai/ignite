@@ -1169,6 +1169,10 @@ if [ "${IGNITE_SKIP_PROC_CHECK:-}" != "1" ]; then
         die "running: Ignite is open (PID $process_pid). Go to the Kindle Home screen, wait a few seconds, then open Install Ignite again."
         ;;
     esac
+    # U1B.1: staged (tmpfs) executables are Ignite too.
+    if ignite_exe_is_ignite "$process_exe"; then
+      die "running: Ignite is open (PID $process_pid). Go to the Kindle Home screen, wait a few seconds, then open Install Ignite again."
+    fi
   done
 fi
 

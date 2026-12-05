@@ -5,6 +5,10 @@
 // Physical Kindle runtime is unix-only; host builds still compile session/orch for unit tests.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+// Must precede every other module: shadows the std print macros crate-wide (U1B.1).
+#[macro_use]
+mod stdio;
+
 pub mod app_ui;
 mod background_identity_tests;
 pub mod cadence;

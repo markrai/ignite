@@ -68,6 +68,10 @@ for process_dir in /proc/[0-9]*; do
       die "Ignite is running as PID $process_pid. Open Home, then run Uninstall Ignite again."
       ;;
   esac
+  # U1B.1: staged (tmpfs) executables are Ignite too.
+  if ignite_exe_is_ignite "$process_exe"; then
+    die "Ignite is running as PID $process_pid. Open Home, then run Uninstall Ignite again."
+  fi
 done
 
 if [ -f "$APPREG" ]; then
@@ -99,6 +103,9 @@ rm -f "$APP_ROOT/bin/scribe-app" \
 
 # Remove installed release helper tree (not logs/state/appreg-backups)
 rm -rf "$APP_ROOT/tools/ignite-release"
+
+# U1B.1a: staged executables and RAM logs (logs are appended to $APP_ROOT/logs first).
+ignite_remove_runtime_residue
 
 # Recovery client is not on FSP. Never follow a symlink. Preserve notebooks.
 if [ -L "${IGNITE_RECOVERY_ROOT:-/var/local/ignite-recovery}" ]; then

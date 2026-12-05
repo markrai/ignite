@@ -2,6 +2,10 @@
 //!
 //! Diagnostic hardware laboratory remains `ink-probe`. This binary owns the page session.
 
+// Must precede every other module: shadows the std print macros crate-wide (U1B.1).
+#[macro_use]
+mod stdio;
+
 #[cfg(not(unix))]
 use scribe_app::ink;
 #[cfg(unix)]

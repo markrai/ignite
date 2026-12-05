@@ -225,18 +225,12 @@ pub struct ChildSupervisor {
 
 impl LifecycleState {
     pub fn log(&self, msg: &str) {
-        use std::io::Write;
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let line = format!("ts={secs} {msg}\n");
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .and_then(|mut f| f.write_all(line.as_bytes()));
-        print!("{line}");
-        let _ = std::io::stdout().flush();
+        append_log_line(&self.log_path, msg);
     }
+}
+
+/// Best-effort host log line (see `log_sink::host_line`): never panics; on the RAM route never
+/// touches storage.
+pub fn append_log_line(log_path: &str, msg: &str) {
+    crate::log_sink::host_line(log_path, msg);
 }

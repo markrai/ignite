@@ -85,6 +85,9 @@ def _env_for(kindle: Path, extra: dict[str, str] | None = None) -> dict[str, str
             "IGNITE_RECOVERY_ALLOW_NONROOT": "1",
             "IGNITE_RECOVERY_SKIP_CHOWN": "1",
             "IGNITE_RECOVERY_ROOT": _to_posix_path(kindle / "var" / "local" / "ignite-recovery"),
+            # U1B.1a: never touch the device-default /dev/shm paths from tests.
+            "IGNITE_RUNTIME_DIR": _to_posix_path(kindle / "dev-shm" / "ignite-runtime"),
+            "IGNITE_RAM_LOG_DIR": _to_posix_path(kindle / "dev-shm" / "ignite-logs"),
             "IGNITE_UPDATER_LOCK_HELPER": _to_posix_path(
                 _write_passthrough_lock_helper(kindle)
             ),
@@ -375,8 +378,13 @@ def test_diagnose_writes_usb_report_without_notebooks(tmp_path: Path) -> None:
             "IGNITE_APP_ROOT": _to_posix_path(app),
             "IGNITE_DOCS": _to_posix_path(docs),
             "IGNITE_SU": _to_posix_path(tmp_path / "no-su"),
+            "IGNITE_RAM_LOG_DIR": _to_posix_path(tmp_path / "ram-logs"),
+            "IGNITE_RUNTIME_DIR": _to_posix_path(tmp_path / "runtime"),
         }
     )
+    (tmp_path / "ram-logs").mkdir()
+    (tmp_path / "ram-logs" / "lifecycle-host.log").write_text("ram-session-line\n", encoding="utf-8")
+    (tmp_path / "runtime" / "gen-a-b").mkdir(parents=True)
     ran = subprocess.run(
         [sh, _to_posix_path(_HERE / "Diagnose-Ignite.sh")],
         capture_output=True,
@@ -392,6 +400,8 @@ def test_diagnose_writes_usb_report_without_notebooks(tmp_path: Path) -> None:
     assert "--- framebuffer sysfs (read-only) ---" in report
     assert "--- framebuffer ioctl (FBIOGET only) ---" in report
     assert "does not start Ignite" in report
+    assert "-- ram:lifecycle-host.log --\nram-session-line" in report
+    assert "staged_generations=1" in report
     assert not (kindle / "scribe-data").exists()
 
 
