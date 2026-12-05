@@ -66,10 +66,14 @@ impl Launch {
                 Ok((None, None))
             };
         }
-        if !args.iter().any(|arg| arg == "--confirm-write")
-            || args.iter().any(|arg| arg == "--display-events-stdin")
-        {
-            return Err("reader display requires standalone --confirm-write".into());
+        if !args.iter().any(|arg| arg == "--confirm-write") {
+            return Err("reader display requires --confirm-write".into());
+        }
+        // Hosted (lifecycle relay) admission covers the Books library only: the direct-book
+        // diagnostic stays standalone. Hosted display authority comes from the host's
+        // display-monitor snapshot, never from the live pipe alone.
+        if book.is_some() && args.iter().any(|arg| arg == "--display-events-stdin") {
+            return Err("direct reader display book requires a standalone launch".into());
         }
         let root = root.unwrap_or_else(|| PathBuf::from(DEFAULT_READER_ROOT));
         let paths = ReaderPaths::new(&root, protected)?;
@@ -226,7 +230,9 @@ pub(super) fn run(
             })
         })
         .for_book(&launch.book);
-    let view = Viewport::new(&geo)?.with_margins(preferences.margins);
+    let view = Viewport::new(&geo)?
+        .with_margins(preferences.margins)
+        .with_inverted_pages(preferences.inverts_pages(&launch.book));
     let layout = preferences.layout();
     let mut mode = ReaderMode::start(launch.paths, SavePolicy::default())
         .map_err(|error| error.to_string())?;
@@ -632,5 +638,76 @@ pub(super) fn run_library(
             }
         }
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn reader_root() -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("ignite-reader-launch-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(root.join("books")).unwrap();
+        root
+    }
+
+    #[test]
+    fn hosted_launch_admits_the_library_only() {
+        let root = reader_root();
+        let root_arg = root.to_string_lossy().into_owned();
+        let hosted = args(&[
+            "--confirm-write",
+            "--display-events-stdin",
+            "--reader-display-library",
+            "--reader-display-root",
+            &root_arg,
+        ]);
+        let (book, library) = Launch::parse(&hosted, &[]).unwrap();
+        assert!(book.is_none());
+        assert_eq!(library.unwrap().books(), root.join("books"));
+
+        let hosted_book = args(&[
+            "--confirm-write",
+            "--display-events-stdin",
+            "--reader-display-book",
+            "a.pdf",
+            "--reader-display-root",
+            &root_arg,
+        ]);
+        assert!(Launch::parse(&hosted_book, &[]).is_err());
+
+        let standalone_book = args(&[
+            "--confirm-write",
+            "--reader-display-book",
+            "a.pdf",
+            "--reader-display-root",
+            &root_arg,
+        ]);
+        assert!(Launch::parse(&standalone_book, &[]).unwrap().0.is_some());
+
+        let no_write = args(&["--display-events-stdin", "--reader-display-library"]);
+        assert!(Launch::parse(&no_write, &[]).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hosted_library_still_refuses_protected_overlap() {
+        let root = reader_root();
+        let root_arg = root.to_string_lossy().into_owned();
+        let hosted = args(&[
+            "--confirm-write",
+            "--display-events-stdin",
+            "--reader-display-library",
+            "--reader-display-root",
+            &root_arg,
+        ]);
+        assert!(Launch::parse(&hosted, &[root.as_path()]).is_err());
+        assert!(Launch::parse(&hosted, &[root.join("books").as_path()]).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

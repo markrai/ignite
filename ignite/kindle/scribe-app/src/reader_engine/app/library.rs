@@ -101,6 +101,7 @@ pub enum LibraryAction {
     ReadingSettings,
     SetFont(FontSize),
     SetMargins(Margins),
+    SetInvertComics(bool),
     ResetSettings,
     ApplySettings,
     CancelSettings,
@@ -217,6 +218,7 @@ impl BookList {
             match action {
                 LibraryAction::SetFont(font) => draft.font = font,
                 LibraryAction::SetMargins(margins) => draft.margins = margins,
+                LibraryAction::SetInvertComics(invert) => draft.invert_comics = invert,
                 LibraryAction::ResetSettings => *draft = ReadingPreferences::default(),
                 LibraryAction::CancelSettings => self.draft = None,
                 LibraryAction::ApplySettings => {
@@ -340,7 +342,7 @@ impl BookList {
             canvas.text_centered(rect.inset(4), scale, label, BLACK);
         }
         canvas.frame(layout.title, 2, BLACK);
-        canvas.text_centered(layout.title.inset(4), scale, "Aa SETTINGS", BLACK);
+        canvas.text_centered(layout.title.inset(4), scale, "SETTINGS", BLACK);
         let pager = format!("{}/{}", self.page + 1, self.pages());
         canvas.text_centered(layout.pager, scale, &pager, BLACK);
         for row in 0..ROWS {
@@ -352,7 +354,8 @@ impl BookList {
             canvas.frame(rect, 2, GRAY);
             let preview = self.previews[row].as_ref();
             if let Some(thumb) = preview.and_then(|preview| preview.thumbnail.as_ref()) {
-                paint_thumbnail(&mut canvas, cover, thumb);
+                let invert = book.format == Format::Cbz && self.preferences.invert_comics;
+                paint_thumbnail(&mut canvas, cover, thumb, invert);
             } else {
                 canvas.fill(cover, GRAY);
                 canvas.text_centered(cover, scale, book.format.label(), BLACK);
@@ -408,7 +411,20 @@ fn settings_controls(layout: &Layout) -> Vec<(Rect, LibraryAction, &'static str)
             controls.push((rect, action, label));
         }
     }
+    let toggle = invert_toggle(layout);
+    let width = toggle.w / 2;
+    for (index, (invert, label)) in [(false, "OFF"), (true, "ON")].into_iter().enumerate() {
+        let rect = Rect::new(toggle.x + index as u32 * width, toggle.y, width, toggle.h);
+        controls.push((rect, LibraryAction::SetInvertComics(invert), label));
+    }
     controls
+}
+
+/// Right half of settings row 4: the OFF/ON comic inversion toggle.
+fn invert_toggle(layout: &Layout) -> Rect {
+    let band = layout.row(4);
+    let half = band.w / 2;
+    Rect::new(band.x + half, band.y, band.w - half, band.h)
 }
 
 fn paint_settings(
@@ -418,15 +434,18 @@ fn paint_settings(
     error: bool,
 ) {
     let scale = layout.unit;
-    canvas.text_centered(layout.title, scale, "READING", BLACK);
+    canvas.text_centered(layout.title, scale, "SETTINGS", BLACK);
     canvas.text_centered(layout.row(0), scale, "EPUB FONT SIZE", BLACK);
     canvas.text_centered(layout.row(2), scale, "EPUB MARGINS", BLACK);
-    canvas.text_centered(layout.row(4), scale, "Applies when a book opens", BLACK);
-    canvas.text_centered(layout.row(5), scale, "PDF and CBZ unchanged", GRAY);
+    let band = layout.row(4);
+    let label = Rect::new(band.x, band.y, band.w / 2, band.h);
+    canvas.text_centered(label, scale, "INVERT COMICS", BLACK);
+    canvas.text_centered(layout.row(5), scale, "Applies when a book opens", BLACK);
     for (rect, action, label) in settings_controls(layout) {
         let selected = match action {
             LibraryAction::SetFont(font) => draft.font == font,
             LibraryAction::SetMargins(margins) => draft.margins == margins,
+            LibraryAction::SetInvertComics(invert) => draft.invert_comics == invert,
             _ => false,
         };
         canvas.frame(rect, 2, BLACK);
@@ -450,7 +469,7 @@ fn paint_settings(
     }
 }
 
-fn paint_thumbnail(canvas: &mut Canvas<'_>, rect: Rect, thumb: &Thumbnail) {
+fn paint_thumbnail(canvas: &mut Canvas<'_>, rect: Rect, thumb: &Thumbnail, invert: bool) {
     if !thumb.valid() {
         return;
     }
@@ -468,7 +487,8 @@ fn paint_thumbnail(canvas: &mut Canvas<'_>, rect: Rect, thumb: &Thumbnail) {
             let source_y = y * thumb.height / height;
             let source_x = x * thumb.width / width;
             let index = (source_y * thumb.width + source_x) as usize;
-            canvas.put(left + x, top + y, thumb.pixels[index]);
+            let value = thumb.pixels[index];
+            canvas.put(left + x, top + y, if invert { !value } else { value });
         }
     }
 }

@@ -448,6 +448,7 @@ fn user_typography_presets_reopen_same_saved_content_anchor() {
     let original = ReadingPreferences {
         font: FontSize::ExtraLarge,
         margins: Margins::Wide,
+        invert_comics: false,
     };
     let mut session = fixture.open(original.layout());
     assert!(session.page_count() > 4);
@@ -463,6 +464,7 @@ fn user_typography_presets_reopen_same_saved_content_anchor() {
     let next = ReadingPreferences {
         font: FontSize::Small,
         margins: Margins::Default,
+        invert_comics: false,
     };
     let mut session = fixture.open(next.layout());
     assert!(session.page_count() < original_count);

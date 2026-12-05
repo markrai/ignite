@@ -214,12 +214,19 @@ fn thumbnail_composition_centers_gray_pixels_without_touching_padding() {
     let mut canvas = Canvas::new(&mut fb, &geo).unwrap();
     let rect = Rect::new(10, 10, 10, 10);
     let thumb = test_preview("title").thumbnail.unwrap();
-    paint_thumbnail(&mut canvas, rect, &thumb);
+    paint_thumbnail(&mut canvas, rect, &thumb, false);
     let offset = ((geo.yoffset + 14) * geo.line_length + geo.xoffset + 14) as usize;
     assert_eq!(&fb[offset..offset + 2], &[0, 100]);
     let next = offset + geo.line_length as usize;
     assert_eq!(&fb[next..next + 2], &[200, 255]);
     assert_eq!(fb[offset - 1], 0x5a);
+
+    let mut inverted = vec![0x5a; geo.smem_len as usize];
+    let mut canvas = Canvas::new(&mut inverted, &geo).unwrap();
+    paint_thumbnail(&mut canvas, rect, &thumb, true);
+    assert_eq!(&inverted[offset..offset + 2], &[255, 155]);
+    assert_eq!(&inverted[next..next + 2], &[55, 0]);
+    assert_eq!(inverted[offset - 1], 0x5a);
 }
 
 #[test]
@@ -337,10 +344,21 @@ fn reading_settings_draft_is_modal_and_only_apply_changes_preferences() {
     list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
     list.navigate(LibraryAction::SetFont(FontSize::Large), &fixture.paths);
     list.navigate(LibraryAction::SetMargins(Margins::Medium), &fixture.paths);
+    let toggle = invert_toggle(&layout);
+    let on = UiPoint {
+        x: toggle.x + toggle.w * 3 / 4,
+        y: toggle.y + 1,
+    };
+    assert_eq!(
+        list.hit(&geo, on),
+        Some(LibraryAction::SetInvertComics(true))
+    );
+    list.navigate(LibraryAction::SetInvertComics(true), &fixture.paths);
     list.navigate(LibraryAction::ApplySettings, &fixture.paths);
     let saved = ReadingPreferences {
         font: FontSize::Large,
         margins: Margins::Medium,
+        invert_comics: true,
     };
     assert_eq!(list.preferences(), saved);
     assert_eq!(BookList::new(&fixture.paths).preferences(), saved);

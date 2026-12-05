@@ -855,13 +855,14 @@ qualification.
 
 ### Reading preferences and EPUB typography (D.3)
 
-The experimental Books library exposes Aa SETTINGS in its center header.
+The experimental Books library exposes SETTINGS (labelled "Aa SETTINGS"
+before FT.3) in its center header.
 The settings screen is a modal catalog state, operated by the same pen
 and single-finger tap gates as the library. It offers four EPUB font
 sizes (Small 10 pt, Normal 12 pt, Large 16 pt and XL 20 pt) and three
 outer margin presets (Default, Medium and Wide). Selected values are
 highlighted. Reset restores the draft defaults, Cancel discards the
-draft, and Apply commits both values. An unsuccessful write keeps the
+draft, and Apply commits all values. An unsuccessful write keeps the
 prior active settings and leaves the draft open with an error. Catalog
 swipes and new background preview requests are disabled in this screen.
 
@@ -884,13 +885,14 @@ add respectively 4%/8% inset per edge to the page rendering box and
 reduce the layout dimensions proportionally so the font scale does
 not intentionally shrink with the margins. These are extra outer
 margins; publisher CSS and the native layout engine still determine
-internal spacing. PDF and CBZ retain their existing rendering settings;
-the preference gate uses the validated book filename extension. The
+internal spacing. PDF and CBZ retain their existing rendering settings
+(except the CBZ-only comic inversion below); the preference gate uses
+the validated book filename extension. The
 reader bar, hit targets, page acknowledgment and fixed-layout positions
 are unchanged. Thumbnail generation retains its independent fixed layout.
 
 To change typography while reading, use Back to close the reader, enter
-Aa SETTINGS in Books, Apply, and reopen the book. This deliberately
+SETTINGS in Books, Apply, and reopen the book. This deliberately
 uses the existing save/close barrier and the content-anchor restore
 path, not a live mutation of a document with outstanding renders.
 A changed layout can change page numbers. Exact or relocated anchors
@@ -902,7 +904,9 @@ Host tests exercise defaults, bounded validation, round trips, symlink
 refusal, staging failure, modal hit targets, draft cancel/apply/reset,
 render-box bounds and saved EPUB anchor preservation across presets.
 No physical memory, visual readability or gesture qualification is
-claimed. Font family overrides, publisher CSS overrides, line spacing,
+claimed. The settings screen also carries the INVERT COMICS toggle; see
+[Comic inversion](#comic-inversion-for-a-system-inverted-panel-ft3).
+Font family overrides, publisher CSS overrides, line spacing,
 per-book settings and live in-reader typography are not included in
 this conservative first preferences slice. Phase E qualifies the
 feature-enabled Kindle runtime before customer activation.
@@ -1452,6 +1456,95 @@ E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
 
+##### E.2B.2: hosted Books admission (private developer build)
+
+This slice uses the E.2B.2a device evidence. It applies on FW 5.18.6:
+- powerd exposes a readable string `state` with the values `active`, `screenSaver`, `readyToSuspend`, `suspended` and `activeCoveron`;
+- `state` becomes `active` before `exitingScreenSaver` is delivered.
+
+**Lifecycle host** (only with `--experimental-display-monitor`):
+- Installs the monitor *before* subscribing, so a transition delivered between subscription and the property read is observed, not lost.
+- After both powerd subscriptions succeed, it reads `com.lab126.powerd state` once via `LipcGetStringProperty`.
+  - Only `active` seeds `awake`.
+  - `screenSaver`, `readyToSuspend` and `suspended` seed `asleep`.
+  - Anything else stays `unknown`: `activeCoveron`, an unexpected value, a failed read, or a library without the optional symbols.
+- A transition observed before the seed wins, and later events override the seed.
+- Missing subscription authority is never upgraded by the property read.
+- The seed is taken under the child-supervisor lock, which orders it with relay and snapshot delivery.
+- Ordinary launches without the option are unchanged.
+
+**Child** (`reader` feature only):
+- Accepts `--reader-display-library` in hosted (`--display-events-stdin`) mode and selects the hosted observation source.
+- The direct-book diagnostic remains standalone-only.
+- Books entry is refused (`books_refused`) unless the observation is monitored and awake. Loss or invalidation after entry keeps the existing fatal or interrupt behaviour.
+- Hosted mode is the installed app, so the standalone D2 rule does not apply to its own `--device-dir`/`--sync-dir`. That rule requires disposable state separate from production.
+- The reader root is still validated against notebook data and every protected application root.
+- If the reader root is missing or unusable in hosted mode, the session starts **without Books** (`reader_library_unavailable`) rather than refusing notebooks.
+- Ordinary builds still reject every reader option.
+
+**Not established:**
+- No provider-loss detection: a powerd restart is not observed, as before.
+- No atomic exclusion between an authority check and a framebuffer write.
+- Sustained-use, memory and hibernation qualification of the hosted reader (see the physical
+  record below for what was checked).
+
+**Private build:**
+- `tools/reader-private/build-private.sh` wraps the unmodified official packager with:
+  - a reader-enabled release `scribe-app`, from the validator's `IGNITE_READER_BUILD_APP_RELEASE=1` path;
+  - the customer-build `scribe-lifecycle`;
+  - a host script derived from the customer script by inserting only the two opt-in options.
+- The result is a normal recoverable install with LKG retention, pending-health qualification and an untouched notebook tree.
+- It is developer-only, never published, and customer packaging is unchanged. `check_reader_isolation.sh` remains in force.
+- The reproducible build procedure is in [`tools/reader-private/README.md`](../tools/reader-private/README.md).
+  `build-private.sh` refuses a reader app older than any `scribe-app` source file (it previously
+  checked only `runtime.rs`, which let an unrelated edit go unnoticed).
+
+##### Comic inversion for a system-inverted panel (FT.3)
+
+On the FT.3 device, Kindle Dark Mode inverts the whole panel after Ignite writes the framebuffer.
+A framebuffer capture showed Ignite's own pixels correct (black text on white, comic captions
+white) while the panel showed their negative. Text-only content reads as an ordinary dark mode,
+but comic artwork appears as a photographic negative. Ignite cannot read or change that system
+setting, so the reader offers an explicit, user-controlled compensation:
+
+- `ReadingPreferences::invert_comics` (default off; `#[serde(default)]`, so records written before
+  it existed still load with it off, and the record version stays 1).
+- SETTINGS shows an INVERT COMICS OFF/ON toggle in row 4; Apply persists it with the other values.
+- `for_book` applies it to `.cbz` only: EPUB and PDF are never inverted.
+- `Viewport::with_inverted_pages` inverts only the rendered page pixels during composition; the
+  reader bar and the rest of the screen are unchanged. CBZ cover thumbnails in Books follow the
+  committed setting.
+- The panel waveform and refresh flags are unchanged (GC16, flags 0).
+
+Host tests cover defaults, legacy-record loading, CBZ-only application, the toggle hit target and
+Apply, negative page composition with untouched chrome, and inverted thumbnails.
+
+##### Physical record (FT.1–FT.3, one Kindle Scribe, FW 5.18.6, 2026-12-05)
+
+Completed (operator-supervised, log- and framebuffer-confirmed):
+- Off-device backup of notebook data and app state, verified against the reference tree hash.
+- v0.9.25 health qualification through an ordinary session, then `0.9.25-reader.1` installed over
+  SSH: `install_ok`, notebook data untouched, v0.9.25 retained as `previous-release`.
+- First hosted launch started under the screensaver: the host logged
+  `display_monitor_initial power_state=screenSaver` and `display-monitor-v1 ready asleep`; on wake
+  the child restored Home. Exit via Home committed the pending-health record
+  (`qualify_committed pending_health_retired`).
+- Books discovered six user files (EPUB, and CBZ up to 955 MB, mixed-case extensions). EPUB and CBZ
+  opened, paginated and turned pages; positions saved (`reader_save status=Saved`). CBZ page turns
+  measured 0.59–0.87 s render plus about 0.37 s GC16 refresh.
+- The Dark Mode inversion above was diagnosed from a framebuffer capture; `0.9.25-reader.2`
+  (comic inversion) was installed: `install_ok`, installed `scribe-app` hash matches the build.
+
+Deferred (not yet observed or reported; not passed):
+- `0.9.25-reader.2` health qualification session and physical confirmation of the toggle.
+- PDF on the device (no PDF was loaded), font-size change and reopen, position restore after
+  relaunch, Books↔Notebooks round trip with a stroke, sleep/wake while reading, and Exit from the
+  reader.
+- Deferred findings F-1 (first finger tap after wake may be dropped), F-2 (suspected pen-proximity
+  suppression) and F-3 (stuck "Opening" tile after an interrupted launch).
+- USB resilience (U1, on `feat/u1-runtime-residency`): close Ignite before USB data connections.
+- Benchmarks, hibernation cycles and soak: out of scope for the private build.
+
 ### Document identity ownership
 
 `Book::open_path_identified(path, known)` binds the identity while opening. The existing path
@@ -1729,8 +1822,8 @@ still need review before any build containing the reader ships.
 - **Book catalog and stable identity:** separate a file's identity (content hash) from the logical
   book it holds; no storage or catalog is part of Phase 0.
 - **Reading-position persistence:** no store or committed record format exists.
-- **Reader UI:** no UI or application call site exists.
-- **Hardware acceptance:** three initial physical smoke tests now exist, but one cycle
-  per format is insufficient for sustained-use acceptance. Multipage navigation,
-  retained-memory trends, real-world content and normal Ignite integration have
-  not been qualified.
+- **Reader UI:** the Books library and reader run inside the installed app only in the private
+  developer build (E.2B.2); customer builds keep the reader disabled.
+- **Hardware acceptance:** E.1 and the FT.1–FT.3 private-build checks cover functional use on one
+  device (see the E.2B.2 physical record). Retained-memory trends, sustained use, hibernation
+  and USB resilience are not qualified.

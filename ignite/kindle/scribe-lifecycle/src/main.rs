@@ -1174,6 +1174,12 @@ mod unix_main {
         if !args.probe {
             // Failure is not fatal: scribe-app's first-contact fail-safe still prevents any
             // invisible UI target from activating after a wake.
+            // Install the monitor before subscribing so a transition delivered between the
+            // subscription and the initial `state` read is observed, never lost.
+            if args.experimental_display_monitor {
+                *DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(DisplayMonitor::from_subscriptions(true, true));
+            }
             let mut subscribed = [false; 2];
             for (i, event) in [EVENT_GOING_TO_SCREENSAVER, EVENT_EXITING_SCREENSAVER]
                 .into_iter()
@@ -1188,8 +1194,30 @@ mod unix_main {
                 }
             }
             if args.experimental_display_monitor {
-                let monitor = DisplayMonitor::from_subscriptions(subscribed[0], subscribed[1]);
-                *DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner()) = Some(monitor);
+                let ready = subscribed[0] && subscribed[1];
+                let power_state = if ready {
+                    match lib().get_string(handle, POWERD, "state") {
+                        Ok(value) => {
+                            state().log(&format!("display_monitor_initial power_state={value}"));
+                            Some(value)
+                        }
+                        Err(e) => {
+                            state().log(&format!("display_monitor_initial_failed err={e}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                // Hold the child-supervisor lock (as relay does) so the seed is ordered with
+                // relayed events and with snapshot delivery to a child.
+                let _child = state().child.lock();
+                let mut guard = DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner());
+                let monitor = guard.get_or_insert(DisplayMonitor::Unknown);
+                if !ready {
+                    *monitor = DisplayMonitor::Unavailable;
+                }
+                monitor.seed_from_power_state(power_state.as_deref());
                 state().log(monitor.snapshot_line());
             }
         }

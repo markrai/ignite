@@ -76,19 +76,34 @@ impl Margins {
 pub struct ReadingPreferences {
     pub font: FontSize,
     pub margins: Margins,
+    /// Draw CBZ pages (and their covers) as negatives. For a panel whose system-wide colour
+    /// inversion (Kindle Dark Mode) would otherwise show comic artwork as a negative.
+    /// Absent in records written before the option existed, which keep it off.
+    #[serde(default)]
+    pub invert_comics: bool,
 }
 
 impl ReadingPreferences {
+    /// The preferences that apply to `name`: typography for EPUB, comic inversion for CBZ.
     pub fn for_book(self, name: &Path) -> Self {
-        if name
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("epub"))
-        {
-            self
+        if has_extension(name, "epub") {
+            Self {
+                invert_comics: false,
+                ..self
+            }
+        } else if has_extension(name, "cbz") {
+            Self {
+                invert_comics: self.invert_comics,
+                ..Self::default()
+            }
         } else {
             Self::default()
         }
+    }
+
+    /// True when rendered pages of `name` are drawn inverted.
+    pub fn inverts_pages(self, name: &Path) -> bool {
+        self.for_book(name).invert_comics
     }
 
     pub fn layout(self) -> PageLayout {
@@ -99,6 +114,12 @@ impl ReadingPreferences {
             em: self.font.em(),
         }
     }
+}
+
+fn has_extension(name: &Path, wanted: &str) -> bool {
+    name.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
 }
 
 #[derive(Serialize, Deserialize)]

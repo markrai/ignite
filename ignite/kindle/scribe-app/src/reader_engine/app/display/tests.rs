@@ -439,3 +439,46 @@ fn margin_view_bounds_shrink_without_changing_navigation_zones() {
     assert_eq!(wide.action(65, 2), view.action(65, 2));
     assert_eq!(wide.action(40, 2), Some(Action::Home));
 }
+
+#[test]
+fn inverted_view_draws_page_negative_and_leaves_chrome_alone() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    let geo = geometry();
+    let mut plain = vec![0x5a; geo.smem_len as usize];
+    let mut inverted = plain.clone();
+    spin(|| {
+        let mut done = false;
+        screen
+            .tick(Duration::ZERO, |pixels, total| {
+                let view = Viewport::new(&geo).unwrap();
+                compose_with_view(&mut plain, &geo, pixels, total, view).unwrap();
+                compose_with_view(
+                    &mut inverted,
+                    &geo,
+                    pixels,
+                    total,
+                    view.with_inverted_pages(true),
+                )
+                .unwrap();
+                let (width, height) = view.render_box();
+                let x = (geo.xoffset + (width - pixels.width) / 2) as usize;
+                let y = (geo.yoffset + view.bar + (height - pixels.height) / 2) as usize;
+                let page_rows = y..y + pixels.height as usize;
+                let page_cols = x..x + pixels.width as usize;
+                for (index, (&a, &b)) in plain.iter().zip(&inverted).enumerate() {
+                    let row = index / geo.line_length as usize;
+                    let col = index % geo.line_length as usize;
+                    if page_rows.contains(&row) && page_cols.contains(&col) {
+                        assert_eq!(b, !a, "page pixel {row},{col}");
+                    } else {
+                        assert_eq!(b, a, "chrome pixel {row},{col}");
+                    }
+                }
+                done = true;
+                Ok(())
+            })
+            .unwrap();
+        done
+    });
+}

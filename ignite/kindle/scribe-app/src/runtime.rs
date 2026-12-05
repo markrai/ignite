@@ -4586,7 +4586,11 @@ pub fn run_page_session(
     }
     let mut display_rx = DisplayEventReceiver::new(Arc::clone(&display_counters));
     #[cfg(feature = "reader")]
-    let reader_authority_source = crate::display_events::ReaderDisplaySource::Standalone;
+    let reader_authority_source = if cfg.display_events_stdin {
+        crate::display_events::ReaderDisplaySource::Hosted
+    } else {
+        crate::display_events::ReaderDisplaySource::Standalone
+    };
 
     // Move exclusively-owned grabbed source into the input pump thread.
     let mut src = InputPump::start(raw_src);
@@ -5092,6 +5096,17 @@ pub fn run_page_session(
                             || update_check.is_some()
                             || download_job.is_some()
                         {
+                            continue;
+                        }
+                        // Entry admission: without proven monitoring and an awake panel (e.g. a
+                        // host that sent no display-monitor snapshot) Books is refused rather
+                        // than entered; loss *after* entry remains fatal inside the reader.
+                        let entry = display_rx.reader_observation_for(reader_authority_source);
+                        if !entry.permits_presentation() {
+                            println!(
+                                "books_refused reason=display_authority_unavailable source={:?} monitored={} awake={}",
+                                entry.source, entry.watcher_alive, entry.awake
+                            );
                             continue;
                         }
                         touch_arb.cancel();
@@ -6692,8 +6707,20 @@ pub fn default_config(
         protected.extend(production);
         protected.extend(sync_dir.as_deref());
         protected.extend(device_dir.as_deref());
-        let selection = reader_display::Launch::parse(args, &protected)?;
-        if selection.0.is_some() || selection.1.is_some() {
+        let selection = match reader_display::Launch::parse(args, &protected) {
+            // A hosted launch is the installed app: an absent or unusable reader root must never
+            // prevent notebooks from starting. Books is simply not offered for this session.
+            Err(error) if display_events_stdin => {
+                eprintln!("reader_library_unavailable detail={error}");
+                (None, None)
+            }
+            other => other?,
+        };
+        // Standalone developer sessions run beside an installed app, so their replica-local state
+        // must be disposable and separate from production (physical finding D2). A hosted launch
+        // *is* the installed app: its --device-dir/--sync-dir are its own state, supplied by the
+        // lifecycle host. The reader root is still validated against every protected root above.
+        if (selection.0.is_some() || selection.1.is_some()) && !display_events_stdin {
             crate::reader_engine::app::validate_display_state_roots(
                 device_dir.as_deref(),
                 sync_dir.as_deref(),
@@ -6783,5 +6810,77 @@ mod idle_clock_tests {
     #[test]
     fn touch_drain_with_items_requires_fresh_clock() {
         assert_eq!(touch_tick_ms(42, true, || 142), 142);
+    }
+}
+
+#[cfg(all(test, feature = "reader"))]
+mod hosted_reader_config_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ignite-hosted-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn launch(app: &Path, reader: &Path, hosted: bool) -> Vec<String> {
+        let mut args = vec![
+            "--confirm-write".to_owned(),
+            "--data-dir".to_owned(),
+            app.join("data").to_string_lossy().into_owned(),
+            "--device-dir".to_owned(),
+            app.join("state/device").to_string_lossy().into_owned(),
+            "--reader-display-library".to_owned(),
+            "--reader-display-root".to_owned(),
+            reader.to_string_lossy().into_owned(),
+        ];
+        if hosted {
+            args.push("--display-events-stdin".to_owned());
+        }
+        args
+    }
+
+    #[test]
+    fn hosted_library_uses_the_installed_app_state_and_keeps_notebooks_on_reader_failure() {
+        let app = temp("app");
+        std::fs::create_dir_all(app.join("data")).unwrap();
+        std::fs::create_dir_all(app.join("state/device")).unwrap();
+        let reader = temp("reader");
+        std::fs::create_dir_all(reader.join("books")).unwrap();
+
+        let cfg = default_config(8000, false, &launch(&app, &reader, true)).unwrap();
+        assert!(cfg.display_events_stdin);
+        assert!(cfg.reader_library.is_some());
+
+        // Missing reader root: a hosted launch still starts (notebooks only).
+        let missing = reader.join("absent");
+        let cfg = default_config(8000, false, &launch(&app, &missing, true)).unwrap();
+        assert!(cfg.reader_library.is_none());
+
+        // The reader root may never overlap notebook data, even when hosted.
+        let cfg = default_config(8000, false, &launch(&app, &app.join("data"), true)).unwrap();
+        assert!(cfg.reader_library.is_none());
+
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(reader);
+    }
+
+    #[test]
+    fn standalone_library_keeps_disposable_state_root_validation() {
+        let app = temp("app");
+        std::fs::create_dir_all(app.join("data")).unwrap();
+        std::fs::create_dir_all(app.join("state/device")).unwrap();
+        let reader = temp("reader");
+        std::fs::create_dir_all(reader.join("books")).unwrap();
+        // Device directory inside notebook data is refused for a standalone session.
+        let mut args = launch(&app, &reader, false);
+        let device = args.iter().position(|a| a == "--device-dir").unwrap() + 1;
+        let nested = app.join("data/device");
+        std::fs::create_dir_all(&nested).unwrap();
+        args[device] = nested.to_string_lossy().into_owned();
+        assert!(default_config(8000, false, &args).is_err());
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(reader);
     }
 }

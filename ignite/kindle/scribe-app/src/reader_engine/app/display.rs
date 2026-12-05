@@ -23,6 +23,7 @@ pub struct Viewport {
     height: u32,
     bar: u32,
     margins: Margins,
+    invert: bool,
 }
 
 impl Viewport {
@@ -35,11 +36,18 @@ impl Viewport {
             height: geo.yres,
             bar: (geo.yres / 8).min(130),
             margins: Margins::Default,
+            invert: false,
         })
     }
 
     pub fn with_margins(mut self, margins: Margins) -> Self {
         self.margins = margins;
+        self
+    }
+
+    /// Draws rendered page pixels as their negative (the reader chrome is unaffected).
+    pub fn with_inverted_pages(mut self, invert: bool) -> Self {
+        self.invert = invert;
         self
     }
 
@@ -170,7 +178,14 @@ pub fn compose_with_view(
     let y = geo.yoffset + view.bar + (view.height - view.bar - page.height) / 2;
     for (row, pixels) in page.pixels.chunks_exact(page.width as usize).enumerate() {
         let start = (y as usize + row) * geo.line_length as usize + x as usize;
-        fb[start..start + pixels.len()].copy_from_slice(pixels);
+        let target = &mut fb[start..start + pixels.len()];
+        if view.invert {
+            for (out, &value) in target.iter_mut().zip(pixels) {
+                *out = !value;
+            }
+        } else {
+            target.copy_from_slice(pixels);
+        }
     }
     Ok(())
 }

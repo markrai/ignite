@@ -44,6 +44,9 @@ type FnLipcRegisterStringProperty = unsafe extern "C" fn(
 type FnLipcSetStringProperty =
     unsafe extern "C" fn(LipcHandle, *const c_char, *const c_char, *const c_char) -> LIPCcode;
 type FnLipcGetErrorString = unsafe extern "C" fn(LIPCcode) -> *const c_char;
+type FnLipcGetStringProperty =
+    unsafe extern "C" fn(LipcHandle, *const c_char, *const c_char, *mut *mut c_char) -> LIPCcode;
+type FnLipcFreeString = unsafe extern "C" fn(*mut c_char);
 type FnLipcSubscribeExt = unsafe extern "C" fn(
     LipcHandle,
     *const c_char,
@@ -60,6 +63,10 @@ pub struct LipcLib {
     set_string: FnLipcSetStringProperty,
     get_error: FnLipcGetErrorString,
     subscribe_ext: FnLipcSubscribeExt,
+    /// Optional: only the experimental display monitor reads a property. A library without these
+    /// symbols still loads; the monitor then reports an unknown initial state.
+    get_string: Option<FnLipcGetStringProperty>,
+    free_string: Option<FnLipcFreeString>,
 }
 
 impl LipcLib {
@@ -85,6 +92,14 @@ impl LipcLib {
             let subscribe_ext = *lib
                 .get::<FnLipcSubscribeExt>(b"LipcSubscribeExt\0")
                 .map_err(|e| format!("LipcSubscribeExt: {e}"))?;
+            let get_string = lib
+                .get::<FnLipcGetStringProperty>(b"LipcGetStringProperty\0")
+                .ok()
+                .map(|f| *f);
+            let free_string = lib
+                .get::<FnLipcFreeString>(b"LipcFreeString\0")
+                .ok()
+                .map(|f| *f);
             Ok(Self {
                 _lib: lib,
                 open_ex,
@@ -93,6 +108,8 @@ impl LipcLib {
                 set_string,
                 get_error,
                 subscribe_ext,
+                get_string,
+                free_string,
             })
         }
     }
@@ -152,6 +169,42 @@ impl LipcLib {
             ));
         }
         Ok(())
+    }
+
+    /// Read a string property published by another service. The returned string is copied and the
+    /// library-owned buffer released with `LipcFreeString`.
+    pub fn get_string(
+        &self,
+        h: LipcHandle,
+        service: &str,
+        property: &str,
+    ) -> Result<String, String> {
+        let (Some(get), Some(free)) = (self.get_string, self.free_string) else {
+            return Err("LipcGetStringProperty/LipcFreeString unavailable".into());
+        };
+        let s = CString::new(service).map_err(|e| e.to_string())?;
+        let p = CString::new(property).map_err(|e| e.to_string())?;
+        let mut value: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { get(h, s.as_ptr(), p.as_ptr(), &mut value) };
+        if code != LIPC_OK {
+            if !value.is_null() {
+                unsafe { free(value) };
+            }
+            return Err(format!(
+                "LipcGetStringProperty({service},{property}) code={code} ({})",
+                self.error_string(code)
+            ));
+        }
+        if value.is_null() {
+            return Err(format!(
+                "LipcGetStringProperty({service},{property}) returned null"
+            ));
+        }
+        let text = unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { free(value) };
+        Ok(text)
     }
 
     /// Subscribe to one named event from `source` (callbacks run on the LIPC thread).

@@ -23,6 +23,7 @@ fn large() -> ReadingPreferences {
     ReadingPreferences {
         font: FontSize::Large,
         margins: Margins::Wide,
+        invert_comics: false,
     }
 }
 
@@ -48,7 +49,11 @@ fn explicit_preferences_round_trip_and_reset() {
     let fixture = Fixture::new();
     for font in FontSize::ALL {
         for margins in Margins::ALL {
-            let value = ReadingPreferences { font, margins };
+            let value = ReadingPreferences {
+                font,
+                margins,
+                invert_comics: font == FontSize::Large,
+            };
             save(&fixture.paths, value).unwrap();
             assert_eq!(load(&fixture.paths).unwrap(), value);
         }
@@ -125,4 +130,44 @@ fn symlink_paths_never_read_or_overwrite_external_files() {
     assert!(save(&fixture.paths, large()).is_err());
     assert!(!path.exists());
     assert_eq!(fs::read(&sentinel).unwrap(), b"outside");
+}
+
+#[test]
+fn comic_inversion_applies_to_cbz_only_and_defaults_off() {
+    let prefs = ReadingPreferences {
+        invert_comics: true,
+        ..large()
+    };
+    assert!(prefs.inverts_pages(Path::new("Comic.CBZ")));
+    assert_eq!(
+        prefs.for_book(Path::new("comic.cbz")),
+        ReadingPreferences {
+            invert_comics: true,
+            ..ReadingPreferences::default()
+        }
+    );
+    for name in ["book.epub", "book.PDF", "book.txt"] {
+        assert!(!prefs.inverts_pages(Path::new(name)), "{name}");
+    }
+    assert!(!prefs.for_book(Path::new("book.epub")).invert_comics);
+    assert!(!large().inverts_pages(Path::new("comic.cbz")));
+    assert!(!ReadingPreferences::default().invert_comics);
+}
+
+#[test]
+fn records_written_before_comic_inversion_still_load() {
+    let fixture = Fixture::new();
+    let path = fixture.paths.preferences_path().unwrap();
+    fs::write(
+        &path,
+        br#"{"version":1,"preferences":{"font":"large","margins":"wide"}}"#,
+    )
+    .unwrap();
+    assert_eq!(load(&fixture.paths).unwrap(), large());
+    let inverted = ReadingPreferences {
+        invert_comics: true,
+        ..large()
+    };
+    save(&fixture.paths, inverted).unwrap();
+    assert_eq!(load(&fixture.paths).unwrap(), inverted);
 }
