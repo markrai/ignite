@@ -6,9 +6,10 @@ use super::gesture::Gesture;
 use super::preferences::Margins;
 use super::{ModeError, ModeState, ReaderMode};
 use crate::reader_engine::coordinator::{CoordinatorError, Event};
-use crate::reader_engine::session::SaveStatus;
+use crate::reader_engine::session::{PageLayout, SaveStatus};
 use crate::reader_engine::worker::{PagePixels, PageRequestId};
-use crate::ui_gfx::{Canvas, Rect, BLACK, GRAY, WHITE};
+use crate::reader_engine::ContentsEntry;
+use crate::ui_gfx::{text_width, Canvas, Rect, BLACK, GLYPH_H, GRAY, WHITE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -17,13 +18,22 @@ pub enum Action {
     Next,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Where the reader draws. `Classic` (PDF, CBZ): a PREV / BACK n/N / NEXT bar above the page,
+/// unchanged since D.2. `Immersive` (EPUB, FT.4A): the page fills the panel inside Ignite's
+/// margins, above a one-line status footer; controls appear only on request (see `reader_ui`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chrome {
+    Classic,
+    Immersive { side: u32, top: u32, footer: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
     width: u32,
     height: u32,
     bar: u32,
-    margins: Margins,
     invert: bool,
+    chrome: Chrome,
 }
 
 impl Viewport {
@@ -35,14 +45,25 @@ impl Viewport {
             width: geo.xres,
             height: geo.yres,
             bar: (geo.yres / 8).min(130),
-            margins: Margins::Default,
             invert: false,
+            chrome: Chrome::Classic,
         })
     }
 
-    pub fn with_margins(mut self, margins: Margins) -> Self {
-        self.margins = margins;
-        self
+    /// The full-screen EPUB viewport: side margins from `margins`, a top margin of at least
+    /// 2.5% of the height, and a status footer of about 1/26 of the height.
+    pub fn immersive(geo: &FbGeometry, margins: Margins) -> Result<Self, String> {
+        let base = Self::new(geo)?;
+        let side = geo.xres * margins.side_permille() / 1000;
+        let top = side.max(geo.yres / 40);
+        let footer = (geo.yres / 26).max(GLYPH_H * 3);
+        if side * 2 >= geo.xres || top + footer >= geo.yres {
+            return Err("reader viewport is too small".into());
+        }
+        Ok(Self {
+            chrome: Chrome::Immersive { side, top, footer },
+            ..base
+        })
     }
 
     /// Draws rendered page pixels as their negative (the reader chrome is unaffected).
@@ -51,13 +72,40 @@ impl Viewport {
         self
     }
 
+    pub fn is_immersive(self) -> bool {
+        matches!(self.chrome, Chrome::Immersive { .. })
+    }
+
     pub fn render_box(self) -> (u32, u32) {
-        let height = self.height - self.bar;
-        let percent = self.margins.percent();
+        match self.chrome {
+            Chrome::Classic => (self.width, self.height - self.bar),
+            Chrome::Immersive { side, top, footer } => {
+                (self.width - 2 * side, self.height - top - footer)
+            }
+        }
+    }
+
+    /// Top-left of a `width` x `height` page, centred in the render box (screen coordinates).
+    fn page_origin(self, width: u32, height: u32) -> (u32, u32) {
+        let (box_w, box_h) = self.render_box();
+        let (left, top) = match self.chrome {
+            Chrome::Classic => (0, self.bar),
+            Chrome::Immersive { side, top, .. } => (side, top),
+        };
         (
-            self.width - 2 * (self.width / 100 * percent + self.width % 100 * percent / 100),
-            height - 2 * (height / 100 * percent + height % 100 * percent / 100),
+            left + box_w.saturating_sub(width) / 2,
+            top + box_h.saturating_sub(height) / 2,
         )
+    }
+
+    /// The immersive status line (empty for the classic viewport).
+    pub fn footer(self) -> Rect {
+        match self.chrome {
+            Chrome::Classic => Rect::new(0, 0, 0, 0),
+            Chrome::Immersive { side, footer, .. } => {
+                Rect::new(side, self.height - footer, self.width - 2 * side, footer)
+            }
+        }
     }
 
     pub fn gesture(self, gesture: Gesture) -> Option<Action> {
@@ -133,6 +181,66 @@ pub fn compose_with_view(
     total: u32,
     view: Viewport,
 ) -> Result<(), String> {
+    compose_page(fb, geo, page, total, view, None)
+}
+
+/// The one-line status of the immersive reader: the chapter on the left, progress on the right.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusLine {
+    pub left: String,
+    pub right: String,
+}
+
+/// Composes an immersive page: the page inside the margins and `status` in the footer.
+pub fn compose_immersive(
+    fb: &mut [u8],
+    geo: &FbGeometry,
+    page: &PagePixels,
+    total: u32,
+    view: Viewport,
+    status: &StatusLine,
+) -> Result<(), String> {
+    if !view.is_immersive() {
+        return Err("immersive composition requires an immersive viewport".into());
+    }
+    compose_page(fb, geo, page, total, view, Some(status))
+}
+
+/// Paints `status` into the footer of an immersive viewport, over whatever is there.
+pub fn paint_status(canvas: &mut Canvas<'_>, view: Viewport, status: &StatusLine) {
+    let footer = view.footer();
+    if footer.w == 0 {
+        return;
+    }
+    canvas.fill(footer, WHITE);
+    let scale = status_scale(view);
+    let y = footer.y + footer.h.saturating_sub(GLYPH_H * scale) / 2;
+    let right = crate::ui_gfx::fit_text(&status.right, scale, footer.w / 2);
+    let right_w = text_width(&right, scale);
+    let left_room = footer.w.saturating_sub(right_w + 4 * scale);
+    let left = crate::ui_gfx::fit_text(&status.left, scale, left_room);
+    canvas.text(footer.x, y, scale, &left, BLACK);
+    canvas.text(
+        footer.right().saturating_sub(right_w),
+        y,
+        scale,
+        &right,
+        BLACK,
+    );
+}
+
+fn status_scale(view: Viewport) -> u32 {
+    (view.footer().h / (GLYPH_H * 2)).clamp(1, 4)
+}
+
+fn compose_page(
+    fb: &mut [u8],
+    geo: &FbGeometry,
+    page: &PagePixels,
+    total: u32,
+    view: Viewport,
+    status: Option<&StatusLine>,
+) -> Result<(), String> {
     if view.width != geo.xres || view.height != geo.yres {
         return Err("reader viewport does not match framebuffer".into());
     }
@@ -155,27 +263,14 @@ pub fn compose_with_view(
     {
         let mut canvas = Canvas::new(fb, geo)?;
         canvas.fill_all(WHITE);
-        let third = view.width / 3;
-        let scale = (view.bar / 14).clamp(1, 8);
-        let previous_ink = if page.page == 0 { GRAY } else { BLACK };
-        let next_ink = if page.page + 1 == total { GRAY } else { BLACK };
-        canvas.text_centered(
-            Rect::new(0, 0, third, view.bar),
-            scale,
-            "PREV",
-            previous_ink,
-        );
-        let label = format!("BACK {}/{}", page.page + 1, total);
-        canvas.text_centered(Rect::new(third, 0, third, view.bar), scale, &label, BLACK);
-        canvas.text_centered(
-            Rect::new(third * 2, 0, view.width - third * 2, view.bar),
-            scale,
-            "NEXT",
-            next_ink,
-        );
+        match status {
+            Some(status) => paint_status(&mut canvas, view, status),
+            None => paint_classic_bar(&mut canvas, view, page.page, total),
+        }
     }
-    let x = geo.xoffset + (view.width - page.width) / 2;
-    let y = geo.yoffset + view.bar + (view.height - view.bar - page.height) / 2;
+    let (left, top) = view.page_origin(page.width, page.height);
+    let x = geo.xoffset + left;
+    let y = geo.yoffset + top;
     for (row, pixels) in page.pixels.chunks_exact(page.width as usize).enumerate() {
         let start = (y as usize + row) * geo.line_length as usize + x as usize;
         let target = &mut fb[start..start + pixels.len()];
@@ -190,6 +285,27 @@ pub fn compose_with_view(
     Ok(())
 }
 
+fn paint_classic_bar(canvas: &mut Canvas<'_>, view: Viewport, page: u32, total: u32) {
+    let third = view.width / 3;
+    let scale = (view.bar / 14).clamp(1, 8);
+    let previous_ink = if page == 0 { GRAY } else { BLACK };
+    let next_ink = if page + 1 == total { GRAY } else { BLACK };
+    canvas.text_centered(
+        Rect::new(0, 0, third, view.bar),
+        scale,
+        "PREV",
+        previous_ink,
+    );
+    let label = format!("BACK {}/{}", page + 1, total);
+    canvas.text_centered(Rect::new(third, 0, third, view.bar), scale, &label, BLACK);
+    canvas.text_centered(
+        Rect::new(third * 2, 0, view.width - third * 2, view.bar),
+        scale,
+        "NEXT",
+        next_ink,
+    );
+}
+
 #[derive(Debug)]
 pub enum Notice {
     OpenFailed(String),
@@ -198,7 +314,21 @@ pub enum Notice {
     SaveFailed(String),
     CloseExhausted(String),
     SaveComplete(SaveStatus),
+    /// The book was re-laid out; the next presentation shows the restored position.
+    Relaid,
+    /// A requested relayout was dropped because the displayed position could not be saved
+    /// first; the book stays in its previous layout and its page is requested again.
+    RelayoutAbandoned(String),
     Closed,
+}
+
+/// What a presentation callback may show besides the page.
+pub struct PresentInfo<'a> {
+    /// The viewport to compose into (it changes when a relayout changes the margins).
+    pub view: Viewport,
+    pub total: u32,
+    pub contents: &'a [ContentsEntry],
+    pub return_to: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -209,6 +339,9 @@ pub enum Presentation {
 }
 
 const MAX_CLOSE_SAVE_FAILURES: u8 = 3;
+/// Consecutive save failures a requested relayout waits through before it is abandoned (a
+/// relayout starts only once the displayed position is durable).
+const MAX_RELAYOUT_SAVE_FAILURES: u8 = 3;
 
 pub struct ReaderScreen {
     mode: ReaderMode,
@@ -223,11 +356,30 @@ pub struct ReaderScreen {
     initial: Option<u32>,
     acknowledging: Option<u32>,
     close_failures: u8,
+    contents: Vec<ContentsEntry>,
+    return_to: Option<u32>,
+    /// A requested relayout not yet accepted by the coordinator, and whether one is running.
+    relayout: Option<(PageLayout, Viewport)>,
+    relayouting: Option<Viewport>,
+    relayout_save_failures: u8,
+    /// The page whose presentation last completed on the panel (`None` while nothing of this
+    /// book is known to be visible: before the first page, after suspension or a relayout).
+    displayed: Option<u32>,
+    /// A full-screen panel covers the page: pages are neither requested nor presented (and so
+    /// never acknowledged) until it closes.
+    covered: bool,
 }
 
 impl ReaderScreen {
     pub fn new(mode: ReaderMode, view: Viewport) -> Self {
         Self {
+            contents: Vec::new(),
+            return_to: None,
+            relayout: None,
+            relayouting: None,
+            relayout_save_failures: 0,
+            displayed: None,
+            covered: false,
             mode,
             view,
             total: 0,
@@ -243,6 +395,91 @@ impl ReaderScreen {
         }
     }
 
+    pub fn view(&self) -> Viewport {
+        self.view
+    }
+
+    pub fn total(&self) -> u32 {
+        self.total
+    }
+
+    /// The latest requested page (`None` before the book opened). Page turns step from it, so
+    /// quick taps are not lost while a page renders; it may not be on the panel yet.
+    pub fn requested_page(&self) -> Option<u32> {
+        self.desired
+    }
+
+    /// The page last presented on the panel: what reading status, chapter navigation and the
+    /// return target describe.
+    pub fn displayed_page(&self) -> Option<u32> {
+        self.displayed
+    }
+
+    /// Marks the page as covered by a full-screen panel (or uncovered). While covered, a page
+    /// that finishes rendering is discarded and requested again once the panel closes, so a
+    /// position is never acknowledged for a page the reader could not see.
+    pub fn set_covered(&mut self, covered: bool) {
+        self.covered = covered;
+    }
+
+    pub fn contents(&self) -> &[ContentsEntry] {
+        &self.contents
+    }
+
+    /// The page a jump left, offered as "return" until the next jump or relayout.
+    pub fn return_to(&self) -> Option<u32> {
+        self.return_to
+    }
+
+    /// True while a relayout is requested or running (navigation is paused).
+    pub fn relayout_pending(&self) -> bool {
+        self.relayout.is_some() || self.relayouting.is_some()
+    }
+
+    fn navigable(&self) -> bool {
+        !self.suspended
+            && !self.leaving
+            && !self.relayout_pending()
+            && self.mode.state() == ModeState::Active
+    }
+
+    /// Jumps to `page` (table of contents, scrubber, go-to, return). Returns false when nothing
+    /// changes (same page, out of range, or navigation paused). The page left is remembered as
+    /// the return target, except when returning.
+    pub fn go_to(&mut self, page: u32, remember: bool) -> bool {
+        let Some(current) = self.desired else {
+            return false;
+        };
+        if !self.navigable() || page >= self.total || page == current {
+            return false;
+        }
+        // Return to the page that was on the panel, not one still rendering.
+        self.return_to = if remember {
+            self.displayed.or(self.return_to)
+        } else {
+            None
+        };
+        self.desired = Some(page);
+        self.pending = Some(page);
+        true
+    }
+
+    /// Re-lays out the book with `layout`, then shows it through `view`. The position is kept
+    /// (see `ReaderSession::relayout`); outstanding page work is cancelled and the displayed
+    /// position is saved first. Returns false (and changes nothing) while leaving, before the
+    /// book is open, or while another relayout is requested or running.
+    pub fn relayout(&mut self, layout: PageLayout, view: Viewport) -> bool {
+        if self.leaving || self.mode.state() != ModeState::Active || self.relayout_pending() {
+            return false;
+        }
+        self.relayout = Some((layout, view));
+        self.relayout_save_failures = 0;
+        self.pending = None;
+        self.expected = None;
+        self.mode.quiesce();
+        true
+    }
+
     pub fn action(&mut self, action: Action) -> Result<(), ModeError> {
         if self.suspended {
             return Ok(());
@@ -250,7 +487,7 @@ impl ReaderScreen {
         if action == Action::Home {
             return self.leave();
         }
-        if self.leaving || self.mode.state() != ModeState::Active {
+        if !self.navigable() {
             return Ok(());
         }
         let Some(current) = self.desired else {
@@ -270,6 +507,7 @@ impl ReaderScreen {
 
     pub fn suspend(&mut self) {
         self.suspended = true;
+        self.displayed = None;
         self.pending = None;
         self.expected = None;
         self.mode.suspend_work();
@@ -296,10 +534,34 @@ impl ReaderScreen {
     }
 
     fn dispatch(&mut self) -> Result<(), ModeError> {
+        if let Some((layout, view)) = self.relayout {
+            if self.leaving {
+                self.relayout = None;
+                return Ok(());
+            }
+            if self.suspended {
+                // Display authority is elsewhere: start nothing until it returns.
+                return Ok(());
+            }
+            self.mode.quiesce();
+            match self.mode.relayout(layout) {
+                Ok(()) => {
+                    self.relayout = None;
+                    self.relayout_save_failures = 0;
+                    self.relayouting = Some(view);
+                }
+                Err(ModeError::Coordinator(CoordinatorError::Busy)) => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        if self.relayouting.is_some() {
+            return Ok(());
+        }
         let Some(page) = self.pending else {
             return Ok(());
         };
-        if self.leaving || self.suspended {
+        if self.leaving || self.suspended || self.covered {
             return Ok(());
         }
         let (width, height) = self.view.render_box();
@@ -319,7 +581,7 @@ impl ReaderScreen {
         now: Duration,
         mut present: impl FnMut(&PagePixels, u32) -> Result<(), String>,
     ) -> Result<Option<Notice>, ModeError> {
-        self.tick_with(now, |pixels, total| match present(pixels, total) {
+        self.tick_with(now, |pixels, info| match present(pixels, info.total) {
             Ok(()) => Presentation::Presented,
             Err(error) => Presentation::Failed(error),
         })
@@ -328,15 +590,17 @@ impl ReaderScreen {
     pub fn tick_with(
         &mut self,
         now: Duration,
-        mut present: impl FnMut(&PagePixels, u32) -> Presentation,
+        mut present: impl FnMut(&PagePixels, &PresentInfo<'_>) -> Presentation,
     ) -> Result<Option<Notice>, ModeError> {
         self.dispatch()?;
         match self.mode.poll(now)? {
             Some(Event::Opened {
                 selected_page,
                 page_count,
+                contents,
                 ..
             }) if !self.leaving => {
+                self.contents = contents;
                 self.total = page_count;
                 self.initial = selected_page;
                 self.desired = selected_page;
@@ -346,19 +610,68 @@ impl ReaderScreen {
                     return Ok(Some(Notice::OpenFailed("no safe resume page".into())));
                 }
             }
+            Some(Event::Relaid {
+                page_count,
+                selected_page,
+                contents,
+            }) => {
+                let Some(view) = self.relayouting.take() else {
+                    return Err(ModeError::InvalidState);
+                };
+                if self.leaving {
+                    return Ok(None);
+                }
+                self.view = view;
+                self.contents = contents;
+                self.total = page_count;
+                self.return_to = None;
+                self.displayed = None;
+                self.confirmed = None;
+                self.acknowledging = None;
+                self.initial = selected_page;
+                self.desired = selected_page;
+                self.pending = if self.suspended { None } else { selected_page };
+                if selected_page.is_none() {
+                    self.leave()?;
+                    return Ok(Some(Notice::RenderFailed("no page after relayout".into())));
+                }
+                self.dispatch()?;
+                return Ok(Some(Notice::Relaid));
+            }
+            Some(Event::RelayoutFailed(error)) => {
+                self.relayouting = None;
+                if !self.leaving {
+                    self.leave()?;
+                }
+                return Ok(Some(Notice::RenderFailed(format!("relayout: {error:?}"))));
+            }
             Some(Event::PageReady { request, pixels }) => {
                 if self.leaving
                     || self.suspended
+                    || self.relayout_pending()
                     || self.expected != Some(request)
                     || self.pending.is_some()
                     || self.desired != Some(pixels.page)
                 {
                     self.mode.discard(pixels.token)?;
+                } else if self.covered {
+                    // Rendered while a full-screen panel opened over the page: unseen, so not
+                    // acknowledged. It is requested again when the panel closes.
+                    self.mode.discard(pixels.token)?;
+                    self.expected = None;
+                    self.pending = Some(pixels.page);
                 } else {
-                    match present(&pixels, self.total) {
+                    let info = PresentInfo {
+                        view: self.view,
+                        total: self.total,
+                        contents: &self.contents,
+                        return_to: self.return_to,
+                    };
+                    match present(&pixels, &info) {
                         Presentation::Presented => {
                             self.mode.presented(pixels.token)?;
                             self.acknowledging = Some(pixels.page);
+                            self.displayed = Some(pixels.page);
                         }
                         Presentation::Interrupted => {
                             self.mode.discard(pixels.token)?;
@@ -386,6 +699,17 @@ impl ReaderScreen {
             }
             Some(Event::SaveFailed(error)) => {
                 let detail = format!("{error:?}");
+                if self.relayout.is_some() && !self.leaving {
+                    self.relayout_save_failures = self.relayout_save_failures.saturating_add(1);
+                    if self.relayout_save_failures >= MAX_RELAYOUT_SAVE_FAILURES {
+                        // Keep reading in the current layout; the save keeps retrying.
+                        self.relayout = None;
+                        self.relayout_save_failures = 0;
+                        self.pending = if self.suspended { None } else { self.desired };
+                        self.dispatch()?;
+                        return Ok(Some(Notice::RelayoutAbandoned(detail)));
+                    }
+                }
                 if self.leaving {
                     self.close_failures = self.close_failures.saturating_add(1);
                     if self.close_failures >= MAX_CLOSE_SAVE_FAILURES {

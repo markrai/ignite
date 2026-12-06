@@ -1,18 +1,24 @@
 use super::*;
 use crate::display_events::{ReaderDisplaySource, ReaderObservation};
-use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
+use crate::reader_engine::app::display::{
+    self, Action, Notice, Presentation, ReaderScreen, Viewport,
+};
 use crate::reader_engine::app::gesture::{Gesture, Tracker};
 use crate::reader_engine::app::library::{
     preview::Worker as PreviewWorker, BookList, LibraryAction,
 };
 use crate::reader_engine::app::preferences::{self, ReadingPreferences};
+use crate::reader_engine::app::reader_ui::{ReaderUi, ReadingStatus, Target, UiEvent};
 use crate::reader_engine::app::{ReaderMode, ReaderPaths, DEFAULT_READER_ROOT};
 use crate::reader_engine::coordinator::SavePolicy;
+use crate::reader_engine::session::PageLayout;
+use crate::ui_gfx::{Canvas, Rect};
 
 pub(super) struct Launch {
     paths: ReaderPaths,
     book: PathBuf,
     preferences: Option<ReadingPreferences>,
+    title: Option<String>,
 }
 
 impl Launch {
@@ -20,11 +26,13 @@ impl Launch {
         paths: ReaderPaths,
         book: PathBuf,
         preferences: ReadingPreferences,
+        title: Option<String>,
     ) -> Self {
         Self {
             paths,
             book,
             preferences: Some(preferences),
+            title,
         }
     }
 
@@ -84,6 +92,7 @@ impl Launch {
                     paths,
                     book,
                     preferences: None,
+                    title: None,
                 }),
                 None,
             ))
@@ -210,9 +219,324 @@ impl ReaderTouch {
     }
 }
 
+/// Immersive (EPUB) page turns use a partial GC16 update of the whole panel (only changed
+/// pixels transition, no full-screen flash); every this many presentations, and on opening and
+/// after a relayout, a full GC16 refresh clears accumulated ghosting.
+const FULL_REFRESH_EVERY: u32 = 8;
+
+/// When nothing happened for this long, the reader loop sleeps longer between polls.
+const IDLE_AFTER: Duration = Duration::from_millis(1_000);
+const BUSY_POLL: Duration = Duration::from_millis(2);
+const IDLE_POLL: Duration = Duration::from_millis(12);
+
+/// Full refresh decision for immersive presentations.
+#[derive(Debug)]
+struct RefreshPolicy {
+    since_full: u32,
+    force_full: bool,
+}
+
+impl RefreshPolicy {
+    fn new() -> Self {
+        Self {
+            since_full: 0,
+            force_full: true,
+        }
+    }
+
+    fn next_is_full(&self) -> bool {
+        self.force_full || self.since_full + 1 >= FULL_REFRESH_EVERY
+    }
+
+    fn presented(&mut self, full: bool) {
+        if full {
+            self.since_full = 0;
+            self.force_full = false;
+        } else {
+            self.since_full += 1;
+        }
+    }
+}
+
+/// Immersive reader state that lives beside the [`ReaderScreen`]: the controls, the page pixels
+/// they cover (restored when they close) and the refresh policy.
+struct Immersive {
+    ui: ReaderUi,
+    title: String,
+    book: PathBuf,
+    paths: ReaderPaths,
+    preferences: ReadingPreferences,
+    /// The layout the book is in.
+    layout: PageLayout,
+    /// The layout an accepted settings change is moving to, until the relayout completes or is
+    /// abandoned.
+    requested: Option<PageLayout>,
+    /// The visible framebuffer rows under the open controls.
+    backup: Option<Vec<u8>>,
+    painted: Vec<Rect>,
+    refresh: RefreshPolicy,
+}
+
+fn visible_rows(geo: &FbGeometry) -> std::ops::Range<usize> {
+    let line = geo.line_length as usize;
+    geo.yoffset as usize * line..(geo.yoffset + geo.yres) as usize * line
+}
+
+/// Reading status for the controls: the displayed page (chapter, progress, chapter jumps and
+/// return all describe what is on the panel). `None` while nothing is displayed or a relayout is
+/// pending, which also keeps every control inert until the new layout's page appears.
+fn status<'a>(screen: &'a ReaderScreen, title: &'a str) -> Option<ReadingStatus<'a>> {
+    if screen.relayout_pending() {
+        return None;
+    }
+    let page = screen.displayed_page()?;
+    (screen.total() > 0).then(|| ReadingStatus {
+        page,
+        total: screen.total(),
+        title,
+        contents: screen.contents(),
+        return_to: screen.return_to(),
+    })
+}
+
+/// Outcome of painting the controls under the display-authority checks of a page presentation.
+#[derive(Debug, PartialEq, Eq)]
+enum Painted {
+    Done,
+    Interrupted,
+    /// The panel reported a refresh collision: what is visible is unknown, so the reader leaves
+    /// (as for a page presentation collision).
+    Collided(String),
+}
+
+/// One rectangle refresh: `(marker, collision)`, or `None` when it fell off the panel.
+type RectRefresh = Result<Option<(u32, u32)>, String>;
+
+/// Refreshes `rects` one by one, revalidating display authority before each submission and
+/// after each completes, and stopping at the first collision.
+fn refresh_checked(
+    rects: &[Rect],
+    mut authorized: impl FnMut() -> bool,
+    mut refresh: impl FnMut(Rect) -> RectRefresh,
+) -> Result<Painted, String> {
+    for rect in rects {
+        if !authorized() {
+            return Ok(Painted::Interrupted);
+        }
+        let result = refresh(*rect)?;
+        if !authorized() {
+            return Ok(Painted::Interrupted);
+        }
+        if let Some((marker, collision)) = result {
+            if collision != 0 {
+                return Ok(Painted::Collided(format!(
+                    "reader controls refresh collision marker={marker} collision={collision}"
+                )));
+            }
+        }
+    }
+    Ok(Painted::Done)
+}
+
+impl Immersive {
+    fn refresh(
+        devices: &mut Devices<'_>,
+        before: ReaderObservation,
+        rects: &[Rect],
+    ) -> Result<Painted, String> {
+        let observe = std::cell::RefCell::new(devices);
+        refresh_checked(
+            rects,
+            || observe.borrow().retains_authority(before),
+            |rect| {
+                observe
+                    .borrow_mut()
+                    .ctrl
+                    .transport_mut()
+                    .refresh_rect_reported(rect)
+            },
+        )
+    }
+
+    /// Paints the open controls over the page (restoring the page under previously painted
+    /// controls first), then refreshes the union of old and new areas with partial updates.
+    fn paint(
+        &mut self,
+        screen: &ReaderScreen,
+        devices: &mut Devices<'_>,
+        observed: ReaderObservation,
+        geo: &FbGeometry,
+    ) -> Result<Painted, String> {
+        let Some(status) = status(screen, &self.title) else {
+            return Ok(Painted::Done);
+        };
+        let before = devices.observation();
+        if !observed.retains_authority(before, devices.stop.load(Ordering::SeqCst)) {
+            return Ok(Painted::Interrupted);
+        }
+        let transport = devices.ctrl.transport_mut();
+        let rows = visible_rows(geo);
+        let fb = transport.fb.as_slice_mut();
+        match &self.backup {
+            Some(saved) => fb[rows.clone()].copy_from_slice(saved),
+            None => self.backup = Some(fb[rows].to_vec()),
+        }
+        let rects = {
+            let mut canvas = Canvas::new(fb, geo)?;
+            self.ui.paint(&mut canvas, &status)?
+        };
+        let areas: Vec<Rect> = self.painted.iter().chain(&rects).copied().collect();
+        self.painted = rects;
+        Self::refresh(devices, before, &areas)
+    }
+
+    /// Restores the page under the closed controls.
+    fn restore(
+        &mut self,
+        devices: &mut Devices<'_>,
+        observed: ReaderObservation,
+        geo: &FbGeometry,
+    ) -> Result<Painted, String> {
+        let Some(saved) = self.backup.take() else {
+            self.painted.clear();
+            return Ok(Painted::Done);
+        };
+        let painted = std::mem::take(&mut self.painted);
+        let before = devices.observation();
+        if !observed.retains_authority(before, devices.stop.load(Ordering::SeqCst)) {
+            return Ok(Painted::Interrupted);
+        }
+        devices.ctrl.transport_mut().fb.as_slice_mut()[visible_rows(geo)].copy_from_slice(&saved);
+        Self::refresh(devices, before, &painted)
+    }
+
+    /// Forgets the controls without touching the panel (the next page composition covers them,
+    /// or display authority was lost).
+    fn forget(&mut self) {
+        self.backup = None;
+        self.painted.clear();
+    }
+
+    /// Paints a one-line notice into the footer (shown until the next page replaces it).
+    fn notice(
+        &mut self,
+        text: &str,
+        view: Viewport,
+        devices: &mut Devices<'_>,
+        observed: ReaderObservation,
+        geo: &FbGeometry,
+    ) -> Result<Painted, String> {
+        let before = devices.observation();
+        if !observed.retains_authority(before, devices.stop.load(Ordering::SeqCst)) {
+            return Ok(Painted::Interrupted);
+        }
+        let transport = devices.ctrl.transport_mut();
+        {
+            let mut canvas = Canvas::new(transport.fb.as_slice_mut(), geo)?;
+            let line = display::StatusLine {
+                left: text.to_owned(),
+                right: String::new(),
+            };
+            display::paint_status(&mut canvas, view, &line);
+        }
+        Self::refresh(devices, before, &[view.footer()])
+    }
+}
+
+/// What the reader loop must do after the controls handled a tap.
+enum Follow {
+    None,
+    Interrupted,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ui(
+    event: UiEvent,
+    screen: &mut ReaderScreen,
+    imm: &mut Immersive,
+    devices: &mut Devices<'_>,
+    observed: ReaderObservation,
+    geo: &FbGeometry,
+) -> Result<Follow, String> {
+    let painted = match event {
+        UiEvent::None => Painted::Done,
+        UiEvent::Turn(action) => {
+            screen
+                .action(action)
+                .map_err(|error| format!("reader action: {error:?}"))?;
+            Painted::Done
+        }
+        UiEvent::Leave => {
+            imm.forget();
+            screen
+                .leave()
+                .map_err(|error| format!("reader leave: {error:?}"))?;
+            Painted::Done
+        }
+        UiEvent::Jump(page) | UiEvent::Return(page) => {
+            let remember = matches!(event, UiEvent::Jump(_));
+            if screen.go_to(page, remember) {
+                // The controls stay visible until the new page replaces the whole panel.
+                imm.forget();
+                Painted::Done
+            } else {
+                imm.restore(devices, observed, geo)?
+            }
+        }
+        UiEvent::Repaint => imm.paint(screen, devices, observed, geo)?,
+        UiEvent::Close => imm.restore(devices, observed, geo)?,
+        // A relayout is already requested or running (the controls are inert then, see `status`):
+        // a second one must not replace it.
+        UiEvent::Apply(_) if screen.relayout_pending() => Painted::Done,
+        UiEvent::Apply(next) => match preferences::save(&imm.paths, next) {
+            Ok(()) => {
+                println!("reading_preferences_applied in_book=true");
+                imm.ui.settings_applied(next);
+                imm.preferences = next;
+                let current = next.for_book(&imm.book);
+                let view = Viewport::immersive(geo, current.margins)?;
+                let (width, height) = view.render_box();
+                let layout = current.page_layout(width, height);
+                if layout == imm.layout && view == screen.view() {
+                    imm.restore(devices, observed, geo)?
+                } else if screen.relayout(layout, view) {
+                    imm.requested = Some(layout);
+                    imm.refresh.force_full = true;
+                    // The settings panel stays until the re-laid-out page replaces it.
+                    imm.forget();
+                    imm.notice("Applying settings...", view, devices, observed, geo)?
+                } else {
+                    imm.restore(devices, observed, geo)?
+                }
+            }
+            Err(error) => {
+                eprintln!("reading_preferences_save_failed detail={error}");
+                imm.ui.settings_failed();
+                imm.paint(screen, devices, observed, geo)?
+            }
+        },
+    };
+    Ok(match painted {
+        Painted::Done => Follow::None,
+        Painted::Interrupted => Follow::Interrupted,
+        Painted::Collided(error) => {
+            imm.forget();
+            Follow::Failed(error)
+        }
+    })
+}
+
+/// A pen press target: the classic bar, or the immersive controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PenTarget {
+    Classic(Action),
+    Ui(Target),
+}
+
 pub(super) fn run(
     launch: Launch,
-    devices: Devices<'_>,
+    mut devices: Devices<'_>,
 ) -> Result<Option<(ReaderObservation, Option<String>)>, String> {
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("reader display requires idle disarmed ownership".into());
@@ -221,19 +545,40 @@ pub(super) fn run(
         return Ok(None);
     }
     let geo = devices.ctrl.transport().geometry();
-    let preferences = launch
-        .preferences
-        .unwrap_or_else(|| {
-            preferences::load(&launch.paths).unwrap_or_else(|error| {
-                eprintln!("reading_preferences_load_failed detail={error}");
-                ReadingPreferences::default()
-            })
+    let all = launch.preferences.unwrap_or_else(|| {
+        preferences::load(&launch.paths).unwrap_or_else(|error| {
+            eprintln!("reading_preferences_load_failed detail={error}");
+            ReadingPreferences::default()
         })
-        .for_book(&launch.book);
-    let view = Viewport::new(&geo)?
-        .with_margins(preferences.margins)
-        .with_inverted_pages(preferences.inverts_pages(&launch.book));
-    let layout = preferences.layout();
+    });
+    let preferences = all.for_book(&launch.book);
+    let reflowable = ReadingPreferences::is_reflowable_book(&launch.book);
+    let view = if reflowable {
+        Viewport::immersive(&geo, preferences.margins)?
+    } else {
+        Viewport::new(&geo)?.with_inverted_pages(preferences.inverts_pages(&launch.book))
+    };
+    let (box_w, box_h) = view.render_box();
+    let layout = preferences.page_layout(box_w, box_h);
+    let title = launch.title.clone().unwrap_or_else(|| {
+        launch
+            .book
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let mut immersive = reflowable.then(|| Immersive {
+        ui: ReaderUi::new(geo, all),
+        title,
+        book: launch.book.clone(),
+        paths: launch.paths.clone(),
+        preferences: all,
+        layout,
+        requested: None,
+        backup: None,
+        painted: Vec::new(),
+        refresh: RefreshPolicy::new(),
+    });
     let mut mode = ReaderMode::start(launch.paths, SavePolicy::default())
         .map_err(|error| error.to_string())?;
     mode.enter(&launch.book, layout)
@@ -241,24 +586,32 @@ pub(super) fn run(
     let mut screen = ReaderScreen::new(mode, view);
     let mut finger = ReaderTouch::new(geo.xres, devices.touch);
     let start = Instant::now();
-    let mut down = None;
+    let mut down: Option<PenTarget> = None;
     let mut visible = false;
     let mut observed = devices.observation();
     let mut input_ready = false;
     let mut failure = None;
     let mut book_error = None;
+    let mut last_activity = Instant::now();
     if !observed.awake {
         screen.suspend();
     }
 
     while !screen.is_closed() {
+        let mut active = false;
         let current = devices.observation();
         if current.generation != observed.generation {
             screen.suspend();
+            if let Some(imm) = immersive.as_mut() {
+                imm.ui.reset();
+                imm.forget();
+                imm.refresh.force_full = true;
+            }
             finger.reset(devices.touch);
             visible = false;
             input_ready = false;
             down = None;
+            active = true;
             if current.permits_presentation() {
                 screen.resume();
             }
@@ -275,29 +628,42 @@ pub(super) fn run(
             input_ready = false;
         }
 
+        let mut follow = Follow::None;
         match devices.input.poll_event() {
             Ok(SourcePoll::Event(event)) => {
+                active = true;
                 finger.note_pen();
                 let point = UiPoint::from_page(device_to_page(
                     devices.calibration,
                     event.device.x,
                     event.device.y,
                 ));
-                let action = point.and_then(|point| view.action(point.x, point.y));
+                let target = point.and_then(|point| match immersive.as_ref() {
+                    Some(imm) => status(&screen, &imm.title)
+                        .and_then(|status| imm.ui.hit(point, &status))
+                        .map(PenTarget::Ui),
+                    None => view_action(&screen, point).map(PenTarget::Classic),
+                });
                 match event.kind {
                     StylusEventKind::Down
                         if visible && input_ready && event.tool == StylusTool::Pen =>
                     {
-                        down = action;
+                        down = target;
                     }
                     StylusEventKind::Down => down = None,
-                    StylusEventKind::Move if down != action => down = None,
+                    StylusEventKind::Move if down != target => down = None,
                     StylusEventKind::Up => {
-                        if let Some(action) = down.take().filter(|old| Some(*old) == action) {
+                        if let Some(target) = down.take().filter(|old| Some(*old) == target) {
                             if failure.is_none() && devices.retains_authority(observed) {
-                                screen
-                                    .action(action)
-                                    .map_err(|error| format!("reader action: {error:?}"))?;
+                                follow = activate(
+                                    target,
+                                    point,
+                                    &mut screen,
+                                    immersive.as_mut(),
+                                    &mut devices,
+                                    observed,
+                                    &geo,
+                                )?;
                             }
                         }
                     }
@@ -305,6 +671,7 @@ pub(super) fn run(
                 }
             }
             Ok(SourcePoll::StreamGap { .. }) => {
+                active = true;
                 finger.note_pen();
                 down = None;
                 input_ready = false;
@@ -323,43 +690,134 @@ pub(super) fn run(
         }
 
         let touch_allowed = visible && failure.is_none() && devices.retains_authority(observed);
-        if let Some(action) = finger
-            .poll(devices.touch, devices.input, touch_allowed)
-            .and_then(|gesture| view.gesture(gesture))
-        {
+        if let Some(gesture) = finger.poll(devices.touch, devices.input, touch_allowed) {
+            active = true;
             if devices.retains_authority(observed) && finger.pen_quiet(devices.input) {
-                screen
-                    .action(action)
-                    .map_err(|error| format!("reader touch action: {error:?}"))?;
+                match immersive.as_mut() {
+                    Some(imm) => {
+                        let hit = status(&screen, &imm.title)
+                            .and_then(|status| imm.ui.gesture(gesture, &status));
+                        if let Some((target, at)) = hit {
+                            follow = activate(
+                                PenTarget::Ui(target),
+                                Some(at),
+                                &mut screen,
+                                Some(imm),
+                                &mut devices,
+                                observed,
+                                &geo,
+                            )?;
+                        }
+                    }
+                    None => {
+                        if let Some(action) = screen.view().gesture(gesture) {
+                            screen
+                                .action(action)
+                                .map_err(|error| format!("reader touch action: {error:?}"))?;
+                        }
+                    }
+                }
             }
+        }
+        match follow {
+            Follow::None => {}
+            Follow::Interrupted => {
+                screen.suspend();
+                if let Some(imm) = immersive.as_mut() {
+                    imm.ui.reset();
+                    imm.forget();
+                }
+                visible = false;
+                input_ready = false;
+                down = None;
+            }
+            Follow::Failed(error) => {
+                if let Some(imm) = immersive.as_mut() {
+                    imm.ui.reset();
+                }
+                screen
+                    .leave()
+                    .map_err(|error| format!("reader leave: {error:?}"))?;
+                failure.get_or_insert(error);
+                visible = false;
+                input_ready = false;
+                down = None;
+            }
+        }
+        if let Some(imm) = immersive.as_ref() {
+            screen.set_covered(imm.ui.covers_page());
         }
 
         let notice = screen
-            .tick_with(start.elapsed(), |pixels, total| {
+            .tick_with(start.elapsed(), |pixels, info| {
                 let before = devices.observation();
                 if !observed.retains_authority(before, devices.stop.load(Ordering::SeqCst)) {
                     return Presentation::Interrupted;
                 }
+                let view = info.view;
                 let transport = devices.ctrl.transport_mut();
                 let compose_start = Instant::now();
-                if let Err(error) = display::compose_with_view(
-                    transport.fb.as_slice_mut(),
-                    &geo,
-                    pixels,
-                    total,
-                    view,
-                ) {
+                let composed = match immersive.as_mut() {
+                    Some(imm) => {
+                        imm.forget();
+                        let status = ReadingStatus {
+                            page: pixels.page,
+                            total: info.total,
+                            title: &imm.title,
+                            contents: info.contents,
+                            return_to: info.return_to,
+                        };
+                        let line = status.status_line();
+                        display::compose_immersive(
+                            transport.fb.as_slice_mut(),
+                            &geo,
+                            pixels,
+                            info.total,
+                            view,
+                            &line,
+                        )
+                        .and_then(|()| {
+                            // Controls opened while this page was rendering stay on top.
+                            if !imm.ui.is_open() {
+                                return Ok(());
+                            }
+                            let fb = transport.fb.as_slice_mut();
+                            imm.backup = Some(fb[visible_rows(&geo)].to_vec());
+                            let mut canvas = Canvas::new(fb, &geo)?;
+                            let status = ReadingStatus { page: pixels.page, ..status };
+                            imm.painted = imm.ui.paint(&mut canvas, &status)?;
+                            Ok(())
+                        })
+                    }
+                    None => display::compose_with_view(
+                        transport.fb.as_slice_mut(),
+                        &geo,
+                        pixels,
+                        info.total,
+                        view,
+                    ),
+                };
+                if let Err(error) = composed {
                     return Presentation::Failed(error);
                 }
                 let compose_elapsed = compose_start.elapsed();
                 if !before.retains_authority(
-                    devices.display.reader_observation_for(devices.authority_source),
+                    devices
+                        .display
+                        .reader_observation_for(devices.authority_source),
                     devices.stop.load(Ordering::SeqCst),
                 ) {
                     return Presentation::Interrupted;
                 }
+                let full = immersive
+                    .as_ref()
+                    .is_none_or(|imm| imm.refresh.next_is_full());
                 let refresh_start = Instant::now();
-                let result = transport.refresh_full();
+                let result = if full {
+                    transport.refresh_full()
+                } else {
+                    transport.refresh_partial_screen()
+                };
                 let refresh_elapsed = refresh_start.elapsed();
                 finger.reset(devices.touch);
                 if !devices.retains_authority(before) {
@@ -370,12 +828,15 @@ pub(super) fn run(
                 }
                 match result {
                     Ok((marker, 0)) => {
+                        if let Some(imm) = immersive.as_mut() {
+                            imm.refresh.presented(full);
+                        }
                         input_ready = false;
                         visible = true;
                         down = None;
                         println!("reader_presented page={} marker={marker}", pixels.page);
                         println!(
-                            "reader_presentation_timing page={} marker={marker} render_us={} copy_us={} compose_us={} refresh_us={}",
+                            "reader_presentation_timing page={} marker={marker} render_us={} copy_us={} compose_us={} refresh_us={} full={full}",
                             pixels.page,
                             pixels.render_elapsed.as_micros(),
                             pixels.copy_elapsed.as_micros(),
@@ -389,6 +850,9 @@ pub(super) fn run(
                 }
             })
             .map_err(|error| format!("reader tick: {error:?}"))?;
+        if notice.is_some() {
+            active = true;
+        }
         match notice {
             Some(Notice::OpenFailed(error) | Notice::RenderFailed(error)) => {
                 book_error = Some(error);
@@ -402,9 +866,39 @@ pub(super) fn run(
                 return Err(format!("reader position not confirmed durable: {error}"));
             }
             Some(Notice::SaveComplete(status)) => println!("reader_save status={status:?}"),
+            Some(Notice::Relaid) => {
+                println!(
+                    "reader_relaid pages={} page={:?}",
+                    screen.total(),
+                    screen.requested_page()
+                );
+                if let Some(imm) = immersive.as_mut() {
+                    if let Some(layout) = imm.requested.take() {
+                        imm.layout = layout;
+                    }
+                    imm.refresh.force_full = true;
+                }
+            }
+            Some(Notice::RelayoutAbandoned(error)) => {
+                // The preferences were saved and apply when the book next opens; this session
+                // keeps its layout, and applying the same settings again retries.
+                eprintln!("reader_relayout_abandoned detail={error}");
+                if let Some(imm) = immersive.as_mut() {
+                    imm.requested = None;
+                    imm.refresh.force_full = true;
+                }
+            }
             Some(Notice::Closed) | None => {}
         }
-        thread::sleep(Duration::from_millis(2));
+        if active || screen.relayout_pending() || down.is_some() {
+            last_activity = Instant::now();
+        }
+        thread::sleep(poll_interval(
+            last_activity.elapsed(),
+            devices.input.backlog() == 0
+                && devices.input.tool_in_proximity() != Some(true)
+                && finger.idle_for_repaint(devices.touch),
+        ));
     }
     screen.shutdown()?;
     if let Some(error) = failure {
@@ -418,6 +912,52 @@ pub(super) fn run(
         return Err("reader handoff lost display authority".into());
     }
     Ok(Some((current, book_error)))
+}
+
+/// Loop pacing: poll quickly while anything is happening or queued, and back off after a quiet
+/// second so an open book does not wake the CPU 500 times a second. Input stays queued by the
+/// pumps, so the first event after a quiet spell waits at most one idle interval.
+fn poll_interval(quiet_for: Duration, queues_empty: bool) -> Duration {
+    if queues_empty && quiet_for >= IDLE_AFTER {
+        IDLE_POLL
+    } else {
+        BUSY_POLL
+    }
+}
+
+/// Classic (PDF, CBZ) pen target: the PREV / BACK / NEXT bar.
+fn view_action(screen: &ReaderScreen, point: UiPoint) -> Option<Action> {
+    screen.view().action(point.x, point.y)
+}
+
+fn activate(
+    target: PenTarget,
+    point: Option<UiPoint>,
+    screen: &mut ReaderScreen,
+    immersive: Option<&mut Immersive>,
+    devices: &mut Devices<'_>,
+    observed: ReaderObservation,
+    geo: &FbGeometry,
+) -> Result<Follow, String> {
+    match (target, immersive) {
+        (PenTarget::Classic(action), _) => {
+            screen
+                .action(action)
+                .map_err(|error| format!("reader action: {error:?}"))?;
+            Ok(Follow::None)
+        }
+        (PenTarget::Ui(target), Some(imm)) => {
+            let Some(point) = point else {
+                return Ok(Follow::None);
+            };
+            let event = match status(screen, &imm.title) {
+                Some(status) => imm.ui.activate(target, point, &status),
+                None => return Ok(Follow::None),
+            };
+            handle_ui(event, screen, imm, devices, observed, geo)
+        }
+        (PenTarget::Ui(_), None) => Ok(Follow::None),
+    }
 }
 
 pub(super) fn drain_after_reader(input: &mut InputPump) -> Result<(), String> {
@@ -499,8 +1039,12 @@ pub(super) fn run_library(
                         let Some(book) = list.book(index) else {
                             continue;
                         };
-                        let launch =
-                            Launch::for_book(paths.clone(), book.name.clone(), list.preferences());
+                        let launch = Launch::for_book(
+                            paths.clone(),
+                            book.name.clone(),
+                            list.preferences(),
+                            list.display_title(index),
+                        );
                         let result = run(
                             launch,
                             Devices {
@@ -516,6 +1060,7 @@ pub(super) fn run_library(
                         let Some((_, error)) = result else {
                             return Ok(None);
                         };
+                        list.reload_preferences(paths);
                         list.refresh(paths);
                         if let Some(error) = error {
                             eprintln!("book_open_failed detail={error}");
@@ -709,5 +1254,126 @@ mod launch_tests {
         assert!(Launch::parse(&hosted, &[root.as_path()]).is_err());
         assert!(Launch::parse(&hosted, &[root.join("books").as_path()]).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn controls_refresh_rechecks_authority_around_every_rect_and_stops_on_collision() {
+        let rects = [
+            Rect::new(0, 0, 10, 10),
+            Rect::new(0, 20, 10, 10),
+            Rect::new(0, 40, 10, 10),
+        ];
+        // All good: authority checked before and after each of the three submissions.
+        let (mut checks, mut sent) = (0, Vec::new());
+        let done = refresh_checked(
+            &rects,
+            || {
+                checks += 1;
+                true
+            },
+            |rect| {
+                sent.push(rect);
+                Ok(Some((7, 0)))
+            },
+        );
+        assert_eq!(done, Ok(Painted::Done));
+        assert_eq!((checks, sent.len()), (6, 3));
+
+        // Authority lost while the first update was in flight: nothing more is submitted.
+        let (mut checks, mut sent) = (0, 0);
+        let lost = refresh_checked(
+            &rects,
+            || {
+                checks += 1;
+                checks < 2
+            },
+            |_| {
+                sent += 1;
+                Ok(Some((7, 0)))
+            },
+        );
+        assert_eq!(lost, Ok(Painted::Interrupted));
+        assert_eq!(sent, 1);
+
+        // Lost before the second submission.
+        let mut sent = 0;
+        let mut checks = 0;
+        let lost = refresh_checked(
+            &rects,
+            || {
+                checks += 1;
+                checks != 3
+            },
+            |_| {
+                sent += 1;
+                Ok(None)
+            },
+        );
+        assert_eq!(lost, Ok(Painted::Interrupted));
+        assert_eq!(
+            sent, 1,
+            "off-panel rects are fine but authority still gates the next"
+        );
+
+        // A collision stops the sequence and is reported, never treated as success.
+        let mut sent = 0;
+        let collided = refresh_checked(
+            &rects,
+            || true,
+            |_| {
+                sent += 1;
+                Ok(Some((9, u32::from(sent == 2))))
+            },
+        );
+        assert!(matches!(collided, Ok(Painted::Collided(ref e)) if e.contains("marker=9")));
+        assert_eq!(sent, 2);
+
+        // Transport errors propagate.
+        assert_eq!(
+            refresh_checked(&rects, || true, |_| Err("ioctl".into())),
+            Err("ioctl".to_owned())
+        );
+    }
+
+    #[test]
+    fn page_turns_are_partial_with_a_periodic_full_refresh() {
+        let mut policy = RefreshPolicy::new();
+        assert!(
+            policy.next_is_full(),
+            "the first page of a book is a full refresh"
+        );
+        policy.presented(true);
+        let mut fulls = Vec::new();
+        for turn in 1..=24 {
+            let full = policy.next_is_full();
+            policy.presented(full);
+            if full {
+                fulls.push(turn);
+            }
+        }
+        assert_eq!(fulls, [8, 16, 24]);
+        policy.force_full = true;
+        assert!(
+            policy.next_is_full(),
+            "relayout and wake force a full refresh"
+        );
+        policy.presented(true);
+        assert!(!policy.next_is_full());
+    }
+
+    #[test]
+    fn the_loop_backs_off_only_when_quiet_and_nothing_is_queued() {
+        assert_eq!(poll_interval(Duration::ZERO, true), BUSY_POLL);
+        assert_eq!(poll_interval(IDLE_AFTER, false), BUSY_POLL);
+        assert_eq!(poll_interval(IDLE_AFTER, true), IDLE_POLL);
+        assert!(
+            IDLE_POLL <= Duration::from_millis(16),
+            "a tap still feels immediate"
+        );
     }
 }

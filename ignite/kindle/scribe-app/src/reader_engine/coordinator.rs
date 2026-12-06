@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::session::{OpenStatus, PageLayout, SaveStatus};
 use super::worker::{Command, CommandError, Reply, SubmitError};
 use super::worker::{DisplayToken, PagePixels, PageRequestId, ReaderWorker};
+use super::ContentsEntry;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SavePolicy {
@@ -38,8 +39,16 @@ pub enum Event {
         status: OpenStatus,
         page_count: u32,
         selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
     },
     OpenFailed(CommandError),
+    /// The document was re-laid out; page indices of the previous layout are void.
+    Relaid {
+        page_count: u32,
+        selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
+    },
+    RelayoutFailed(CommandError),
     PageReady {
         request: PageRequestId,
         pixels: PagePixels,
@@ -61,6 +70,7 @@ pub enum Event {
 enum Phase {
     Closed,
     Opening,
+    Relayouting,
     Idle,
     Rendering(PageRequestId),
     Offered(DisplayToken),
@@ -139,6 +149,20 @@ impl ReaderCoordinator {
             },
             Phase::Opening,
         )
+    }
+
+    /// Re-lays out the open document. Accepted only while idle with no unsaved position, so the
+    /// displayed position is durable before page indices change; otherwise `Busy` (callers flush
+    /// with [`Self::request_flush`] and retry).
+    pub fn relayout(&mut self, layout: PageLayout) -> Result<(), CoordinatorError> {
+        self.ensure_healthy()?;
+        if self.phase == Phase::Closed {
+            return Err(CoordinatorError::NoDocument);
+        }
+        if self.closing || self.phase != Phase::Idle || self.save_due.is_some() {
+            return Err(CoordinatorError::Busy);
+        }
+        self.submit(Command::Relayout(layout), Phase::Relayouting)
     }
 
     pub fn request_page(
@@ -260,6 +284,7 @@ impl ReaderCoordinator {
                     status,
                     page_count,
                     selected_page,
+                    contents,
                 }),
             ) => {
                 self.phase = Phase::Idle;
@@ -267,7 +292,27 @@ impl ReaderCoordinator {
                     status,
                     page_count,
                     selected_page,
+                    contents,
                 }
+            }
+            (
+                Phase::Relayouting,
+                Ok(Reply::Relaid {
+                    page_count,
+                    selected_page,
+                    contents,
+                }),
+            ) => {
+                self.phase = Phase::Idle;
+                Event::Relaid {
+                    page_count,
+                    selected_page,
+                    contents,
+                }
+            }
+            (Phase::Relayouting, Err(error)) => {
+                self.phase = Phase::Idle;
+                Event::RelayoutFailed(error)
             }
             (Phase::Opening, Err(error)) => {
                 self.phase = Phase::Closed;

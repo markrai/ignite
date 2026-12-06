@@ -295,6 +295,8 @@ fn finger_selection_uses_exact_card_and_swipes_page_only_inside_content() {
 
 #[test]
 fn reading_settings_draft_is_modal_and_only_apply_changes_preferences() {
+    use crate::reader_engine::app::preferences::{FontSize, Margins};
+    use crate::reader_engine::app::settings::{SettingsAction, SettingsLayout};
     let fixture = Fixture::new();
     fixture.add("book.epub");
     let mut list = BookList::new(&fixture.paths);
@@ -307,78 +309,109 @@ fn reading_settings_draft_is_modal_and_only_apply_changes_preferences() {
     assert_eq!(list.hit(&geo, point), Some(LibraryAction::ReadingSettings));
     list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
     assert!(list.next_preview().is_none());
-    for (rect, action, _) in settings_controls(&layout) {
+    let controls = SettingsLayout::new(&geo).unwrap().controls();
+    for (rect, action, _) in &controls {
+        let center = UiPoint {
+            x: rect.x + rect.w / 2,
+            y: rect.y + rect.h / 2,
+        };
         assert_eq!(
-            list.hit(
+            list.hit(&geo, center),
+            Some(LibraryAction::Settings(*action))
+        );
+        assert_eq!(
+            list.gesture(
                 &geo,
-                UiPoint {
-                    x: rect.x + 1,
-                    y: rect.y + 1,
+                Gesture::Tap {
+                    start: center,
+                    end: center
                 }
             ),
-            Some(action)
+            Some(LibraryAction::Settings(*action))
         );
     }
-    let controls = layout.row(1);
-    let font = UiPoint {
-        x: controls.x + controls.w * 3 / 4 + 1,
-        y: controls.y + 1,
-    };
+    // Swipes never page the catalog under the modal.
+    let a = UiPoint { x: 900, y: 1200 };
+    let b = UiPoint { x: 300, y: 1200 };
     assert_eq!(
-        list.gesture(
-            &geo,
-            Gesture::Tap {
-                start: font,
-                end: font
-            }
-        ),
-        Some(LibraryAction::SetFont(FontSize::ExtraLarge))
+        list.gesture(&geo, Gesture::Swipe { start: a, end: b }),
+        None
     );
-    list.navigate(LibraryAction::SetFont(FontSize::ExtraLarge), &fixture.paths);
-    list.navigate(LibraryAction::SetMargins(Margins::Wide), &fixture.paths);
+
+    let set = |action| LibraryAction::Settings(action);
+    list.navigate(
+        set(SettingsAction::Font(FontSize::ExtraLarge)),
+        &fixture.paths,
+    );
+    list.navigate(set(SettingsAction::Margins(Margins::Wide)), &fixture.paths);
     assert_eq!(list.preferences(), ReadingPreferences::default());
-    list.navigate(LibraryAction::CancelSettings, &fixture.paths);
-    assert!(list.draft.is_none());
+    list.navigate(set(SettingsAction::Cancel), &fixture.paths);
+    assert!(list.settings.is_none());
     assert!(!fixture.paths.preferences_path().unwrap().exists());
 
     list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
-    list.navigate(LibraryAction::SetFont(FontSize::Large), &fixture.paths);
-    list.navigate(LibraryAction::SetMargins(Margins::Medium), &fixture.paths);
-    let toggle = invert_toggle(&layout);
-    let on = UiPoint {
-        x: toggle.x + toggle.w * 3 / 4,
-        y: toggle.y + 1,
-    };
-    assert_eq!(
-        list.hit(&geo, on),
-        Some(LibraryAction::SetInvertComics(true))
+    list.navigate(set(SettingsAction::Font(FontSize::Large)), &fixture.paths);
+    list.navigate(
+        set(SettingsAction::Margins(Margins::Medium)),
+        &fixture.paths,
     );
-    list.navigate(LibraryAction::SetInvertComics(true), &fixture.paths);
-    list.navigate(LibraryAction::ApplySettings, &fixture.paths);
+    list.navigate(set(SettingsAction::InvertComics(true)), &fixture.paths);
+    list.navigate(set(SettingsAction::BookStyles(false)), &fixture.paths);
+    list.navigate(set(SettingsAction::Apply), &fixture.paths);
     let saved = ReadingPreferences {
         font: FontSize::Large,
         margins: Margins::Medium,
         invert_comics: true,
+        book_styles: false,
+        ..ReadingPreferences::default()
     };
     assert_eq!(list.preferences(), saved);
     assert_eq!(BookList::new(&fixture.paths).preferences(), saved);
-    assert!(list.draft.is_none());
+    assert!(list.settings.is_none());
     assert_eq!(list.book(0).unwrap().name, PathBuf::from("book.epub"));
 }
 
 #[test]
 fn failed_settings_apply_keeps_active_value_and_draft() {
+    use crate::reader_engine::app::preferences::FontSize;
+    use crate::reader_engine::app::settings::SettingsAction;
     let fixture = Fixture::new();
     let mut list = BookList::new(&fixture.paths);
     let path = fixture.paths.preferences_path().unwrap();
     fs::create_dir(&path).unwrap();
+    let set = |action| LibraryAction::Settings(action);
     list.navigate(LibraryAction::ReadingSettings, &fixture.paths);
-    list.navigate(LibraryAction::SetFont(FontSize::Large), &fixture.paths);
-    list.navigate(LibraryAction::ApplySettings, &fixture.paths);
+    list.navigate(set(SettingsAction::Font(FontSize::Large)), &fixture.paths);
+    list.navigate(set(SettingsAction::Apply), &fixture.paths);
     assert_eq!(list.preferences(), ReadingPreferences::default());
-    assert_eq!(list.draft.unwrap().font, FontSize::Large);
+    assert_eq!(
+        list.settings.as_ref().unwrap().draft().font,
+        FontSize::Large
+    );
     assert!(list.preference_error);
     assert!(path.is_dir());
-    list.navigate(LibraryAction::ResetSettings, &fixture.paths);
-    assert_eq!(list.draft, Some(ReadingPreferences::default()));
+    list.navigate(set(SettingsAction::Reset), &fixture.paths);
+    assert_eq!(
+        list.settings.as_ref().unwrap().draft(),
+        ReadingPreferences::default()
+    );
+}
+
+#[test]
+fn reload_picks_up_settings_applied_inside_a_book_and_titles_fall_back_to_file_names() {
+    let fixture = Fixture::new();
+    fixture.add("Pride and Prejudice.epub");
+    let mut list = BookList::new(&fixture.paths);
+    assert_eq!(
+        list.display_title(0).as_deref(),
+        Some("Pride and Prejudice")
+    );
+    assert_eq!(list.display_title(1), None);
+    let applied = ReadingPreferences {
+        invert_comics: true,
+        ..ReadingPreferences::default()
+    };
+    preferences::save(&fixture.paths, applied).unwrap();
+    list.reload_preferences(&fixture.paths);
+    assert_eq!(list.preferences(), applied);
 }

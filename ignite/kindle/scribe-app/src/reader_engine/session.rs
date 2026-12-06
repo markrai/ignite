@@ -1,13 +1,23 @@
 use std::path::Path;
 
 use super::location::{PositionStore, PositionStoreError, Restore, SavedPosition};
-use super::{Book, GrayPage, ReaderError};
+use super::typography::TextStyle;
+use super::{Book, ContentsEntry, GrayPage, ReaderError};
 
+/// Page geometry and typography of a reflowable document. Fixed-layout documents ignore it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageLayout {
     pub width: f32,
     pub height: f32,
     pub em: f32,
+    pub style: TextStyle,
+}
+
+impl PageLayout {
+    fn apply(&self, book: &mut Book) -> Result<(), ReaderError> {
+        book.set_style(&self.style)?;
+        book.layout(self.width, self.height, self.em)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,7 +125,7 @@ impl ReaderSession {
         layout: PageLayout,
     ) -> Result<Self, SessionError> {
         let mut book = Book::open_path_identified(path, None)?;
-        book.layout(layout.width, layout.height, layout.em)?;
+        layout.apply(&mut book)?;
         let page_count = book.page_count()?;
         if page_count == 0 {
             return Err(SessionError::EmptyDocument);
@@ -133,16 +143,7 @@ impl ReaderSession {
                 page: 0,
                 source: Source::Page,
             }),
-            OpenStatus::Saved(Restore::Exact { page, position })
-            | OpenStatus::Saved(Restore::Relocated { page, position }) => Some(Selection {
-                page: *page,
-                source: Source::Saved(position.clone()),
-            }),
-            OpenStatus::Saved(Restore::Fallback { page, .. }) => Some(Selection {
-                page: *page,
-                source: Source::Protected,
-            }),
-            OpenStatus::Saved(Restore::Rejected(_)) => None,
+            OpenStatus::Saved(restore) => selection_for(restore),
         };
         Ok(Self {
             book,
@@ -155,6 +156,73 @@ impl ReaderSession {
             persisted,
             next_token: 0,
         })
+    }
+
+    /// The table of contents for the current layout (reflowable documents only; empty for
+    /// fixed layouts and when the outline cannot be read).
+    pub fn contents(&self) -> Vec<ContentsEntry> {
+        if !self.book.is_reflowable().unwrap_or(false) {
+            return Vec::new();
+        }
+        self.book.contents().unwrap_or_default()
+    }
+
+    /// Applies a new layout in place and keeps the reading position: the position of the
+    /// displayed page (or, before any page was displayed, the selected one) is anchored under the
+    /// old layout and restored under the new one. A protected fallback stays protected. The new
+    /// page must be rendered and acknowledged again before it is displayed or saved.
+    ///
+    /// The caller must not have an unsaved displayed position: the coordinator only relays out
+    /// once pending saves are flushed.
+    pub fn relayout(&mut self, layout: PageLayout) -> Result<(), SessionError> {
+        let current = self.displayed.as_ref().or(self.selected.as_ref());
+        let protected = matches!(current.map(|s| &s.source), Some(Source::Protected));
+        let anchor = match current {
+            Some(Selection {
+                source: Source::Saved(position),
+                ..
+            }) => Some(position.clone()),
+            Some(Selection {
+                page,
+                source: Source::Page,
+            }) => Some(self.book.save_position(*page)?),
+            Some(Selection {
+                source: Source::Protected,
+                ..
+            }) => self.persisted.clone(),
+            None => None,
+        };
+        self.rendered = None;
+        self.displayed = None;
+        self.selected = None;
+        layout.apply(&mut self.book)?;
+        let page_count = self.book.page_count()?;
+        if page_count == 0 {
+            return Err(SessionError::EmptyDocument);
+        }
+        self.page_count = page_count;
+        self.selected = match anchor {
+            None => Some(Selection {
+                page: 0,
+                source: Source::Page,
+            }),
+            Some(saved) => match self.book.restore(&saved)? {
+                restore @ (Restore::Exact { .. } | Restore::Relocated { .. }) if !protected => {
+                    selection_for(&restore)
+                }
+                Restore::Exact { page, .. }
+                | Restore::Relocated { page, .. }
+                | Restore::Fallback { page, .. } => Some(Selection {
+                    page,
+                    source: Source::Protected,
+                }),
+                Restore::Rejected(_) => Some(Selection {
+                    page: 0,
+                    source: Source::Protected,
+                }),
+            },
+        };
+        Ok(())
     }
 
     pub fn status(&self) -> &OpenStatus {
@@ -236,6 +304,22 @@ impl ReaderSession {
         let generation = self.store.save(&candidate)?;
         self.persisted = Some(candidate);
         Ok(SaveStatus::Saved(generation))
+    }
+}
+
+fn selection_for(restore: &Restore) -> Option<Selection> {
+    match restore {
+        Restore::Exact { page, position } | Restore::Relocated { page, position } => {
+            Some(Selection {
+                page: *page,
+                source: Source::Saved(position.clone()),
+            })
+        }
+        Restore::Fallback { page, .. } => Some(Selection {
+            page: *page,
+            source: Source::Protected,
+        }),
+        Restore::Rejected(_) => None,
     }
 }
 

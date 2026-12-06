@@ -9,10 +9,12 @@
 //! the experimental [`location`] module turns a page into a layout-independent position and
 //! restores it after relayout or reopening. A host-only session composes that engine with the
 //! experimental position store. The worker owns the session on a dedicated thread.
-//! The Kindle app still has no reader UI.
+//! The reader UI (Books library and reader screens) lives in [`app`] and runs inside the app only
+//! in reader-enabled builds; [`typography`] styles reflowable books.
 
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -23,6 +25,7 @@ pub mod app;
 pub mod coordinator;
 pub mod location;
 pub mod session;
+pub mod typography;
 pub mod worker;
 
 #[cfg(unix)]
@@ -31,6 +34,42 @@ use std::os::unix::fs::MetadataExt;
 pub const MAX_RENDER_DIMENSION: u32 = 2_480;
 pub const MAX_RENDER_PIXELS: u64 = 1_860 * 2_480;
 pub const MAX_RENDER_BYTES: u64 = MAX_RENDER_PIXELS;
+
+/// Most table-of-contents entries kept for one book.
+pub const MAX_CONTENTS_ENTRIES: usize = 1_024;
+/// Deepest table-of-contents level kept (0 is the top level).
+const MAX_CONTENTS_DEPTH: u8 = 5;
+/// Longest kept table-of-contents title, in characters.
+const MAX_CONTENTS_TITLE_CHARS: usize = 160;
+/// Most outline entries visited for one book (kept or skipped), bounding the walk over books
+/// whose outline is mostly external links or entries past the end.
+const MAX_CONTENTS_VISITS: usize = 8 * MAX_CONTENTS_ENTRIES;
+/// Most title bytes read from one outline entry before whitespace folding.
+const MAX_CONTENTS_TITLE_BYTES: usize = 4 * 1_024;
+
+/// Bounds of one table-of-contents walk (see [`Book::contents`]).
+#[derive(Clone, Copy, Debug)]
+struct ContentsLimits {
+    entries: usize,
+    visits: usize,
+    depth: u8,
+}
+
+impl ContentsLimits {
+    const BOOK: Self = Self {
+        entries: MAX_CONTENTS_ENTRIES,
+        visits: MAX_CONTENTS_VISITS,
+        depth: MAX_CONTENTS_DEPTH,
+    };
+}
+
+/// One table-of-contents entry, resolved to a page of the current layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentsEntry {
+    pub title: String,
+    pub depth: u8,
+    pub page: u32,
+}
 
 const MAX_LAYOUT_DIMENSION_POINTS: f32 = 4_096.0;
 const MIN_LAYOUT_DIMENSION_POINTS: f32 = 1.0;
@@ -230,6 +269,71 @@ impl Book {
         Ok(self.doc.is_reflowable()?)
     }
 
+    /// Styles a reflowable document (see [`typography::TextStyle`]). It takes effect at the next
+    /// [`Book::layout`]; fixed-layout documents ignore it. Styling is per document, so other
+    /// threads' documents are unaffected.
+    pub fn set_style(&mut self, style: &typography::TextStyle) -> Result<(), ReaderError> {
+        let css = style.user_css();
+        Ok(self.doc.style(style.book_styles, css.as_deref())?)
+    }
+
+    /// The table of contents under the current layout, in document order and bounded by
+    /// [`MAX_CONTENTS_ENTRIES`]. Entries without an in-book target are skipped. A reflowable book
+    /// without a usable outline gets one "Section N" entry per non-empty spine item instead.
+    ///
+    /// The walk itself is bounded on the Rust side: iterative, at most [`MAX_CONTENTS_DEPTH`]
+    /// levels deep, at most [`MAX_CONTENTS_VISITS`] entries visited and
+    /// [`MAX_CONTENTS_TITLE_BYTES`] read per title. MuPDF's native `fz_load_outline` still parses
+    /// the book's complete outline before the walk starts.
+    pub fn contents(&self) -> Result<Vec<ContentsEntry>, ReaderError> {
+        self.contents_within(ContentsLimits::BOOK)
+    }
+
+    fn contents_within(&self, limits: ContentsLimits) -> Result<Vec<ContentsEntry>, ReaderError> {
+        let page_count = self.page_count()?;
+        let mut entries = Vec::new();
+        let mut visits = 0usize;
+        let walked =
+            self.doc
+                .walk_outline(u32::from(limits.depth), MAX_CONTENTS_TITLE_BYTES, |item| {
+                    visits += 1;
+                    let page = item.dest.map(|dest| dest.loc.page_number);
+                    let title = contents_title(&item.title);
+                    if let Some(page) = page.filter(|page| *page < page_count) {
+                        if !title.is_empty() {
+                            entries.push(ContentsEntry {
+                                title,
+                                depth: item.depth.min(u32::from(limits.depth)) as u8,
+                                page,
+                            });
+                        }
+                    }
+                    if entries.len() >= limits.entries || visits >= limits.visits {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+        if walked.is_err() {
+            // An unreadable outline is treated like a missing one (spine sections below).
+            entries.clear();
+        }
+        if entries.is_empty() && self.is_reflowable()? {
+            let mut start = 0u32;
+            for (index, pages) in self.chapter_page_counts()?.into_iter().enumerate() {
+                if pages > 0 && start < page_count && entries.len() < limits.entries {
+                    entries.push(ContentsEntry {
+                        title: format!("Section {}", index + 1),
+                        depth: 0,
+                        page: start,
+                    });
+                }
+                start = start.saturating_add(pages);
+            }
+        }
+        Ok(entries)
+    }
+
     /// Lays out a reflowable document for a page of `width` x `height` points with a font size
     /// of `em` points. Fixed-layout documents ignore it.
     pub fn layout(&mut self, width: f32, height: f32, em: f32) -> Result<(), ReaderError> {
@@ -278,6 +382,16 @@ impl Book {
             pixels,
         })
     }
+}
+
+/// Collapses whitespace runs and drops control characters; bounded length.
+fn contents_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .filter(|ch| !ch.is_control())
+        .take(MAX_CONTENTS_TITLE_CHARS)
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1296,5 +1410,197 @@ mod tests {
     #[test]
     fn garbage_is_an_error_not_a_crash() {
         assert!(Book::open_bytes(b"not a document", "application/pdf").is_err());
+    }
+
+    fn chapter(title: &str, extra: &str) -> String {
+        let body: String = (0..60)
+            .map(|i| {
+                format!("<p>{title} paragraph {i} with enough words to wrap a line or two.</p>")
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body>{body}{extra}</body></html>"#
+        )
+    }
+
+    fn toc_epub(with_ncx: bool) -> Vec<u8> {
+        toc_epub_with(with_ncx.then(|| TOC_NCX.to_owned()))
+    }
+
+    const TOC_NCX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head></head><docTitle><text>Contents Test</text></docTitle>
+<navMap>
+<navPoint id="n1" playOrder="1"><navLabel><text>  Chapter
+   One  </text></navLabel><content src="c1.xhtml"/>
+  <navPoint id="n2" playOrder="2"><navLabel><text>Late Section</text></navLabel><content src="c1.xhtml#late"/></navPoint>
+</navPoint>
+<navPoint id="n3" playOrder="3"><navLabel><text>Chapter Two</text></navLabel><content src="c2.xhtml"/></navPoint>
+<navPoint id="n4" playOrder="4"><navLabel><text>Website</text></navLabel><content src="https://example.invalid/"/></navPoint>
+</navMap></ncx>"#;
+
+    /// An outline 12 levels deep along its first entry, then `wide` top-level siblings: half
+    /// external links (skipped but visited), half chapter two.
+    fn deep_wide_ncx(wide: usize) -> String {
+        let mut ncx = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head></head><docTitle><text>Big</text></docTitle><navMap>"#,
+        );
+        let mut id = 0;
+        for level in 0..12 {
+            id += 1;
+            ncx.push_str(&format!(
+                r#"<navPoint id="d{id}"><navLabel><text>Level {level}</text></navLabel><content src="c1.xhtml"/>"#
+            ));
+        }
+        ncx.push_str(&"</navPoint>".repeat(12));
+        for index in 0..wide {
+            id += 1;
+            let src = if index % 2 == 0 {
+                "https://example.invalid/"
+            } else {
+                "c2.xhtml"
+            };
+            ncx.push_str(&format!(
+                r#"<navPoint id="w{id}"><navLabel><text>Wide {index}</text></navLabel><content src="{src}"/></navPoint>"#
+            ));
+        }
+        ncx.push_str("</navMap></ncx>");
+        ncx
+    }
+
+    fn toc_epub_with(ncx: Option<String>) -> Vec<u8> {
+        let with_ncx = ncx.is_some();
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let (ncx_item, spine_toc) = if with_ncx {
+            (
+                r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#,
+                r#" toc="ncx""#,
+            )
+        } else {
+            ("", "")
+        };
+        let package = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="bookid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">ignite-toc</dc:identifier><dc:title>Contents Test</dc:title><dc:language>en</dc:language></metadata>
+<manifest>{ncx_item}<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine{spine_toc}><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#
+        );
+        let c1 = chapter(
+            "One",
+            r#"<h2 id="late">Late Section</h2><p>The end of one.</p>"#,
+        );
+        let c2 = chapter("Two", "");
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", package.as_bytes()),
+            ("OEBPS/c1.xhtml", c1.as_bytes()),
+            ("OEBPS/c2.xhtml", c2.as_bytes()),
+        ];
+        if let Some(ncx) = ncx.as_deref() {
+            entries.push(("OEBPS/toc.ncx", ncx.as_bytes()));
+        }
+        stored_zip(&entries)
+    }
+
+    #[test]
+    fn contents_resolve_to_pages_of_the_current_layout() {
+        let mut book = Book::open_bytes(&toc_epub(true), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let contents = book.contents().unwrap();
+        let titles: Vec<_> = contents
+            .iter()
+            .map(|e| (e.title.as_str(), e.depth))
+            .collect();
+        assert_eq!(
+            titles,
+            [("Chapter One", 0), ("Late Section", 1), ("Chapter Two", 0)],
+            "whitespace collapsed, nesting kept, external link skipped"
+        );
+        let counts = book.chapter_page_counts().unwrap();
+        assert_eq!(contents[0].page, 0);
+        assert_eq!(
+            contents[2].page, counts[0],
+            "chapter two starts after chapter one"
+        );
+        assert!(contents[1].page > 0 && contents[1].page < counts[0]);
+
+        // Another layout moves every entry with it.
+        book.layout(300.0, 400.0, 20.0).unwrap();
+        let larger = book.contents().unwrap();
+        assert_eq!(larger[2].page, book.chapter_page_counts().unwrap()[0]);
+        assert!(larger[2].page > contents[2].page);
+    }
+
+    #[test]
+    fn contents_walk_is_bounded_in_depth_entries_and_visits() {
+        let mut book =
+            Book::open_bytes(&toc_epub_with(Some(deep_wide_ncx(3_000))), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let contents = book.contents().unwrap();
+        assert_eq!(contents.len(), MAX_CONTENTS_ENTRIES, "entries capped");
+        let depths: Vec<_> = contents.iter().take(7).map(|e| e.depth).collect();
+        assert_eq!(
+            depths,
+            [0, 1, 2, 3, 4, 5, 0],
+            "levels below the limit are not visited"
+        );
+        assert_eq!(contents[6].title, "Wide 1", "external links skipped");
+        assert!(contents.iter().all(|e| e.depth <= MAX_CONTENTS_DEPTH));
+
+        // The visit budget counts skipped entries too: 6 deep entries, then 20 wide ones of which
+        // every other one is kept.
+        let visited = book
+            .contents_within(ContentsLimits {
+                entries: MAX_CONTENTS_ENTRIES,
+                visits: 26,
+                depth: MAX_CONTENTS_DEPTH,
+            })
+            .unwrap();
+        assert_eq!(visited.len(), 6 + 10);
+        let shallow = book
+            .contents_within(ContentsLimits {
+                entries: 3,
+                visits: usize::MAX,
+                depth: 0,
+            })
+            .unwrap();
+        let titles: Vec<_> = shallow.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Level 0", "Wide 1", "Wide 3"]);
+    }
+
+    #[test]
+    fn books_without_an_outline_get_spine_sections_and_fixed_layouts_none() {
+        let mut book = Book::open_bytes(&toc_epub(false), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let counts = book.chapter_page_counts().unwrap();
+        assert_eq!(
+            book.contents().unwrap(),
+            vec![
+                ContentsEntry {
+                    title: "Section 1".into(),
+                    depth: 0,
+                    page: 0
+                },
+                ContentsEntry {
+                    title: "Section 2".into(),
+                    depth: 0,
+                    page: counts[0]
+                },
+            ]
+        );
+        let pdf = Book::open_bytes(&rectangle_pdf(), "application/pdf").unwrap();
+        assert!(pdf.contents().unwrap().is_empty());
+        assert_eq!(contents_title(" a\t b\u{7}c "), "a bc");
+        assert_eq!(
+            contents_title(&"x".repeat(400)).chars().count(),
+            MAX_CONTENTS_TITLE_CHARS
+        );
     }
 }

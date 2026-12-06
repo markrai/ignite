@@ -222,7 +222,33 @@ impl KindleTransport {
         Ok((r.marker, r.collision_test))
     }
 
-    /// GC16 (non-full) of one UI rect: keyboard typing only.
+    /// GC16 partial update of the whole panel (immersive reader page turns): only pixels that
+    /// change transition, so there is no full-screen flash.
+    #[cfg(feature = "reader")]
+    fn refresh_partial_screen(&mut self) -> Result<(u32, u32), String> {
+        let mx = self.full_rect()?;
+        let r = self.fb.send_update_wait(mx).map_err(|e| e.to_string())?;
+        Ok((r.marker, r.collision_test))
+    }
+
+    /// GC16 (non-full) of one reader-controls rect, reporting `(marker, collision)` so the
+    /// reader can act on a collision; `None` when the rect is off screen.
+    #[cfg(feature = "reader")]
+    fn refresh_rect_reported(&mut self, rect: Rect) -> Result<Option<(u32, u32)>, String> {
+        let Some(r) = rect.clamp_to(&self.geometry) else {
+            return Ok(None);
+        };
+        let mx = MxcfbRect {
+            top: r.y,
+            left: r.x,
+            width: r.w,
+            height: r.h,
+        };
+        let r = self.fb.send_update_wait(mx).map_err(|e| e.to_string())?;
+        Ok(Some((r.marker, r.collision_test)))
+    }
+
+    /// GC16 (non-full) of one UI rect: keyboard typing.
     fn refresh_rect(&mut self, rect: Rect) -> Result<(), String> {
         let Some(r) = rect.clamp_to(&self.geometry) else {
             return Ok(());

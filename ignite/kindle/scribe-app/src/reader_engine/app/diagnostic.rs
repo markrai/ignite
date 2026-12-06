@@ -62,6 +62,7 @@ impl ReaderCheck {
             width: 550.0,
             height: 720.0,
             em: 12.0,
+            style: crate::reader_engine::typography::TextStyle::BOOK,
         };
         if stop.load(Ordering::SeqCst) {
             return Err("reader lifecycle check interrupted".into());

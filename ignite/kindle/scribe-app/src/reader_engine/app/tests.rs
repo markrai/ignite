@@ -7,6 +7,7 @@ const LAYOUT: PageLayout = PageLayout {
     width: 260.0,
     height: 360.0,
     em: 18.0,
+    style: crate::reader_engine::typography::TextStyle::BOOK,
 };
 
 struct Fixture {

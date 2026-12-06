@@ -9,6 +9,7 @@ use super::location::PositionStore;
 use super::session::{
     OpenStatus, PageLayout, ReaderSession, RenderedPage, SaveStatus, SessionError,
 };
+use super::ContentsEntry;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -37,6 +38,8 @@ pub enum Command {
         layout: PageLayout,
     },
     Navigate(u32),
+    /// Re-lays out the open document and keeps its position ([`ReaderSession::relayout`]).
+    Relayout(PageLayout),
     Render {
         width: u32,
         height: u32,
@@ -52,6 +55,12 @@ pub enum Reply {
         status: OpenStatus,
         page_count: u32,
         selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
+    },
+    Relaid {
+        page_count: u32,
+        selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
     },
     Navigated,
     Rendered(PagePixels),
@@ -380,6 +389,7 @@ fn execute(active: &mut Option<(u64, ReaderSession)>, command: Command) -> Respo
                 status: session.status().clone(),
                 page_count: session.page_count(),
                 selected_page: session.selected_page(),
+                contents: session.contents(),
             };
             *active = Some((id, session));
             Ok(reply)
@@ -396,6 +406,14 @@ fn execute(active: &mut Option<(u64, ReaderSession)>, command: Command) -> Respo
                 Command::Navigate(page) => {
                     session.navigate_to(page)?;
                     Ok(Reply::Navigated)
+                }
+                Command::Relayout(layout) => {
+                    session.relayout(layout)?;
+                    Ok(Reply::Relaid {
+                        page_count: session.page_count(),
+                        selected_page: session.selected_page(),
+                        contents: session.contents(),
+                    })
                 }
                 Command::Render { width, height } => {
                     let render_start = Instant::now();

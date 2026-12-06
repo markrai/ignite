@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use kindle_platform::FbGeometry;
 
 use super::gesture::Gesture;
-use super::preferences::{self, FontSize, Margins, ReadingPreferences};
+use super::preferences::{self, ReadingPreferences};
+use super::settings::{SettingsAction, SettingsOutcome, SettingsPanel};
 use super::ReaderPaths;
 use crate::ui_gfx::{Canvas, Rect, UiPoint, BLACK, GRAY, WHITE};
 
@@ -99,12 +100,7 @@ pub enum LibraryAction {
     Next,
     Open(usize),
     ReadingSettings,
-    SetFont(FontSize),
-    SetMargins(Margins),
-    SetInvertComics(bool),
-    ResetSettings,
-    ApplySettings,
-    CancelSettings,
+    Settings(SettingsAction),
 }
 
 pub struct BookList {
@@ -115,7 +111,7 @@ pub struct BookList {
     previews: [Option<Preview>; ROWS],
     attempted: [bool; ROWS],
     preferences: ReadingPreferences,
-    draft: Option<ReadingPreferences>,
+    settings: Option<SettingsPanel>,
     preference_error: bool,
 }
 
@@ -130,7 +126,7 @@ impl BookList {
             previews: std::array::from_fn(|_| None),
             attempted: [false; ROWS],
             preferences: loaded.as_ref().copied().unwrap_or_default(),
-            draft: None,
+            settings: None,
             preference_error: loaded.is_err(),
         };
         list.refresh(paths);
@@ -161,8 +157,22 @@ impl BookList {
         self.attempted = [false; ROWS];
     }
 
+    /// Re-reads the preferences file (the reader may have applied new settings).
+    pub fn reload_preferences(&mut self, paths: &ReaderPaths) {
+        match preferences::load(paths) {
+            Ok(loaded) => {
+                if loaded.invert_comics != self.preferences.invert_comics {
+                    self.reset_previews();
+                }
+                self.preferences = loaded;
+                self.preference_error = false;
+            }
+            Err(error) => eprintln!("reading_preferences_reload_failed detail={error}"),
+        }
+    }
+
     pub fn next_preview(&mut self) -> Option<Request> {
-        if self.draft.is_some() {
+        if self.settings.is_some() {
             return None;
         }
         for row in 0..ROWS {
@@ -194,7 +204,7 @@ impl BookList {
             return false;
         }
         self.previews[row] = response.preview;
-        self.draft.is_none() && self.previews[row].is_some()
+        self.settings.is_none() && self.previews[row].is_some()
     }
 
     pub fn preferences(&self) -> ReadingPreferences {
@@ -203,6 +213,24 @@ impl BookList {
 
     pub fn book(&self, index: usize) -> Option<&BookEntry> {
         self.books.get(index)
+    }
+
+    /// The embedded title when its preview is loaded, otherwise the file name without extension.
+    pub fn display_title(&self, index: usize) -> Option<String> {
+        let book = self.books.get(index)?;
+        let row = index
+            .checked_sub(self.page * ROWS)
+            .filter(|row| *row < ROWS);
+        let embedded = row
+            .and_then(|row| self.previews[row].as_ref())
+            .and_then(|preview| preview.title.clone())
+            .filter(|title| !title.trim().is_empty());
+        Some(embedded.unwrap_or_else(|| {
+            book.name
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| book.title.clone())
+        }))
     }
 
     pub fn report(&mut self, message: String) {
@@ -214,34 +242,34 @@ impl BookList {
     }
 
     pub fn navigate(&mut self, action: LibraryAction, paths: &ReaderPaths) {
-        if let Some(draft) = self.draft.as_mut() {
-            match action {
-                LibraryAction::SetFont(font) => draft.font = font,
-                LibraryAction::SetMargins(margins) => draft.margins = margins,
-                LibraryAction::SetInvertComics(invert) => draft.invert_comics = invert,
-                LibraryAction::ResetSettings => *draft = ReadingPreferences::default(),
-                LibraryAction::CancelSettings => self.draft = None,
-                LibraryAction::ApplySettings => {
-                    let next = *draft;
-                    match preferences::save(paths, next) {
-                        Ok(()) => {
-                            self.preferences = next;
-                            self.preference_error = false;
-                            self.message = None;
-                            self.draft = None;
+        if let Some(panel) = self.settings.as_mut() {
+            let LibraryAction::Settings(action) = action else {
+                return;
+            };
+            match panel.apply(action) {
+                SettingsOutcome::Edited => {}
+                SettingsOutcome::Cancel => self.settings = None,
+                SettingsOutcome::Apply(next) => match preferences::save(paths, next) {
+                    Ok(()) => {
+                        if next.invert_comics != self.preferences.invert_comics {
+                            self.reset_previews();
                         }
-                        Err(error) => {
-                            eprintln!("reading_preferences_save_failed detail={error}");
-                            self.preference_error = true;
-                        }
+                        self.preferences = next;
+                        self.preference_error = false;
+                        self.message = None;
+                        self.settings = None;
                     }
-                }
-                _ => {}
+                    Err(error) => {
+                        eprintln!("reading_preferences_save_failed detail={error}");
+                        self.preference_error = true;
+                        panel.set_error(true);
+                    }
+                },
             }
             return;
         }
         if action == LibraryAction::ReadingSettings {
-            self.draft = Some(self.preferences);
+            self.settings = Some(SettingsPanel::new(self.preferences));
             return;
         }
         let old_page = self.page;
@@ -267,7 +295,7 @@ impl BookList {
                 (self.hit(geo, end) == Some(action)).then_some(action)
             }
             Gesture::Swipe { start, end } => {
-                if self.draft.is_some() {
+                if self.settings.is_some() {
                     return None;
                 }
                 let layout = self.layout(geo).ok()?;
@@ -297,12 +325,10 @@ impl BookList {
     }
 
     pub fn hit(&self, geo: &FbGeometry, p: UiPoint) -> Option<LibraryAction> {
-        let layout = self.layout(geo).ok()?;
-        if self.draft.is_some() {
-            return settings_controls(&layout)
-                .into_iter()
-                .find_map(|(rect, action, _)| rect.contains(p.x, p.y).then_some(action));
+        if let Some(panel) = &self.settings {
+            return panel.hit(geo, p).map(LibraryAction::Settings);
         }
+        let layout = self.layout(geo).ok()?;
         for (rect, action) in [
             (layout.back, LibraryAction::Notebooks),
             (layout.title, LibraryAction::ReadingSettings),
@@ -326,12 +352,11 @@ impl BookList {
     pub fn paint(&self, fb: &mut [u8], geo: &FbGeometry) -> Result<(), String> {
         let layout = self.layout(geo)?;
         let mut canvas = Canvas::new(fb, geo)?;
+        if let Some(panel) = &self.settings {
+            return panel.paint(&mut canvas, geo);
+        }
         canvas.fill_all(WHITE);
         let scale = layout.unit.max(1);
-        if let Some(draft) = self.draft {
-            paint_settings(&mut canvas, &layout, draft, self.preference_error);
-            return Ok(());
-        }
         for (rect, label) in [
             (layout.back, "NOTEBOOKS"),
             (layout.refresh, "REFRESH"),
@@ -387,85 +412,6 @@ impl BookList {
         });
         canvas.text_centered(layout.message, scale, message, BLACK);
         Ok(())
-    }
-}
-
-fn settings_controls(layout: &Layout) -> Vec<(Rect, LibraryAction, &'static str)> {
-    let mut controls = vec![
-        (layout.back, LibraryAction::CancelSettings, "CANCEL"),
-        (layout.refresh, LibraryAction::ApplySettings, "APPLY"),
-        (layout.pager, LibraryAction::ResetSettings, "RESET"),
-    ];
-    for (row, count) in [(1, FontSize::ALL.len()), (3, Margins::ALL.len())] {
-        let band = layout.row(row);
-        let width = band.w / count as u32;
-        for index in 0..count {
-            let rect = Rect::new(band.x + index as u32 * width, band.y, width, band.h);
-            let (action, label) = if row == 1 {
-                let font = FontSize::ALL[index];
-                (LibraryAction::SetFont(font), font.label())
-            } else {
-                let margins = Margins::ALL[index];
-                (LibraryAction::SetMargins(margins), margins.label())
-            };
-            controls.push((rect, action, label));
-        }
-    }
-    let toggle = invert_toggle(layout);
-    let width = toggle.w / 2;
-    for (index, (invert, label)) in [(false, "OFF"), (true, "ON")].into_iter().enumerate() {
-        let rect = Rect::new(toggle.x + index as u32 * width, toggle.y, width, toggle.h);
-        controls.push((rect, LibraryAction::SetInvertComics(invert), label));
-    }
-    controls
-}
-
-/// Right half of settings row 4: the OFF/ON comic inversion toggle.
-fn invert_toggle(layout: &Layout) -> Rect {
-    let band = layout.row(4);
-    let half = band.w / 2;
-    Rect::new(band.x + half, band.y, band.w - half, band.h)
-}
-
-fn paint_settings(
-    canvas: &mut Canvas<'_>,
-    layout: &Layout,
-    draft: ReadingPreferences,
-    error: bool,
-) {
-    let scale = layout.unit;
-    canvas.text_centered(layout.title, scale, "SETTINGS", BLACK);
-    canvas.text_centered(layout.row(0), scale, "EPUB FONT SIZE", BLACK);
-    canvas.text_centered(layout.row(2), scale, "EPUB MARGINS", BLACK);
-    let band = layout.row(4);
-    let label = Rect::new(band.x, band.y, band.w / 2, band.h);
-    canvas.text_centered(label, scale, "INVERT COMICS", BLACK);
-    canvas.text_centered(layout.row(5), scale, "Applies when a book opens", BLACK);
-    for (rect, action, label) in settings_controls(layout) {
-        let selected = match action {
-            LibraryAction::SetFont(font) => draft.font == font,
-            LibraryAction::SetMargins(margins) => draft.margins == margins,
-            LibraryAction::SetInvertComics(invert) => draft.invert_comics == invert,
-            _ => false,
-        };
-        canvas.frame(rect, 2, BLACK);
-        if selected {
-            canvas.fill(rect.inset(3), BLACK);
-        }
-        canvas.text_centered(
-            rect.inset(5),
-            scale,
-            label,
-            if selected { WHITE } else { BLACK },
-        );
-    }
-    if error {
-        canvas.text_centered(
-            layout.message,
-            scale,
-            "Settings not saved or unreadable",
-            BLACK,
-        );
     }
 }
 

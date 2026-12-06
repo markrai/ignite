@@ -187,6 +187,18 @@ impl ReaderMode {
         Ok(self.coordinator.request_page(page, width, height)?)
     }
 
+    /// Re-lays out the open book (see [`ReaderCoordinator::relayout`]); `Busy` until idle.
+    pub fn relayout(&mut self, layout: PageLayout) -> Result<(), ModeError> {
+        self.require_active()?;
+        Ok(self.coordinator.relayout(layout)?)
+    }
+
+    /// Cancels outstanding page work and makes a pending position save due now.
+    pub fn quiesce(&mut self) {
+        self.coordinator.cancel_page();
+        self.coordinator.request_flush();
+    }
+
     pub fn suspend_work(&mut self) {
         self.coordinator.cancel_page();
         self.coordinator.request_flush();
@@ -265,6 +277,8 @@ pub mod display;
 pub mod gesture;
 pub mod library;
 pub mod preferences;
+pub mod reader_ui;
+pub mod settings;
 
 #[cfg(test)]
 mod tests;

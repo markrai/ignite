@@ -7,6 +7,7 @@ use crate::reader_engine::app::ReaderPaths;
 use crate::reader_engine::coordinator::SavePolicy;
 use crate::reader_engine::session::PageLayout;
 use crate::reader_engine::tests::{stored_zip, TempDocumentDir};
+use crate::ui_gfx::{Rect, BLACK, WHITE};
 
 struct Fixture {
     _files: TempDocumentDir,
@@ -37,9 +38,24 @@ impl Fixture {
             width: 260.0,
             height: 360.0,
             em: 18.0,
+            style: crate::reader_engine::typography::TextStyle::BOOK,
         };
         mode.enter(Path::new("book.cbz"), layout).unwrap();
         ReaderScreen::new(mode, Viewport::new(&geometry()).unwrap())
+    }
+
+    fn screen_with(&self, view: Viewport) -> ReaderScreen {
+        let paths = ReaderPaths::new(&self.root, &[]).unwrap();
+        let mut mode = ReaderMode::start(paths, SavePolicy::default()).unwrap();
+        let (width, height) = view.render_box();
+        let layout = PageLayout {
+            width: width as f32,
+            height: height as f32,
+            em: 12.0,
+            style: crate::reader_engine::typography::TextStyle::BOOK,
+        };
+        mode.enter(Path::new("book.cbz"), layout).unwrap();
+        ReaderScreen::new(mode, view)
     }
 }
 
@@ -431,13 +447,390 @@ fn finger_navigation_preserves_pen_targets_and_reserves_edges() {
 }
 
 #[test]
-fn margin_view_bounds_shrink_without_changing_navigation_zones() {
+fn immersive_viewport_fills_the_panel_inside_margins_above_the_status_line() {
     let geo = geometry();
-    let view = Viewport::new(&geo).unwrap();
-    let wide = view.with_margins(Margins::Wide);
-    assert_eq!(wide.render_box(), (68, 72));
-    assert_eq!(wide.action(65, 2), view.action(65, 2));
-    assert_eq!(wide.action(40, 2), Some(Action::Home));
+    let classic = Viewport::new(&geo).unwrap();
+    assert!(!classic.is_immersive());
+    assert_eq!(
+        classic.render_box(),
+        (80, 84),
+        "PDF/CBZ geometry is unchanged"
+    );
+    assert_eq!(classic.footer().w, 0);
+
+    let view = Viewport::immersive(&geo, Margins::Default).unwrap();
+    assert!(view.is_immersive());
+    // 6% side margins (4 px), top margin max(4, 96/40), footer max(96/26, 3 glyph rows).
+    assert_eq!(view.render_box(), (72, 71));
+    assert_eq!(view.footer(), Rect::new(4, 75, 72, 21));
+    let widths = Margins::ALL.map(|m| Viewport::immersive(&geo, m).unwrap().render_box().0);
+    assert!(
+        widths.windows(2).all(|pair| pair[0] > pair[1]),
+        "{widths:?}"
+    );
+    assert!(Viewport::immersive(
+        &FbGeometry {
+            xres: 60,
+            yres: 20,
+            ..geo
+        },
+        Margins::Default
+    )
+    .is_err());
+}
+
+#[test]
+fn immersive_composition_draws_page_in_margins_and_status_without_bar() {
+    let geo = geometry();
+    let view = Viewport::immersive(&geo, Margins::Default).unwrap();
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen_with(view);
+    let mut fb = vec![0x5a; geo.smem_len as usize];
+    let status = StatusLine {
+        left: "Ch 1".into(),
+        right: "1 of 3 · 33%".into(),
+    };
+    spin(|| {
+        let mut done = false;
+        screen
+            .tick_with(Duration::ZERO, |pixels, info| {
+                assert_eq!(info.view, view);
+                assert!(compose_with_view(&mut [0; 4], &geo, pixels, info.total, view).is_err());
+                assert!(compose_immersive(
+                    &mut fb.clone(),
+                    &geo,
+                    pixels,
+                    info.total,
+                    Viewport::new(&geo).unwrap(),
+                    &status
+                )
+                .is_err());
+                compose_immersive(&mut fb, &geo, pixels, info.total, view, &status).unwrap();
+                let (x, y) = view.page_origin(pixels.width, pixels.height);
+                for (row, bytes) in pixels
+                    .pixels
+                    .chunks_exact(pixels.width as usize)
+                    .enumerate()
+                {
+                    let offset = (geo.yoffset + y + row as u32) as usize * geo.line_length as usize
+                        + (geo.xoffset + x) as usize;
+                    assert_eq!(&fb[offset..offset + bytes.len()], bytes);
+                }
+                let row = |r: u32| {
+                    let start = (geo.yoffset + r) as usize * geo.line_length as usize
+                        + geo.xoffset as usize;
+                    &fb[start..start + geo.xres as usize]
+                };
+                // No classic bar: the rows above the page are paper.
+                assert!((0..y).all(|r| row(r).iter().all(|&v| v == WHITE)));
+                let footer = view.footer();
+                assert!(
+                    (footer.y..footer.bottom()).any(|r| row(r).contains(&BLACK)),
+                    "status text is drawn"
+                );
+                done = true;
+                Presentation::Presented
+            })
+            .unwrap();
+        done
+    });
+}
+
+fn present_next(screen: &mut ReaderScreen) -> u32 {
+    let mut shown = None;
+    spin(|| {
+        screen
+            .tick(Duration::ZERO, |pixels, _| {
+                shown = Some(pixels.page);
+                Ok(())
+            })
+            .unwrap();
+        shown.is_some()
+    });
+    shown.unwrap()
+}
+
+#[test]
+fn jumps_remember_the_page_left_and_return_clears_it() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    assert_eq!(screen.displayed_page(), Some(0));
+    assert!(!screen.go_to(0, true), "same page");
+    assert!(!screen.go_to(3, true), "out of range");
+    assert!(screen.go_to(2, true));
+    assert_eq!(screen.return_to(), Some(0));
+    assert_eq!(present_next(&mut screen), 2);
+    assert!(screen.go_to(0, false));
+    assert_eq!(screen.return_to(), None);
+    assert_eq!(present_next(&mut screen), 0);
+    screen.leave().unwrap();
+    close(&mut screen);
+}
+
+#[test]
+fn relayout_pauses_navigation_saves_first_and_switches_viewport() {
+    let fixture = Fixture::new();
+    let geo = geometry();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    screen.action(Action::Next).unwrap();
+    assert_eq!(present_next(&mut screen), 1);
+    assert!(screen.go_to(2, true));
+    let view = Viewport::immersive(&geo, Margins::Narrow).unwrap();
+    let (w, h) = view.render_box();
+    let layout = PageLayout {
+        width: w as f32,
+        height: h as f32,
+        em: 12.0,
+        style: crate::reader_engine::typography::TextStyle::BOOK,
+    };
+    assert!(screen.relayout(layout, view));
+    assert!(screen.relayout_pending());
+    assert!(
+        !screen.relayout(layout, Viewport::new(&geo).unwrap()),
+        "a second relayout cannot replace the pending one"
+    );
+    assert_eq!(screen.relayout, Some((layout, view)));
+    screen.action(Action::Next).unwrap();
+    assert!(!screen.go_to(0, true), "navigation waits for the relayout");
+    let mut notices = Vec::new();
+    let mut shown = None;
+    spin(|| {
+        let notice = screen
+            .tick_with(Duration::ZERO, |pixels, info| {
+                assert_eq!(info.view, view, "pages after a relayout use its viewport");
+                shown = Some(pixels.page);
+                Presentation::Presented
+            })
+            .unwrap();
+        if let Some(notice) = notice {
+            notices.push(notice);
+        }
+        shown.is_some()
+    });
+    assert!(notices.iter().any(|n| matches!(n, Notice::SaveComplete(_))));
+    assert!(notices.iter().any(|n| matches!(n, Notice::Relaid)));
+    // The confirmed page (1) is kept: the unpresented jump to 2 was cancelled.
+    assert_eq!(shown, Some(1));
+    assert_eq!(screen.view(), view);
+    assert_eq!(screen.return_to(), None);
+    assert!(!screen.relayout_pending());
+    screen.leave().unwrap();
+    close(&mut screen);
+}
+
+fn narrow_layout() -> (PageLayout, Viewport) {
+    let view = Viewport::immersive(&geometry(), Margins::Narrow).unwrap();
+    let (w, h) = view.render_box();
+    let layout = PageLayout {
+        width: w as f32,
+        height: h as f32,
+        em: 12.0,
+        style: crate::reader_engine::typography::TextStyle::BOOK,
+    };
+    (layout, view)
+}
+
+#[test]
+fn status_and_return_follow_the_displayed_page_while_turns_follow_intent() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    screen.action(Action::Next).unwrap();
+    assert_eq!(screen.requested_page(), Some(1));
+    assert_eq!(
+        screen.displayed_page(),
+        Some(0),
+        "page 1 is still rendering"
+    );
+    screen.action(Action::Next).unwrap();
+    assert_eq!(
+        screen.requested_page(),
+        Some(2),
+        "quick turns step from the latest intent"
+    );
+    assert!(screen.go_to(1, true));
+    assert_eq!(
+        screen.return_to(),
+        Some(0),
+        "return goes to the page that was on the panel, not one still rendering"
+    );
+    assert_eq!(present_next(&mut screen), 1);
+    assert_eq!(screen.displayed_page(), Some(1));
+    screen.suspend();
+    assert_eq!(screen.displayed_page(), None, "nothing known on the panel");
+    screen.leave().unwrap();
+    close(&mut screen);
+}
+
+#[test]
+fn a_page_finished_under_a_full_screen_panel_is_never_acknowledged() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    // Let page 0's acknowledgment settle so the next request is accepted at once.
+    spin(|| {
+        screen
+            .tick(Duration::ZERO, |_, _| panic!("nothing to present"))
+            .unwrap();
+        screen.confirmed == Some(0)
+    });
+    screen.action(Action::Next).unwrap();
+    screen.dispatch().unwrap();
+    assert_eq!(screen.pending, None, "page 1 is rendering");
+    // Settings (or contents, go-to) opens over the page before it is ready.
+    screen.set_covered(true);
+    spin(|| {
+        screen
+            .tick_with(Duration::ZERO, |_, _| panic!("presented under a panel"))
+            .unwrap();
+        screen.pending == Some(1)
+    });
+    assert!(screen.expected.is_none());
+    for _ in 0..20 {
+        screen
+            .tick_with(Duration::ZERO, |_, _| panic!("requested under a panel"))
+            .unwrap();
+        assert!(
+            screen.expected.is_none(),
+            "nothing is requested while covered"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(screen.displayed_page(), Some(0));
+    // Closing without seeing it: only page 0 was ever acknowledged.
+    screen.leave().unwrap();
+    close(&mut screen);
+    screen.shutdown().unwrap();
+    let mut reopened = fixture.screen();
+    first_page(&mut reopened);
+
+    // Once the panel closes the page is requested again and presented normally.
+    reopened.action(Action::Next).unwrap();
+    reopened.set_covered(true);
+    for _ in 0..5 {
+        reopened
+            .tick_with(Duration::ZERO, |_, _| panic!("presented under a panel"))
+            .unwrap();
+    }
+    reopened.set_covered(false);
+    assert_eq!(present_next(&mut reopened), 1);
+    assert_eq!(reopened.displayed_page(), Some(1));
+    reopened.leave().unwrap();
+    close(&mut reopened);
+}
+
+#[test]
+fn relayout_is_not_dispatched_while_suspended() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    let (layout, view) = narrow_layout();
+    screen.suspend();
+    assert!(screen.relayout(layout, view));
+    spin(|| {
+        matches!(
+            screen
+                .tick(Duration::ZERO, |_, _| panic!("paint while suspended"))
+                .unwrap(),
+            Some(Notice::SaveComplete(_))
+        )
+    });
+    for _ in 0..20 {
+        let notice = screen
+            .tick(Duration::ZERO, |_, _| panic!("paint while suspended"))
+            .unwrap();
+        assert!(notice.is_none(), "{notice:?}");
+        assert!(
+            screen.relayouting.is_none(),
+            "relayout started while suspended"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(screen.relayout.is_some());
+    screen.resume();
+    let mut relaid = false;
+    let mut shown = None;
+    spin(|| {
+        let notice = screen
+            .tick_with(Duration::ZERO, |pixels, info| {
+                assert_eq!(info.view, view);
+                shown = Some(pixels.page);
+                Presentation::Presented
+            })
+            .unwrap();
+        relaid |= matches!(notice, Some(Notice::Relaid));
+        shown.is_some()
+    });
+    assert!(relaid);
+    assert_eq!(shown, Some(0));
+    screen.leave().unwrap();
+    close(&mut screen);
+}
+
+#[test]
+fn persistent_save_failures_abandon_the_relayout_and_keep_reading() {
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    let original = screen.view();
+    first_page(&mut screen);
+    fs::write(fixture.root.join("positions"), b"blocked").unwrap();
+    let (layout, view) = narrow_layout();
+    assert!(screen.relayout(layout, view));
+    let mut failures = 0;
+    let mut abandoned = false;
+    for attempt in 0..3u64 {
+        let now = Duration::from_secs(attempt * 2);
+        spin(|| {
+            let notice = screen
+                .tick(now, |_, _| panic!("paint before the relayout resolves"))
+                .unwrap();
+            match notice {
+                Some(Notice::SaveFailed(_)) => {
+                    assert!(attempt < 2);
+                    failures += 1;
+                    true
+                }
+                Some(Notice::RelayoutAbandoned(_)) => {
+                    assert_eq!(attempt, 2);
+                    abandoned = true;
+                    true
+                }
+                Some(other) => panic!("unexpected notice {other:?}"),
+                None => false,
+            }
+        });
+        assert!(
+            screen.relayouting.is_none(),
+            "never relaid without a durable position"
+        );
+    }
+    assert_eq!((failures, abandoned), (2, true));
+    assert!(!screen.relayout_pending());
+    // Reading continues in the old layout: the page comes back and navigation works.
+    let later = Duration::from_secs(6);
+    let mut shown = None;
+    spin(|| {
+        screen
+            .tick_with(later, |pixels, info| {
+                assert_eq!(info.view, original);
+                shown = Some(pixels.page);
+                Presentation::Presented
+            })
+            .unwrap();
+        shown.is_some()
+    });
+    assert_eq!(shown, Some(0));
+    assert!(screen.go_to(2, true));
+    // A later relayout can still be requested.
+    assert!(screen.relayout(layout, view));
+    fs::remove_file(fixture.root.join("positions")).unwrap();
+    screen.leave().unwrap();
+    spin(|| {
+        screen.tick(Duration::from_secs(60), |_, _| Ok(())).unwrap();
+        screen.is_closed()
+    });
 }
 
 #[test]

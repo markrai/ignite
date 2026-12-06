@@ -23,3 +23,17 @@ PDF cleaning. It also tracks native source, wrapper and build-support changes fo
 These are build-copy and binding changes; they do not modify the pinned native submodule.
 The file-signature guard is intentionally limited to PDF and ZIP initial signatures and does
 not guarantee MuPDF selects a particular parser from a valid ZIP container.
+
+Ignite additions to the Rust and wrapper API (no native source change):
+
+- `Document::chapter_count` and `Document::chapter_page_count` (reading positions, C.1), backed by
+  `mupdf_count_chapters` and `mupdf_count_chapter_pages`.
+- `Document::style` (EPUB typography, FT.4A), backed by `mupdf_style_document`, which wraps
+  MuPDF's per-document `fz_style_document`. It is used instead of the deprecated process-wide
+  `fz_set_user_css`/`fz_set_use_document_css`, so styling one book never affects a document that
+  another thread (such as the cover-preview worker) is laying out.
+- `Document::walk_outline` and `OutlineItem` (EPUB contents, FT.4A.1): an iterative, depth-limited
+  visit of the outline with bounded title reads, where the visitor stops the walk; nothing is
+  materialized as a tree. It bounds Rust-side traversal and allocation only: `fz_load_outline`
+  still builds MuPDF's full native outline first. `Document::outlines` (upstream, recursive,
+  unbounded) now also tolerates a NULL entry title instead of passing it to `CStr::from_ptr`.

@@ -210,6 +210,14 @@ int mupdf_count_chapter_pages(fz_context *ctx, fz_document *doc, int chapter, mu
     return pages;
 }
 
+/* Ignite: per-document styling for reflowable formats (EPUB, HTML). Unlike the deprecated
+   process-wide fz_set_user_css/fz_set_use_document_css, this styles one document only, so
+   threads laying out other documents are unaffected. Takes effect at the next layout. */
+void mupdf_style_document(fz_context *ctx, fz_document *doc, int publisher_css, const char *user_css, mupdf_error_t **errptr)
+{
+    TRY_CATCH_VOID(fz_style_document(ctx, doc, publisher_css, user_css));
+}
+
 fz_colorspace *mupdf_document_output_intent(fz_context *ctx, fz_document *doc, mupdf_error_t **errptr)
 {
     TRY_CATCH(fz_colorspace*, NULL, fz_document_output_intent(ctx, doc));
