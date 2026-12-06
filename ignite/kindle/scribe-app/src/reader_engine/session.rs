@@ -1,8 +1,12 @@
 use std::path::Path;
 
+use super::fixed::{Frame, Placement};
 use super::location::{PositionStore, PositionStoreError, Restore, SavedPosition};
 use super::typography::TextStyle;
 use super::{Book, ContentsEntry, GrayPage, ReaderError};
+
+/// Content crops remembered per session (fixed layouts with cropping on), most recent last.
+const CROP_CACHE_PAGES: usize = 16;
 
 /// Page geometry and typography of a reflowable document. Fixed-layout documents ignore it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +95,8 @@ pub struct RenderedPage {
     pub page: u32,
     pub token: u64,
     pub image: GrayPage,
+    /// Where the image sits on the framed page (the whole page for plain renders).
+    pub placement: Placement,
 }
 
 #[derive(Clone)]
@@ -116,6 +122,8 @@ pub struct ReaderSession {
     displayed: Option<Selection>,
     persisted: Option<SavedPosition>,
     next_token: u64,
+    /// Content crops of recently framed pages: bounded, so a long comic never grows it.
+    crops: Vec<(u32, Option<mupdf::Rect>)>,
 }
 
 impl ReaderSession {
@@ -155,15 +163,15 @@ impl ReaderSession {
             displayed: None,
             persisted,
             next_token: 0,
+            crops: Vec::new(),
         })
     }
 
     /// The table of contents for the current layout (reflowable documents only; empty for
     /// fixed layouts and when the outline cannot be read).
+    /// The table of contents: EPUB navigation, or a PDF outline (FT.4B). Image archives have
+    /// none.
     pub fn contents(&self) -> Vec<ContentsEntry> {
-        if !self.book.is_reflowable().unwrap_or(false) {
-            return Vec::new();
-        }
         self.book.contents().unwrap_or_default()
     }
 
@@ -263,16 +271,58 @@ impl ReaderSession {
         box_width: u32,
         box_height: u32,
     ) -> Result<RenderedPage, SessionError> {
+        self.render_selected_framed(box_width, box_height, &Frame::FIT)
+    }
+
+    /// Renders the selected page framed by `frame` (see [`Book::render_page_framed`]). Reflowable
+    /// pages are always fitted whole: their layout already matches the screen.
+    pub fn render_selected_framed(
+        &mut self,
+        box_width: u32,
+        box_height: u32,
+        frame: &Frame,
+    ) -> Result<RenderedPage, SessionError> {
         self.rendered = None;
         let page = self.selected_page().ok_or(SessionError::NoSelectedPage)?;
         let token = self
             .next_token
             .checked_add(1)
             .ok_or(SessionError::RenderTokenExhausted)?;
-        let image = self.book.render_page_gray(page, box_width, box_height)?;
+        let frame = if self.book.is_reflowable()? {
+            Frame::FIT
+        } else {
+            *frame
+        };
+        let content = if frame.crop {
+            self.content_bounds(page)?
+        } else {
+            None
+        };
+        let (image, placement) = self
+            .book
+            .render_page_framed(page, box_width, box_height, &frame, content)?;
         self.next_token = token;
         self.rendered = Some((token, page));
-        Ok(RenderedPage { page, token, image })
+        Ok(RenderedPage {
+            page,
+            token,
+            image,
+            placement,
+        })
+    }
+
+    fn content_bounds(&mut self, page: u32) -> Result<Option<mupdf::Rect>, SessionError> {
+        if let Some(index) = self.crops.iter().position(|(p, _)| *p == page) {
+            let entry = self.crops.remove(index);
+            self.crops.push(entry);
+            return Ok(entry.1);
+        }
+        let bounds = self.book.content_bounds(page)?;
+        if self.crops.len() >= CROP_CACHE_PAGES {
+            self.crops.remove(0);
+        }
+        self.crops.push((page, bounds));
+        Ok(bounds)
     }
 
     pub(super) fn invalidate_render(&mut self) {

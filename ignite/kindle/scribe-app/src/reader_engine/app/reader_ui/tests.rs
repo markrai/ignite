@@ -1,4 +1,5 @@
 use super::*;
+use crate::reader_engine::fixed::{PageFit, Pan, ReadingDirection};
 
 fn geometry() -> FbGeometry {
     FbGeometry {
@@ -43,6 +44,7 @@ fn status<'a>(
         title: "A \u{201C}Book\u{201D}",
         contents,
         return_to,
+        view: None,
     }
 }
 
@@ -152,7 +154,10 @@ fn controls_reach_books_settings_chapters_contents_goto_scrubber_and_return() {
     let mut ui = ui();
     ui.activate(Target::ShowControls, p(930, 1200), &s);
     let m = &ui.metrics;
-    let ret = true;
+    let ret = Band {
+        view: false,
+        ret: true,
+    };
     let targets = [
         (m.third(0), Target::Books),
         (m.third(2), Target::Settings),
@@ -172,10 +177,10 @@ fn controls_reach_books_settings_chapters_contents_goto_scrubber_and_return() {
 
     let scrub = m.bottom_row(ret, 1);
     let (left, right) = (p(scrub.x, scrub.y), p(scrub.right() - 1, scrub.y));
-    assert_eq!(ui.scrub_page(left.x, 100), 0);
-    assert_eq!(ui.scrub_page(right.x, 100), 99);
-    assert_eq!(ui.scrub_page(scrub.x + scrub.w / 2, 100), 50);
-    assert_eq!(ui.scrub_page(0, 1), 0);
+    assert_eq!(ui.scrub_page(left.x, 100, false), 0);
+    assert_eq!(ui.scrub_page(right.x, 100, false), 99);
+    assert_eq!(ui.scrub_page(scrub.x + scrub.w / 2, 100, false), 50);
+    assert_eq!(ui.scrub_page(0, 1, false), 0);
     assert_eq!(ui.activate(Target::Scrub, right, &s), UiEvent::Jump(99));
     assert!(!ui.is_open(), "a jump closes the controls");
 
@@ -404,7 +409,13 @@ fn painting_covers_only_the_controls_and_full_screen_panels() {
     };
     assert_eq!(
         rects,
-        vec![ui.metrics.top_band(), ui.metrics.bottom_band(true)]
+        vec![
+            ui.metrics.top_band(),
+            ui.metrics.bottom_band(Band {
+                view: false,
+                ret: true
+            })
+        ]
     );
     let line = geo.line_length as usize;
     let middle = 1200 * line;
@@ -424,4 +435,157 @@ fn painting_covers_only_the_controls_and_full_screen_panels() {
             "{panel:?}"
         );
     }
+}
+
+fn fixed_status<'a>(
+    page: u32,
+    contents: &'a [ContentsEntry],
+    frame: Frame,
+    invert: Option<bool>,
+) -> ReadingStatus<'a> {
+    ReadingStatus {
+        view: Some(ViewStatus { frame, invert }),
+        ..status(page, contents, None)
+    }
+}
+
+#[test]
+fn right_to_left_mirrors_page_turn_zones_swipes_and_the_scrubber() {
+    let rtl = Frame {
+        direction: ReadingDirection::RightToLeft,
+        ..Frame::FIT
+    };
+    let s = fixed_status(10, &[], rtl, Some(false));
+    let ui = ui();
+    assert_eq!(ui.hit(p(100, 1200), &s), Some(Target::TurnNext));
+    assert_eq!(ui.hit(p(1760, 1200), &s), Some(Target::TurnPrevious));
+    let swipe = |from: u32, to: u32| Gesture::Swipe {
+        start: p(from, 1200),
+        end: p(to, 1200),
+    };
+    assert_eq!(
+        ui.gesture(swipe(600, 1200), &s).map(|h| h.0),
+        Some(Target::TurnNext)
+    );
+    assert_eq!(
+        ui.gesture(swipe(1200, 600), &s).map(|h| h.0),
+        Some(Target::TurnPrevious)
+    );
+    let ltr = fixed_status(10, &[], Frame::FIT, None);
+    assert_eq!(ui.hit(p(100, 1200), &ltr), Some(Target::TurnPrevious));
+    assert_eq!(
+        ui.gesture(swipe(1200, 600), &ltr).map(|h| h.0),
+        Some(Target::TurnNext)
+    );
+    let m = &ui.metrics;
+    assert_eq!(
+        ui.scrub_page(m.margin, 100, true),
+        99,
+        "the start of a manga is on the right"
+    );
+    assert_eq!(ui.scrub_page(m.margin + m.inner(), 100, true), 0);
+}
+
+#[test]
+fn fixed_layouts_add_a_view_row_that_changes_the_frame() {
+    let toc = contents();
+    let s = fixed_status(6, &toc, Frame::FIT, Some(false));
+    let mut ui = ui();
+    ui.activate(Target::ShowControls, p(930, 1200), &s);
+    let band = Band {
+        view: true,
+        ret: false,
+    };
+    let m = &Metrics::new(&geometry());
+    let row = m.bottom_row(band, Band::VIEW_ROW);
+    let actions = [
+        ViewAction::Fit,
+        ViewAction::ZoomOut,
+        ViewAction::ZoomReset,
+        ViewAction::ZoomIn,
+        ViewAction::Crop,
+        ViewAction::Direction,
+        ViewAction::Invert,
+    ];
+    for (index, action) in actions.iter().enumerate() {
+        let slot = m.slot(row, index as u32, 7);
+        assert_eq!(
+            ui.hit(center(slot), &s),
+            Some(Target::View(*action)),
+            "{action:?}"
+        );
+    }
+    // The other rows keep their places above the view row.
+    assert_eq!(
+        ui.hit(center(m.bottom_row(band, 1)), &s),
+        Some(Target::Scrub)
+    );
+
+    let zoom_in = ui.activate(Target::View(ViewAction::ZoomIn), p(0, 0), &s);
+    let UiEvent::View(view) = zoom_in else {
+        panic!("expected a view change, got {zoom_in:?}");
+    };
+    assert_eq!(view.frame.zoom_percent(), 150);
+    assert!(ui.is_open(), "the controls stay open while adjusting");
+    assert_eq!(
+        ui.activate(Target::View(ViewAction::ZoomOut), p(0, 0), &s),
+        UiEvent::None,
+        "already at the fitted size"
+    );
+    let changed = |action| {
+        let UiEvent::View(view) = super::tests::ui().activate(Target::View(action), p(0, 0), &s)
+        else {
+            panic!("{action:?}");
+        };
+        view
+    };
+    assert_eq!(changed(ViewAction::Fit).frame.fit, PageFit::Width);
+    assert!(changed(ViewAction::Crop).frame.crop);
+    assert!(changed(ViewAction::Direction).frame.direction.is_rtl());
+    assert_eq!(changed(ViewAction::Invert).invert, Some(true));
+    let deepest = ViewStatus {
+        frame: Frame {
+            zoom: 3,
+            pan: Pan::End,
+            ..Frame::FIT
+        },
+        invert: None,
+    };
+    assert_eq!(deepest.apply(ViewAction::ZoomIn), None);
+    let reset = deepest.apply(ViewAction::ZoomReset).unwrap();
+    assert_eq!((reset.frame.zoom, reset.frame.pan), (0, Pan::Start));
+    assert_eq!(
+        deepest.apply(ViewAction::Invert),
+        None,
+        "PDFs have no inversion"
+    );
+
+    // PDFs: six slots, no INVERT; the band and paint cover the view row.
+    let pdf = fixed_status(6, &toc, Frame::FIT, None);
+    let row_pdf = m.bottom_row(band, Band::VIEW_ROW);
+    assert_eq!(
+        ui.hit(center(m.slot(row_pdf, 5, 6)), &pdf),
+        Some(Target::View(ViewAction::Direction))
+    );
+    let geo = geometry();
+    let mut fb = vec![0x5a; geo.smem_len as usize];
+    let rects = {
+        let mut canvas = Canvas::new(&mut fb, &geo).unwrap();
+        ui.paint(&mut canvas, &pdf).unwrap()
+    };
+    assert_eq!(rects, vec![m.top_band(), m.bottom_band(band)]);
+    assert!(
+        m.bottom_band(band).h
+            > m.bottom_band(Band {
+                view: false,
+                ret: false
+            })
+            .h
+    );
+    let line = geo.line_length as usize;
+    let mid = (row_pdf.y + row_pdf.h / 2) as usize * line;
+    assert!(
+        fb[mid..mid + 1860].contains(&BLACK),
+        "view row buttons are drawn"
+    );
 }

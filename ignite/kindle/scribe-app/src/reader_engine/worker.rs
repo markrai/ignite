@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::fixed::{Frame, Placement};
 use super::location::PositionStore;
 use super::session::{
     OpenStatus, PageLayout, ReaderSession, RenderedPage, SaveStatus, SessionError,
@@ -25,6 +26,8 @@ pub struct PagePixels {
     pub token: DisplayToken,
     pub width: u32,
     pub height: u32,
+    /// Where the pixels sit on the framed page (FT.4B; the whole page for plain renders).
+    pub placement: Placement,
     pub pixels: Box<[u8]>,
     pub render_elapsed: Duration,
     pub copy_elapsed: Duration,
@@ -110,6 +113,7 @@ struct PageRequest {
     page: u32,
     width: u32,
     height: u32,
+    frame: Frame,
 }
 
 enum Work {
@@ -180,6 +184,17 @@ impl ReaderWorker {
         width: u32,
         height: u32,
     ) -> Result<PageRequestId, SubmitError> {
+        self.request_framed_page(page, width, height, Frame::FIT)
+    }
+
+    /// Like [`Self::request_page`], framing a fixed-layout page with `frame` (FT.4B).
+    pub fn request_framed_page(
+        &mut self,
+        page: u32,
+        width: u32,
+        height: u32,
+        frame: Frame,
+    ) -> Result<PageRequestId, SubmitError> {
         if matches!(self.pending, Pending::Control) {
             return Err(SubmitError::Busy);
         }
@@ -192,6 +207,7 @@ impl ReaderWorker {
             page,
             width,
             height,
+            frame,
         };
         self.next_request = id;
         self.wanted.store(id, Ordering::Release);
@@ -324,6 +340,7 @@ fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> Pa
         },
         width: rendered.image.width,
         height: rendered.image.height,
+        placement: rendered.placement,
         pixels,
         render_elapsed,
         copy_elapsed,
@@ -347,7 +364,8 @@ fn execute_page(
             return Ok(None);
         }
         let render_start = Instant::now();
-        let rendered = session.render_selected(request.width, request.height)?;
+        let rendered =
+            session.render_selected_framed(request.width, request.height, &request.frame)?;
         let render_elapsed = render_start.elapsed();
         if !current() {
             session.invalidate_render();

@@ -6,6 +6,7 @@ use super::gesture::Gesture;
 use super::preferences::Margins;
 use super::{ModeError, ModeState, ReaderMode};
 use crate::reader_engine::coordinator::{CoordinatorError, Event};
+use crate::reader_engine::fixed::{self, Frame, Pan, Placement, Step};
 use crate::reader_engine::session::{PageLayout, SaveStatus};
 use crate::reader_engine::worker::{PagePixels, PageRequestId};
 use crate::reader_engine::ContentsEntry;
@@ -18,13 +19,16 @@ pub enum Action {
     Next,
 }
 
-/// Where the reader draws. `Classic` (PDF, CBZ): a PREV / BACK n/N / NEXT bar above the page,
-/// unchanged since D.2. `Immersive` (EPUB, FT.4A): the page fills the panel inside Ignite's
-/// margins, above a one-line status footer; controls appear only on request (see `reader_ui`).
+/// Where the reader draws. `Classic`: a PREV / BACK n/N / NEXT bar above the page (D.2; kept for
+/// the diagnostic). `Immersive` (EPUB, FT.4A): the page fills the panel inside Ignite's margins,
+/// above a one-line status footer. `Fixed` (PDF, CBZ, FT.4B): the page may use the whole panel;
+/// the status line is drawn only into blank space the page leaves below it. Controls appear only
+/// on request (see `reader_ui`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Chrome {
     Classic,
     Immersive { side: u32, top: u32, footer: u32 },
+    Fixed { status: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,14 +70,34 @@ impl Viewport {
         })
     }
 
+    /// The full-screen fixed-layout viewport (PDF, CBZ): no margins and no reserved status line.
+    pub fn fixed(geo: &FbGeometry) -> Result<Self, String> {
+        let base = Self::new(geo)?;
+        Ok(Self {
+            chrome: Chrome::Fixed {
+                status: (geo.yres / 26).max(GLYPH_H * 3),
+            },
+            ..base
+        })
+    }
+
+    pub fn is_fixed(self) -> bool {
+        matches!(self.chrome, Chrome::Fixed { .. })
+    }
+
+    pub fn inverts_pages(self) -> bool {
+        self.invert
+    }
+
     /// Draws rendered page pixels as their negative (the reader chrome is unaffected).
     pub fn with_inverted_pages(mut self, invert: bool) -> Self {
         self.invert = invert;
         self
     }
 
+    /// True for the full-screen viewports (EPUB and fixed layouts).
     pub fn is_immersive(self) -> bool {
-        matches!(self.chrome, Chrome::Immersive { .. })
+        !matches!(self.chrome, Chrome::Classic)
     }
 
     pub fn render_box(self) -> (u32, u32) {
@@ -82,6 +106,7 @@ impl Viewport {
             Chrome::Immersive { side, top, footer } => {
                 (self.width - 2 * side, self.height - top - footer)
             }
+            Chrome::Fixed { .. } => (self.width, self.height),
         }
     }
 
@@ -91,6 +116,7 @@ impl Viewport {
         let (left, top) = match self.chrome {
             Chrome::Classic => (0, self.bar),
             Chrome::Immersive { side, top, .. } => (side, top),
+            Chrome::Fixed { .. } => (0, 0),
         };
         (
             left + box_w.saturating_sub(width) / 2,
@@ -98,12 +124,30 @@ impl Viewport {
         )
     }
 
-    /// The immersive status line (empty for the classic viewport).
+    /// The immersive status line (empty for the classic viewport). For fixed layouts it is only
+    /// painted where a page leaves room (see [`Self::status_fits`]).
     pub fn footer(self) -> Rect {
         match self.chrome {
             Chrome::Classic => Rect::new(0, 0, 0, 0),
             Chrome::Immersive { side, footer, .. } => {
                 Rect::new(side, self.height - footer, self.width - 2 * side, footer)
+            }
+            Chrome::Fixed { status } => {
+                let side = self.width / 32;
+                Rect::new(side, self.height - status, self.width - 2 * side, status)
+            }
+        }
+    }
+
+    /// True when the status line can be drawn without covering a `width` x `height` page:
+    /// always for EPUB, and for fixed layouts only in blank space below the centred page.
+    pub fn status_fits(self, width: u32, height: u32) -> bool {
+        match self.chrome {
+            Chrome::Classic => false,
+            Chrome::Immersive { .. } => true,
+            Chrome::Fixed { status } => {
+                let (_, top) = self.page_origin(width, height);
+                top + height + status <= self.height
             }
         }
     }
@@ -264,7 +308,10 @@ fn compose_page(
         let mut canvas = Canvas::new(fb, geo)?;
         canvas.fill_all(WHITE);
         match status {
-            Some(status) => paint_status(&mut canvas, view, status),
+            Some(status) if view.status_fits(page.width, page.height) => {
+                paint_status(&mut canvas, view, status)
+            }
+            Some(_) => {}
             None => paint_classic_bar(&mut canvas, view, page.page, total),
         }
     }
@@ -329,6 +376,8 @@ pub struct PresentInfo<'a> {
     pub total: u32,
     pub contents: &'a [ContentsEntry],
     pub return_to: Option<u32>,
+    /// The frame this page was rendered with (fixed layouts; [`Frame::FIT`] for EPUB).
+    pub frame: Frame,
 }
 
 #[derive(Debug)]
@@ -368,6 +417,12 @@ pub struct ReaderScreen {
     /// A full-screen panel covers the page: pages are neither requested nor presented (and so
     /// never acknowledged) until it closes.
     covered: bool,
+    /// Fixed layouts (FT.4B): the frame the next request uses (the latest intent, including the
+    /// window position), the frame of the request in flight, and the frame and placement of the
+    /// displayed page. Reflowable pages always use [`Frame::FIT`].
+    frame: Frame,
+    requested_frame: Option<Frame>,
+    displayed_frame: Option<(Frame, Placement)>,
 }
 
 impl ReaderScreen {
@@ -380,6 +435,9 @@ impl ReaderScreen {
             relayout_save_failures: 0,
             displayed: None,
             covered: false,
+            frame: Frame::FIT,
+            requested_frame: None,
+            displayed_frame: None,
             mode,
             view,
             total: 0,
@@ -413,6 +471,34 @@ impl ReaderScreen {
     /// return target describe.
     pub fn displayed_page(&self) -> Option<u32> {
         self.displayed
+    }
+
+    /// The frame the next page request uses.
+    pub fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// The frame and placement of the displayed page (fixed layouts).
+    pub fn displayed_frame(&self) -> Option<(Frame, Placement)> {
+        self.displayed_frame
+    }
+
+    /// Changes how pages are framed and/or drawn (fit, zoom, crop, direction, inversion) and
+    /// shows the requested page again with them. The window returns to the start of the page
+    /// unless only the direction-free drawing changed. Returns false when navigation is paused.
+    pub fn reframe(&mut self, view: Viewport, frame: Frame) -> bool {
+        let Some(page) = self.desired else {
+            self.view = view;
+            self.frame = frame;
+            return false;
+        };
+        if !self.navigable() {
+            return false;
+        }
+        self.view = view;
+        self.frame = frame;
+        self.pending = Some(page);
+        true
     }
 
     /// Marks the page as covered by a full-screen panel (or uncovered). While covered, a page
@@ -459,6 +545,7 @@ impl ReaderScreen {
         } else {
             None
         };
+        self.frame.pan = Pan::Start;
         self.desired = Some(page);
         self.pending = Some(page);
         true
@@ -493,14 +580,36 @@ impl ReaderScreen {
         let Some(current) = self.desired else {
             return Ok(());
         };
-        let target = match action {
-            Action::Previous => current.saturating_sub(1),
-            Action::Next => current.saturating_add(1).min(self.total.saturating_sub(1)),
-            Action::Home => unreachable!(),
+        let forward = action == Action::Next;
+        // A framed page larger than the screen is walked window by window first. The walk steps
+        // from the latest intent, using the geometry of the displayed page when it is the same
+        // page at the same scale (otherwise the page is not known yet, and the turn changes page).
+        let geometry = self
+            .displayed_frame
+            .filter(|(frame, _)| self.displayed == Some(current) && frame.same_scale(self.frame))
+            .map(|(_, placement)| placement)
+            .filter(Placement::pans);
+        let step = match geometry {
+            Some(geometry) => fixed::step(&geometry, self.frame.pan, self.frame.direction, forward),
+            None => Step::Page { forward },
         };
-        if target != current {
-            self.desired = Some(target);
-            self.pending = Some(target);
+        match step {
+            Step::Pan(pan) => {
+                self.frame.pan = pan;
+                self.pending = Some(current);
+            }
+            Step::Page { forward } => {
+                let target = if forward {
+                    current.saturating_add(1).min(self.total.saturating_sub(1))
+                } else {
+                    current.saturating_sub(1)
+                };
+                if target != current {
+                    self.frame.pan = if forward { Pan::Start } else { Pan::End };
+                    self.desired = Some(target);
+                    self.pending = Some(target);
+                }
+            }
         }
         Ok(())
     }
@@ -508,6 +617,7 @@ impl ReaderScreen {
     pub fn suspend(&mut self) {
         self.suspended = true;
         self.displayed = None;
+        self.displayed_frame = None;
         self.pending = None;
         self.expected = None;
         self.mode.suspend_work();
@@ -518,7 +628,11 @@ impl ReaderScreen {
             return;
         }
         self.suspended = false;
-        self.desired = self.acknowledging.or(self.confirmed).or(self.initial);
+        let resumed = self.acknowledging.or(self.confirmed).or(self.initial);
+        if resumed != self.desired {
+            self.frame.pan = Pan::Start;
+        }
+        self.desired = resumed;
         self.pending = self.desired;
     }
 
@@ -565,9 +679,13 @@ impl ReaderScreen {
             return Ok(());
         }
         let (width, height) = self.view.render_box();
-        match self.mode.request_page(page, width, height) {
+        match self
+            .mode
+            .request_framed_page(page, width, height, self.frame)
+        {
             Ok(request) => {
                 self.expected = Some(request);
+                self.requested_frame = Some(self.frame);
                 self.pending = None;
             }
             Err(ModeError::Coordinator(CoordinatorError::Busy)) => {}
@@ -626,6 +744,7 @@ impl ReaderScreen {
                 self.total = page_count;
                 self.return_to = None;
                 self.displayed = None;
+                self.displayed_frame = None;
                 self.confirmed = None;
                 self.acknowledging = None;
                 self.initial = selected_page;
@@ -666,12 +785,17 @@ impl ReaderScreen {
                         total: self.total,
                         contents: &self.contents,
                         return_to: self.return_to,
+                        frame: self.requested_frame.unwrap_or(self.frame),
                     };
                     match present(&pixels, &info) {
                         Presentation::Presented => {
                             self.mode.presented(pixels.token)?;
                             self.acknowledging = Some(pixels.page);
                             self.displayed = Some(pixels.page);
+                            self.displayed_frame = Some((
+                                self.requested_frame.unwrap_or(self.frame),
+                                pixels.placement,
+                            ));
                         }
                         Presentation::Interrupted => {
                             self.mode.discard(pixels.token)?;

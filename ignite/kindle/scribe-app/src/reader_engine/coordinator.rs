@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::fixed::Frame;
 use super::session::{OpenStatus, PageLayout, SaveStatus};
 use super::worker::{Command, CommandError, Reply, SubmitError};
 use super::worker::{DisplayToken, PagePixels, PageRequestId, ReaderWorker};
@@ -171,6 +172,17 @@ impl ReaderCoordinator {
         width: u32,
         height: u32,
     ) -> Result<PageRequestId, CoordinatorError> {
+        self.request_framed_page(page, width, height, Frame::FIT)
+    }
+
+    /// Like [`Self::request_page`], framing a fixed-layout page with `frame` (FT.4B).
+    pub fn request_framed_page(
+        &mut self,
+        page: u32,
+        width: u32,
+        height: u32,
+        frame: Frame,
+    ) -> Result<PageRequestId, CoordinatorError> {
         self.ensure_healthy()?;
         if self.phase == Phase::Closed {
             return Err(CoordinatorError::NoDocument);
@@ -181,7 +193,7 @@ impl ReaderCoordinator {
         if self.phase == Phase::Idle && self.save_is_due() {
             return Err(CoordinatorError::Busy);
         }
-        let request = match self.worker.request_page(page, width, height) {
+        let request = match self.worker.request_framed_page(page, width, height, frame) {
             Ok(request) => request,
             Err(error) => return Err(self.submit_error(error)),
         };

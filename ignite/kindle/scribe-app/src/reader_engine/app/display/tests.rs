@@ -5,6 +5,7 @@ use std::time::Instant;
 use super::*;
 use crate::reader_engine::app::ReaderPaths;
 use crate::reader_engine::coordinator::SavePolicy;
+use crate::reader_engine::fixed::{Frame, Pan, Placement};
 use crate::reader_engine::session::PageLayout;
 use crate::reader_engine::tests::{stored_zip, TempDocumentDir};
 use crate::ui_gfx::{Rect, BLACK, WHITE};
@@ -874,4 +875,178 @@ fn inverted_view_draws_page_negative_and_leaves_chrome_alone() {
             .unwrap();
         done
     });
+}
+
+fn present_framed(screen: &mut ReaderScreen) -> (u32, Placement, Frame) {
+    let mut shown = None;
+    spin(|| {
+        screen
+            .tick_with(Duration::ZERO, |pixels, info| {
+                assert_eq!(
+                    (pixels.width, pixels.height),
+                    (pixels.placement.width, pixels.placement.height)
+                );
+                shown = Some((pixels.page, pixels.placement, info.frame));
+                Presentation::Presented
+            })
+            .unwrap();
+        shown.is_some()
+    });
+    shown.unwrap()
+}
+
+#[test]
+fn fixed_viewport_uses_the_whole_panel_and_draws_status_only_in_blank_space() {
+    let geo = geometry();
+    let view = Viewport::fixed(&geo).unwrap();
+    assert!(view.is_fixed() && view.is_immersive());
+    assert_eq!(view.render_box(), (geo.xres, geo.yres));
+    assert!(view.status_fits(80, 40), "a wide page leaves room below");
+    assert!(!view.status_fits(80, 96), "a full page is never covered");
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen_with(view);
+    let mut fb = vec![0x5a; geo.smem_len as usize];
+    let status = StatusLine {
+        left: "Comic".into(),
+        right: "1 of 3".into(),
+    };
+    spin(|| {
+        let mut done = false;
+        screen
+            .tick_with(Duration::ZERO, |pixels, info| {
+                // The 2 x 2 page fits as 80 x 80: centred, 8 rows of blank space below, which is
+                // less than the status line, so nothing is drawn over or under the page.
+                assert_eq!((pixels.width, pixels.height), (80, 80));
+                compose_immersive(&mut fb, &geo, pixels, info.total, view, &status).unwrap();
+                let footer = view.footer();
+                let row = |r: u32| {
+                    let start = (geo.yoffset + r) as usize * geo.line_length as usize
+                        + geo.xoffset as usize;
+                    fb[start..start + geo.xres as usize].to_vec()
+                };
+                assert!((footer.bottom() - 4..footer.bottom())
+                    .all(|r| row(r).iter().all(|&v| v == WHITE)));
+                done = true;
+                Presentation::Presented
+            })
+            .unwrap();
+        done
+    });
+    screen.leave().unwrap();
+    close(&mut screen);
+}
+
+#[test]
+fn zoomed_pages_are_walked_in_reading_order_before_turning() {
+    let fixture = Fixture::new();
+    let view = Viewport::fixed(&geometry()).unwrap();
+    let mut screen = fixture.screen_with(view);
+    let zoomed = Frame {
+        zoom: 3,
+        ..Frame::FIT
+    };
+    assert!(
+        !screen.reframe(view, zoomed),
+        "nothing to show before the book opens"
+    );
+    let (page, placement, frame) = present_framed(&mut screen);
+    assert_eq!((page, frame), (0, zoomed));
+    // 2 x 2 px page fitted to 80 x 80, at 300%: 240 x 240 under an 80 x 96 window.
+    assert_eq!(
+        (
+            placement.virtual_width,
+            placement.virtual_height,
+            placement.width,
+            placement.height
+        ),
+        (240, 240, 80, 96)
+    );
+    assert_eq!(screen.displayed_frame(), Some((zoomed, placement)));
+
+    screen.action(Action::Next).unwrap();
+    assert_eq!(
+        screen.requested_page(),
+        Some(0),
+        "the window moves on the same page"
+    );
+    let (page, placement, _) = present_framed(&mut screen);
+    assert_eq!((page, placement.x, placement.y), (0, 72, 0));
+
+    // Quick taps step from the latest intent, not from what is displayed.
+    screen.action(Action::Next).unwrap();
+    screen.action(Action::Next).unwrap();
+    let (_, placement, _) = present_framed(&mut screen);
+    assert_eq!((placement.x, placement.y), (160, 0));
+    screen.action(Action::Next).unwrap();
+    let (_, placement, _) = present_framed(&mut screen);
+    assert_eq!((placement.x, placement.y), (0, 86), "next row");
+
+    // A jump opens the page at its start; going back from a start shows the previous page's end.
+    assert!(screen.go_to(1, true));
+    let (page, placement, frame) = present_framed(&mut screen);
+    assert_eq!(
+        (page, placement.x, placement.y, frame.pan),
+        (1, 0, 0, Pan::Start)
+    );
+    screen.action(Action::Previous).unwrap();
+    let (page, placement, frame) = present_framed(&mut screen);
+    assert_eq!((page, frame.pan), (0, Pan::End));
+    assert_eq!(
+        (placement.x, placement.y),
+        (placement.max_x(), placement.max_y())
+    );
+    assert_eq!(screen.displayed_page(), Some(0));
+
+    // Back to the whole page: a turn changes page again.
+    assert!(screen.reframe(view, Frame::FIT));
+    let (_, placement, _) = present_framed(&mut screen);
+    assert!(!placement.pans());
+    screen.action(Action::Next).unwrap();
+    assert_eq!(present_framed(&mut screen).0, 1);
+    screen.leave().unwrap();
+    close(&mut screen);
+    screen.shutdown().unwrap();
+
+    // The position saved is the page, whatever the window.
+    let mut reopened = fixture.screen_with(view);
+    let (page, _, _) = present_framed(&mut reopened);
+    assert_eq!(page, 1);
+    reopened.leave().unwrap();
+    close(&mut reopened);
+}
+
+#[test]
+fn reframing_respects_the_modal_barrier_and_suspension() {
+    let fixture = Fixture::new();
+    let view = Viewport::fixed(&geometry()).unwrap();
+    let mut screen = fixture.screen_with(view);
+    present_framed(&mut screen);
+    let rtl = Frame {
+        direction: crate::reader_engine::fixed::ReadingDirection::RightToLeft,
+        zoom: 1,
+        ..Frame::FIT
+    };
+    screen.set_covered(true);
+    assert!(screen.reframe(view.with_inverted_pages(true), rtl));
+    for _ in 0..10 {
+        screen
+            .tick_with(Duration::ZERO, |_, _| panic!("presented under a panel"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    screen.set_covered(false);
+    let (page, placement, frame) = present_framed(&mut screen);
+    assert_eq!((page, frame), (0, rtl));
+    assert_eq!(
+        placement.x,
+        placement.max_x(),
+        "right to left starts at the right"
+    );
+    assert!(screen.view().inverts_pages());
+    screen.suspend();
+    assert!(!screen.reframe(view, Frame::FIT), "paused while suspended");
+    assert_eq!(screen.frame(), rtl);
+    screen.resume();
+    screen.leave().unwrap();
+    close(&mut screen);
 }

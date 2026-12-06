@@ -38,7 +38,8 @@ turns a page into a layout-independent content location and restores it after re
 reopening. See [Reading positions](#reading-positions-experimental) below.
 
 Since then the feature has gained a Books library (D.1), persisted reading positions (C.2), the
-reader screens (C.4, D.2, D.3) and the immersive EPUB reader (FT.4A), all running inside the app
+reader screens (C.4, D.2, D.3), the immersive EPUB reader (FT.4A) and immersive PDF and comic
+reading (FT.4B), all running inside the app
 only in the private developer build (E.2B.2). Out of scope for now: interactive book folders,
 customer packaging, and licence notices in the release payload.
 
@@ -791,9 +792,10 @@ composition. D.2 and D.3 remain the navigation and typography phases.
 
 ### Reader controls and single-finger navigation (D.2)
 
-Since FT.4A this "classic" reader applies to PDF and CBZ only; EPUB books open in the
-[immersive reader](#immersive-epub-reading-ft4a), which keeps the same side-third taps, swipes
-and gesture gates.
+Since FT.4B no book opens in this "classic" screen any more: EPUB books open in the
+[immersive reader](#immersive-epub-reading-ft4a) and PDF and CBZ books in its
+[fixed-layout form](#immersive-pdf-and-comic-reading-ft4b), which keep the same side-third
+taps, swipes and gesture gates. The classic viewport remains for the diagnostic.
 
 The experimental reader retains the existing pen-operated top bar and
 adds finger navigation through the same ReaderScreen actions. The bar is
@@ -906,8 +908,8 @@ unresolved fallbacks stay protected and never overwrite the saved position.
 
 ### Immersive EPUB reading (FT.4A)
 
-FT.4A refines reading EPUB books for comfortable daily use in the private build. PDF and CBZ keep
-the classic D.2 screen unchanged; comic and PDF refinement is a separate step.
+FT.4A refines reading EPUB books for comfortable daily use in the private build. At FT.4A, PDF
+and CBZ kept the classic D.2 screen; FT.4B (below) moved them to the same immersive screen.
 
 #### Design choices
 
@@ -930,8 +932,8 @@ the classic D.2 screen unchanged; comic and PDF refinement is a separate step.
   area exactly. The margin presets are 3, 6, 9 and 12% of the panel width per side.
 - **Partial page turns.** Page turns use a partial GC16 update of the whole panel (only changed
   pixels transition, no full-screen flash). Every eighth presentation, the first page, and the
-  first page after a relayout or wake use a full GC16 refresh to clear ghosting. The classic
-  reader keeps a full refresh on every page.
+  first page after a relayout or wake use a full GC16 refresh to clear ghosting. Fixed layouts
+  use a more conservative policy (FT.4B).
 
 #### Typography and layout
 
@@ -1054,6 +1056,108 @@ Host tests cover:
   boxes in the controls, status line and contents.
 - A relayout of a very long book takes as long as opening it. The settings panel shows "Applying
   settings..." until the new page appears.
+
+### Immersive PDF and comic reading (FT.4B)
+
+FT.4B brings PDF and CBZ books to the immersive screen while keeping fixed-layout rendering
+separate from EPUB reflow. It reuses the FT.4A controls, worker, coordinator, screen and display
+code; there is no second reader. Every FT.4A.1 safeguard applies unchanged: per-rectangle
+display-authority checks and collision handling, requested versus displayed page, presentation
+acknowledgment, the full-screen modal barrier, suspension on sleep and wake, and position
+persistence.
+
+#### Design choices
+
+- **The page may use the whole panel.** A fixed-layout page is centred in the full screen with
+  no margins and no permanent bar. The one-line status ("title or PDF chapter", "page of total ·
+  percent") is drawn only into blank space the page leaves below itself, never over it. Progress
+  is always in the controls. *Alternative:* a reserved status footer, which shrinks every comic
+  page for a line of text.
+- **One framed render, bounded by the screen.** A `Frame` (fit, zoom step, crop, reading
+  direction, window position) travels with each page request. `Book::render_page_framed` scales
+  the page and draws only the visible window into a pixmap of at most the screen
+  (`Device::from_pixmap` with a translated matrix), so zooming never allocates more than one
+  screen. A plain frame (whole page, 100%, no crop) is exactly the earlier whole-page render.
+  *Alternative:* rendering the whole zoomed page and panning over it, which at 300% fit-width
+  needs tens of megabytes per page.
+- **Zoom and pan as reading-order windows.** Zoom steps are 100, 150, 200 and 300% of the fitted
+  size. A page larger than the screen is walked window by window with 10% overlap: along a row
+  in the reading direction, then down. A turn at the last window opens the next page at its
+  start, and a turn back at the first window opens the previous page at its end. FIT WIDTH is
+  the same walk with one column. *Alternative:* free drag panning, which needs continuous
+  partial refreshes that e-ink handles badly, and pinch zoom, which the single-finger gesture
+  tracker does not provide.
+- **Crop by thumbnail.** CROP renders the page once at a 240-pixel thumbnail, finds the rows and
+  columns with at least 1% dark pixels, and frames that area. Crops that would keep less than a
+  fifth of a side, or trim under about 2%, are ignored. The session remembers the crops of the
+  last 16 pages. *Alternative:* MuPDF's bbox device, which reports a scanned page's whole image
+  and so cannot crop scans.
+- **Reading direction.** R TO L (manga) mirrors the page-turn zones, swipes and scrubber, and
+  walks windows from the top right. Pages still advance in document order.
+- **Conservative refreshes.** Every new page uses a full GC16 refresh, because partial updates of
+  image-heavy pages ghost badly. Moving the window on the same page (zoom, pan, fit, crop) is
+  partial, with a full refresh every fourth time.
+
+#### Controls
+
+The controls are those of FT.4A: BOOKS, the title and SETTINGS on top, and chapter and progress,
+the scrubber, CHAPTER < and >, CONTENTS, GO TO and RETURN at the bottom. Contents and chapter
+buttons use the PDF outline, now resolved for PDFs too. Comics have no outline, so those buttons
+are disabled. Fixed layouts add a view row:
+
+| Button | Effect | Remembered |
+|---|---|---|
+| FIT PAGE / FIT WIDTH | whole page, or width filling the screen | yes |
+| `-`, zoom %, `+` | zoom out, back to 100%, zoom in | no (each book opens fitted) |
+| CROP ON / OFF | crop blank margins | yes |
+| L TO R / R TO L | reading direction | yes |
+| INVERT ON / OFF (comics only) | the existing comic inversion | yes, same setting as before |
+
+Changes apply at once, with the controls staying open. The page is requested again under them,
+with acknowledgment and persistence as for any page. Remembered values are saved with the reading
+preferences (new fields default to the previous behaviour, so earlier records load unchanged).
+They are library-wide, not per book. INVERT is the same `invert_comics` setting as in SETTINGS,
+so covers in Books follow it as before.
+
+#### Positions
+
+Reading positions remain whole pages (`FixedPage`). The window position and zoom are not saved:
+a book reopens at its saved page, fitted, at the start of the page. A pan is a new request for
+the same page; it is presented and acknowledged like any page. Its stale renders are discarded
+by request identity, and a pan rendered under a full-screen panel is never presented.
+
+#### Performance and memory
+
+- Each render allocates at most one screen of gray pixels (4.6 MB on the Scribe), whatever the zoom.
+  The described page is capped at 65,536 pixels per side to keep coordinates exact.
+- No page cache: one render at a time, as before. The crop memory is 16 rectangles. A crop costs
+  one thumbnail render per page the first time.
+- No threads, workers or dependencies were added; the documents stay open for the whole session.
+
+#### Tests
+
+Host tests cover:
+- windows matching the same region of a full render at the same scale (fit width, every zoom
+  window, RTL start);
+- the full-screen allocation at the deepest zoom, and plain frames equalling the old render;
+- crop detection, refusals and the bounded crop memory;
+- PDF outlines as contents, and EPUB ignoring framing;
+- the reading-order walk (LTR, RTL, backward, clamping);
+- the screen's walk with latest-intent taps, jumps to a page start, and backward turns to the
+  previous page's end;
+- the modal barrier and suspension during reframes, and that the saved position is the page;
+- mirrored zones, swipes and scrubber, the view row's targets, bounds and painting;
+- the fixed refresh policy;
+- preference scoping and compatibility.
+
+#### Not established
+
+- No physical qualification: refresh quality of the full-refresh policy, tap comfort, render
+  latency at 300% and crop accuracy on real scans were not measured on the device.
+- Framing settings are library-wide; a manga and a western comic need the direction switched.
+- Zoom levels are fixed steps. There is no pinch or drag panning, and no double-page spreads.
+- Crop is per page, so consecutive cropped pages may differ slightly in scale.
+- View-row labels are scaled to fit each button separately, so their sizes differ.
 
 ### Physical baseline and follow-up (E.1 / E.1A)
 

@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub mod app;
 pub mod coordinator;
+pub mod fixed;
 pub mod location;
 pub mod session;
 pub mod typography;
@@ -382,6 +383,205 @@ impl Book {
             pixels,
         })
     }
+
+    /// Renders page `index` framed by `frame` (fixed layouts, FT.4B): scaled by its fit and zoom,
+    /// limited to `content` (a crop, in page coordinates) when given, and cut to a window of at
+    /// most `box_w` x `box_h` pixels at the frame's pan position. Only the window is allocated,
+    /// whatever the zoom. A plain frame renders exactly like [`Book::render_page_gray`].
+    pub fn render_page_framed(
+        &self,
+        index: u32,
+        box_w: u32,
+        box_h: u32,
+        frame: &fixed::Frame,
+        content: Option<Rect>,
+    ) -> Result<(GrayPage, fixed::Placement), ReaderError> {
+        if frame.is_plain() && content.is_none() {
+            let page = self.render_page_gray(index, box_w, box_h)?;
+            let placement = fixed::Placement::whole(page.width, page.height);
+            return Ok((page, placement));
+        }
+        validate_render_box(box_w, box_h)?;
+        let index = i32::try_from(index).map_err(|_| ReaderError("page index too large".into()))?;
+        let page = self.doc.load_page(index)?;
+        let bounds = page.bounds()?;
+        let area = content.map_or(bounds, |crop| crop.intersect(&bounds));
+        let window = frame_window(area, box_w, box_h, frame)?;
+        let mut pixmap = Pixmap::new_with_w_h(
+            &Colorspace::device_gray(),
+            window.placement.width as i32,
+            window.placement.height as i32,
+            false,
+        )?;
+        pixmap.clear_with(255)?;
+        {
+            let device = mupdf::Device::from_pixmap(&pixmap)?;
+            let ctm = Matrix::new(
+                window.scale,
+                0.0,
+                0.0,
+                window.scale,
+                -area.x0 * window.scale - window.placement.x as f32,
+                -area.y0 * window.scale - window.placement.y as f32,
+            );
+            page.run(&device, &ctm)?;
+        }
+        let (width, height) = (window.placement.width, window.placement.height);
+        if pixmap.n() != 1
+            || pixmap.alpha()
+            || pixmap.width() != width
+            || pixmap.height() != height
+            || pixmap.stride() != width as isize
+            || pixmap.samples().len() != width as usize * height as usize
+        {
+            return Err(ReaderError("framed pixmap has unexpected geometry".into()));
+        }
+        Ok((
+            GrayPage {
+                width,
+                height,
+                pixels: pixmap,
+            },
+            window.placement,
+        ))
+    }
+
+    /// The part of page `index` that holds ink, in page coordinates, for cropping blank margins.
+    /// `None` when the page is blank, or when trimming would remove almost nothing or almost
+    /// everything (a crop then would not help or would be a guess). The page is rendered once at
+    /// a thumbnail size ([`CROP_PREVIEW_PIXELS`] on its longer side) to find it.
+    pub fn content_bounds(&self, index: u32) -> Result<Option<Rect>, ReaderError> {
+        let index = i32::try_from(index).map_err(|_| ReaderError("page index too large".into()))?;
+        let page = self.doc.load_page(index)?;
+        let bounds = page.bounds()?;
+        let plan = render_plan(bounds, CROP_PREVIEW_PIXELS, CROP_PREVIEW_PIXELS)?;
+        let pix = page.to_pixmap(
+            &Matrix::new_scale(plan.scale, plan.scale),
+            &Colorspace::device_gray(),
+            false,
+            true,
+        )?;
+        validate_returned_pixmap(
+            &plan,
+            pix.origin(),
+            pix.width(),
+            pix.height(),
+            pix.n(),
+            pix.alpha(),
+            pix.stride(),
+            pix.samples().len(),
+        )?;
+        let Some((x0, y0, x1, y1)) = ink_bounds(pix.samples(), plan.width, plan.height) else {
+            return Ok(None);
+        };
+        let (w, h) = (plan.width, plan.height);
+        let kept_w = x1 - x0;
+        let kept_h = y1 - y0;
+        // Keep at least a fifth of each side, and trim at least ~2% somewhere.
+        if kept_w * 5 < w || kept_h * 5 < h || (kept_w * 50 >= w * 49 && kept_h * 50 >= h * 49) {
+            return Ok(None);
+        }
+        let to_page = |px: u32, origin: i32, start: f32, end: f32| {
+            ((px as i32 + origin) as f32 / plan.scale).clamp(start, end)
+        };
+        Ok(Some(Rect::new(
+            to_page(x0, plan.origin.0, bounds.x0, bounds.x1),
+            to_page(y0, plan.origin.1, bounds.y0, bounds.y1),
+            to_page(x1, plan.origin.0, bounds.x0, bounds.x1),
+            to_page(y1, plan.origin.1, bounds.y0, bounds.y1),
+        )))
+    }
+}
+
+/// Longer side of the thumbnail [`Book::content_bounds`] scans.
+pub const CROP_PREVIEW_PIXELS: u32 = 240;
+/// Gray level below which a thumbnail pixel counts as ink.
+const INK_LEVEL: u8 = 0xD8;
+/// Largest scaled page side a frame may describe (the rendered window stays screen-sized).
+const MAX_FRAMED_DIMENSION: f32 = 65_536.0;
+
+/// The ink bounding box `(x0, y0, x1, y1)` (exclusive ends) of a gray thumbnail, padded by one
+/// pixel. A row or column counts as ink only with at least 1% dark pixels, so scanner speckle
+/// does not defeat the crop.
+fn ink_bounds(samples: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || samples.len() != w * h {
+        return None;
+    }
+    let mut rows = vec![0u32; h];
+    let mut cols = vec![0u32; w];
+    for (y, row) in samples.chunks_exact(w).enumerate() {
+        for (x, &value) in row.iter().enumerate() {
+            if value < INK_LEVEL {
+                rows[y] += 1;
+                cols[x] += 1;
+            }
+        }
+    }
+    let row_min = (width / 100).max(1);
+    let col_min = (height / 100).max(1);
+    let first = |counts: &[u32], min: u32| counts.iter().position(|&n| n >= min);
+    let last = |counts: &[u32], min: u32| counts.iter().rposition(|&n| n >= min);
+    let (y0, y1) = (first(&rows, row_min)?, last(&rows, row_min)?);
+    let (x0, x1) = (first(&cols, col_min)?, last(&cols, col_min)?);
+    Some((
+        (x0 as u32).saturating_sub(1),
+        (y0 as u32).saturating_sub(1),
+        (x1 as u32 + 2).min(width),
+        (y1 as u32 + 2).min(height),
+    ))
+}
+
+/// The scale and window of a framed render.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameWindow {
+    scale: f32,
+    placement: fixed::Placement,
+}
+
+/// Scales `area` (page coordinates) by the frame's fit and zoom for a `box_w` x `box_h` screen
+/// and places a window of at most the box at the frame's pan position.
+fn frame_window(
+    area: Rect,
+    box_w: u32,
+    box_h: u32,
+    frame: &fixed::Frame,
+) -> Result<FrameWindow, ReaderError> {
+    validate_render_box(box_w, box_h)?;
+    let (page_w, page_h) = (area.x1 - area.x0, area.y1 - area.y0);
+    if !(page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0)
+        || ![area.x0, area.y0].into_iter().all(f32::is_finite)
+    {
+        return Err(ReaderError("page has an invalid size".into()));
+    }
+    let fit = match frame.fit {
+        fixed::PageFit::Page => (box_w as f32 / page_w).min(box_h as f32 / page_h),
+        fixed::PageFit::Width => box_w as f32 / page_w,
+    };
+    let mut scale = fit * f32::from(frame.zoom_percent()) / 100.0;
+    // Bound the described page (not the allocation, which is the window) so coordinates stay
+    // exact in f32 and u32.
+    let largest = page_w.max(page_h) * scale;
+    if largest > MAX_FRAMED_DIMENSION {
+        scale *= MAX_FRAMED_DIMENSION / largest;
+    }
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(ReaderError("page has an invalid scale".into()));
+    }
+    let virtual_width = ((page_w * scale).floor() as u32).max(1);
+    let virtual_height = ((page_h * scale).floor() as u32).max(1);
+    let mut placement = fixed::Placement {
+        x: 0,
+        y: 0,
+        width: virtual_width.min(box_w),
+        height: virtual_height.min(box_h),
+        virtual_width,
+        virtual_height,
+    };
+    let (x, y) = placement.resolve(frame.pan, frame.direction);
+    placement.x = x;
+    placement.y = y;
+    Ok(FrameWindow { scale, placement })
 }
 
 /// Collapses whitespace runs and drops control characters; bounded length.
@@ -1032,6 +1232,226 @@ mod tests {
             ("OEBPS/content.opf", package),
             ("OEBPS/page.xhtml", page),
         ])
+    }
+
+    /// A PDF from object bodies (object 1 is the catalog), with a valid xref table.
+    pub(super) fn pdf_from(objects: &[String]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn stream(content: &str) -> String {
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+    }
+
+    /// Four 200 x 400 pt pages: shapes, a corner square, blank, and full ink; an outline names
+    /// the first two.
+    pub(super) fn framed_pdf() -> Vec<u8> {
+        let page = |contents: u32| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Contents {contents} 0 R >>"
+            )
+        };
+        pdf_from(&[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 11 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R 9 0 R] /Count 4 >>".into(),
+            page(4),
+            stream("0 g 10 10 30 380 re f 0.5 g 60 200 120 150 re f 0 g 150 20 40 40 re f"),
+            page(6),
+            stream("0 g 20 20 50 50 re f"),
+            page(8),
+            stream("q Q"),
+            page(10),
+            stream("0 g 0 0 200 400 re f"),
+            "<< /Type /Outlines /First 12 0 R /Last 13 0 R /Count 2 >>".into(),
+            "<< /Title (Part One) /Parent 11 0 R /Next 13 0 R /Dest [3 0 R /Fit] >>".into(),
+            "<< /Title (Part Two) /Parent 11 0 R /Prev 12 0 R /Dest [5 0 R /Fit] >>".into(),
+        ])
+    }
+
+    /// Asserts that `window` equals the `(x, y)` window of `full` (same scale).
+    fn assert_window(window: &GrayPage, full: &GrayPage, x: u32, y: u32) {
+        for row in 0..window.height {
+            let w = &window.pixels()[(row * window.width) as usize..][..window.width as usize];
+            let start = ((y + row) * full.width + x) as usize;
+            let f = &full.pixels()[start..start + window.width as usize];
+            let worst = w.iter().zip(f).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(
+                worst <= 2,
+                "row {row}: window differs from the full render by {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn framed_renders_are_windows_of_the_scaled_page_and_never_exceed_the_box() {
+        use super::fixed::{Frame, PageFit, Pan, Placement, ReadingDirection};
+        let book = Book::open_bytes(&framed_pdf(), "application/pdf").unwrap();
+
+        // A plain frame is exactly the whole-page render.
+        let (plain, placement) = book
+            .render_page_framed(0, 100, 100, &Frame::FIT, None)
+            .unwrap();
+        let gray = book.render_page_gray(0, 100, 100).unwrap();
+        assert_eq!(plain.pixels(), gray.pixels());
+        assert_eq!(placement, Placement::whole(50, 100));
+
+        // Fit width: 200 x 400 pt at 0.5 px/pt is 100 x 200; the window is the box.
+        let width = Frame {
+            fit: PageFit::Width,
+            ..Frame::FIT
+        };
+        let full = book.render_page_gray(0, 100, 200).unwrap();
+        let (top, p) = book.render_page_framed(0, 100, 100, &width, None).unwrap();
+        assert_eq!(
+            (
+                p.x,
+                p.y,
+                p.width,
+                p.height,
+                p.virtual_width,
+                p.virtual_height
+            ),
+            (0, 0, 100, 100, 100, 200)
+        );
+        assert_window(&top, &full, 0, 0);
+        let (bottom, p) = book
+            .render_page_framed(0, 100, 100, &width.at(Pan::End), None)
+            .unwrap();
+        assert_eq!((p.x, p.y), (0, 100));
+        assert_window(&bottom, &full, 0, 100);
+
+        // 300% of the fitted page (0.25 px/pt): 150 x 300, windowed in reading order.
+        let zoomed = Frame {
+            zoom: 3,
+            ..Frame::FIT
+        };
+        let full = book.render_page_gray(0, 150, 300).unwrap();
+        for (direction, pan, origin) in [
+            (ReadingDirection::LeftToRight, Pan::Start, (0, 0)),
+            (ReadingDirection::LeftToRight, Pan::End, (50, 200)),
+            (ReadingDirection::RightToLeft, Pan::Start, (50, 0)),
+            (
+                ReadingDirection::LeftToRight,
+                Pan::At { x: 20, y: 70 },
+                (20, 70),
+            ),
+        ] {
+            let frame = Frame {
+                direction,
+                pan,
+                ..zoomed
+            };
+            let (window, p) = book.render_page_framed(0, 100, 100, &frame, None).unwrap();
+            assert_eq!((p.virtual_width, p.virtual_height), (150, 300));
+            assert_eq!((p.x, p.y), origin, "{direction:?} {pan:?}");
+            assert_eq!((window.width, window.height), (100, 100));
+            assert_window(&window, &full, p.x, p.y);
+        }
+
+        // The largest zoom of a full-screen fit-width frame still allocates one screen.
+        let deepest = Frame {
+            fit: PageFit::Width,
+            zoom: 3,
+            pan: Pan::End,
+            ..Frame::FIT
+        };
+        let (window, p) = book
+            .render_page_framed(0, 1_860, 2_480, &deepest, None)
+            .unwrap();
+        assert_eq!((window.width, window.height), (1_860, 2_480));
+        assert_eq!(window.pixels().len() as u64, MAX_RENDER_BYTES);
+        assert!(p.virtual_width > 1_860 * 2 && p.virtual_height > 2_480 * 4);
+        assert!(book.render_page_framed(0, 0, 100, &width, None).is_err());
+        assert!(book
+            .render_page_framed(0, 2_481, 100, &width, None)
+            .is_err());
+    }
+
+    #[test]
+    fn content_bounds_trim_blank_margins_only_when_it_helps() {
+        let book = Book::open_bytes(&rectangle_pdf(), "application/pdf").unwrap();
+        let crop = book.content_bounds(0).unwrap().expect("margins to trim");
+        // The rectangle spans x 50..150 and (top-down) y 25..75 of a 200 x 100 page.
+        for (got, want) in [
+            (crop.x0, 50.0),
+            (crop.y0, 25.0),
+            (crop.x1, 150.0),
+            (crop.y1, 75.0),
+        ] {
+            assert!((got - want).abs() <= 2.0, "crop {crop:?}");
+        }
+        let (window, p) = book
+            .render_page_framed(
+                0,
+                100,
+                100,
+                &super::fixed::Frame {
+                    crop: true,
+                    ..super::fixed::Frame::FIT
+                },
+                Some(crop),
+            )
+            .unwrap();
+        assert_eq!(
+            (p.virtual_width, p.virtual_height),
+            (window.width, window.height)
+        );
+        assert!(window.width >= 98 && window.height <= 52, "{p:?}");
+        let dark = window.pixels().iter().filter(|v| **v < 0x80).count();
+        assert!(
+            dark * 10 >= window.pixels().len() * 9,
+            "the crop is the content"
+        );
+
+        let framed = Book::open_bytes(&framed_pdf(), "application/pdf").unwrap();
+        assert!(framed.content_bounds(2).unwrap().is_none(), "blank page");
+        assert!(
+            framed.content_bounds(3).unwrap().is_none(),
+            "nothing to trim"
+        );
+        assert!(
+            framed.content_bounds(1).unwrap().is_none(),
+            "a small mark would be enlarged out of proportion: no crop"
+        );
+        assert!(framed.content_bounds(0).unwrap().is_some());
+        assert_eq!(ink_bounds(&[255; 16], 4, 4), None);
+        assert_eq!(ink_bounds(&[0; 3], 4, 4), None);
+    }
+
+    #[test]
+    fn pdf_outlines_become_contents_and_image_archives_have_none() {
+        let book = Book::open_bytes(&framed_pdf(), "application/pdf").unwrap();
+        let contents = book.contents().unwrap();
+        let entries: Vec<_> = contents
+            .iter()
+            .map(|e| (e.title.as_str(), e.depth, e.page))
+            .collect();
+        assert_eq!(entries, [("Part One", 0, 0), ("Part Two", 0, 1)]);
+        let comic = Book::open_bytes(&cbz_fixture(), "cbz").unwrap();
+        assert!(comic.contents().unwrap().is_empty());
     }
 
     pub(super) fn cbz_fixture() -> Vec<u8> {

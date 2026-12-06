@@ -5,6 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::ReaderPaths;
+use crate::reader_engine::fixed::Frame;
+pub use crate::reader_engine::fixed::{PageFit, ReadingDirection};
 use crate::reader_engine::session::PageLayout;
 use crate::reader_engine::typography::TextStyle;
 pub use crate::reader_engine::typography::{FontFamily, LineSpacing, TextAlign};
@@ -132,6 +134,14 @@ pub struct ReadingPreferences {
     /// Keep the book's stylesheets (publisher CSS).
     #[serde(default = "book_styles_default")]
     pub book_styles: bool,
+    /// Fixed-layout (PDF, CBZ) framing (FT.4B). Absent in older records: whole pages, uncropped,
+    /// left to right, as before.
+    #[serde(default)]
+    pub fit: PageFit,
+    #[serde(default)]
+    pub crop: bool,
+    #[serde(default)]
+    pub direction: ReadingDirection,
 }
 
 impl Default for ReadingPreferences {
@@ -144,26 +154,49 @@ impl Default for ReadingPreferences {
             line_spacing: LineSpacing::default(),
             align: TextAlign::default(),
             book_styles: true,
+            fit: PageFit::default(),
+            crop: false,
+            direction: ReadingDirection::default(),
         }
     }
 }
 
 impl ReadingPreferences {
-    /// The preferences that apply to `name`: typography for EPUB, comic inversion for CBZ.
+    /// The preferences that apply to `name`: typography for EPUB; framing for PDF and CBZ, and
+    /// comic inversion for CBZ only.
     pub fn for_book(self, name: &Path) -> Self {
         if has_extension(name, "epub") {
             Self {
                 invert_comics: false,
+                fit: PageFit::default(),
+                crop: false,
+                direction: ReadingDirection::default(),
                 ..self
             }
-        } else if has_extension(name, "cbz") {
+        } else {
             Self {
-                invert_comics: self.invert_comics,
+                invert_comics: self.invert_comics && is_comic(name),
+                fit: self.fit,
+                crop: self.crop,
+                direction: self.direction,
                 ..Self::default()
             }
-        } else {
-            Self::default()
         }
+    }
+
+    /// The frame a fixed-layout book opens with (whole page view, start of the first window).
+    pub fn frame(self) -> Frame {
+        Frame {
+            fit: self.fit,
+            crop: self.crop,
+            direction: self.direction,
+            ..Frame::FIT
+        }
+    }
+
+    /// True for image archives, whose pages comic inversion applies to.
+    pub fn is_comic_book(name: &Path) -> bool {
+        is_comic(name)
     }
 
     /// True when rendered pages of `name` are drawn inverted.
@@ -197,6 +230,10 @@ impl ReadingPreferences {
             style: self.text_style(),
         }
     }
+}
+
+fn is_comic(name: &Path) -> bool {
+    has_extension(name, "cbz")
 }
 
 fn has_extension(name: &Path, wanted: &str) -> bool {

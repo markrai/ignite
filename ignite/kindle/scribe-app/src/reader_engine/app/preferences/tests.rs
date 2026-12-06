@@ -71,6 +71,17 @@ fn explicit_preferences_round_trip_and_reset() {
                 line_spacing: LineSpacing::ALL[margins as usize % 4],
                 align: TextAlign::ALL[(font as usize + margins as usize) % 3],
                 book_styles: margins != Margins::Wide,
+                fit: if (font as usize).is_multiple_of(2) {
+                    PageFit::Page
+                } else {
+                    PageFit::Width
+                },
+                crop: margins == Margins::Narrow,
+                direction: if (margins as usize).is_multiple_of(2) {
+                    ReadingDirection::LeftToRight
+                } else {
+                    ReadingDirection::RightToLeft
+                },
             };
             save(&fixture.paths, value).unwrap();
             assert_eq!(load(&fixture.paths).unwrap(), value);
@@ -232,4 +243,55 @@ fn records_written_before_comic_inversion_still_load() {
     };
     save(&fixture.paths, inverted).unwrap();
     assert_eq!(load(&fixture.paths).unwrap(), inverted);
+}
+
+#[test]
+fn fixed_layout_framing_applies_to_pdf_and_cbz_and_older_records_keep_whole_pages() {
+    let prefs = ReadingPreferences {
+        fit: PageFit::Width,
+        crop: true,
+        direction: ReadingDirection::RightToLeft,
+        invert_comics: true,
+        ..large()
+    };
+    let comic = prefs.for_book(Path::new("manga.cbz"));
+    assert_eq!(
+        (comic.fit, comic.crop, comic.direction, comic.invert_comics),
+        (PageFit::Width, true, ReadingDirection::RightToLeft, true)
+    );
+    assert_eq!(comic.font, FontSize::default(), "typography is EPUB only");
+    let pdf = prefs.for_book(Path::new("paper.PDF"));
+    assert_eq!(
+        (pdf.fit, pdf.crop, pdf.invert_comics),
+        (PageFit::Width, true, false)
+    );
+    let epub = prefs.for_book(Path::new("novel.epub"));
+    assert_eq!(
+        (epub.fit, epub.crop, epub.direction),
+        (PageFit::Page, false, ReadingDirection::LeftToRight)
+    );
+    let frame = comic.frame();
+    assert_eq!(
+        (frame.fit, frame.crop, frame.direction, frame.zoom),
+        (PageFit::Width, true, ReadingDirection::RightToLeft, 0),
+        "zoom always starts at the fitted size"
+    );
+    assert!(ReadingPreferences::default().frame().is_plain());
+    assert!(ReadingPreferences::is_comic_book(Path::new("A.Cbz")));
+    assert!(!ReadingPreferences::is_comic_book(Path::new("a.pdf")));
+
+    let fixture = Fixture::new();
+    let path = fixture.paths.preferences_path().unwrap();
+    fs::write(
+        &path,
+        br#"{"version":1,"preferences":{"font":"large","margins":"wide","invert_comics":true}}"#,
+    )
+    .unwrap();
+    let loaded = load(&fixture.paths).unwrap();
+    assert_eq!(
+        (loaded.fit, loaded.crop, loaded.direction),
+        (PageFit::Page, false, ReadingDirection::LeftToRight)
+    );
+    save(&fixture.paths, prefs).unwrap();
+    assert_eq!(load(&fixture.paths).unwrap(), prefs);
 }

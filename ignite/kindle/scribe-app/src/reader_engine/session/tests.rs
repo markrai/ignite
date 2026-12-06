@@ -1,10 +1,13 @@
 use std::fs;
 
 use super::*;
+use crate::reader_engine::fixed::{Frame, PageFit, Pan};
 use crate::reader_engine::location::{
     ContentLocation, Restore, StaleReason, TextAnchor, Unresolved,
 };
-use crate::reader_engine::tests::{cbz_fixture, rectangle_pdf, stored_zip, TempDocumentDir};
+use crate::reader_engine::tests::{
+    cbz_fixture, framed_pdf, rectangle_pdf, stored_zip, TempDocumentDir,
+};
 use crate::reader_engine::typography::TextStyle;
 
 const NARROW: PageLayout = PageLayout {
@@ -612,4 +615,75 @@ fn styles_change_layout_but_not_the_content_units() {
         Restore::Exact { .. }
     ));
     assert!(!session.contents().is_empty());
+}
+
+#[test]
+fn framed_renders_report_placement_and_keep_the_crop_cache_bounded() {
+    let fixture = Fixture::new("framed.pdf", &framed_pdf());
+    let mut session = fixture.open(NARROW);
+    assert_eq!(
+        session
+            .contents()
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Part One", "Part Two"],
+        "PDF outlines are offered as contents"
+    );
+    let width = Frame {
+        fit: PageFit::Width,
+        pan: Pan::End,
+        ..Frame::FIT
+    };
+    let rendered = session.render_selected_framed(100, 100, &width).unwrap();
+    assert_eq!(
+        (rendered.placement.y, rendered.placement.virtual_height),
+        (100, 200)
+    );
+    session.acknowledge_displayed(rendered.token).unwrap();
+    assert_eq!(session.displayed_page(), Some(0));
+
+    // Cropping many pages remembers at most CROP_CACHE_PAGES of them.
+    let pages: Vec<(String, Vec<u8>)> = (0..CROP_CACHE_PAGES + 4)
+        .map(|i| {
+            (
+                format!("{i:03}.pgm"),
+                b"P5\n2 2\n255\n\x00\xff\xff\xff".to_vec(),
+            )
+        })
+        .collect();
+    let entries: Vec<(&str, &[u8])> = pages
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let comic = Fixture::new("comic.cbz", &stored_zip(&entries));
+    let mut session = comic.open(NARROW);
+    let crop = Frame {
+        crop: true,
+        ..Frame::FIT
+    };
+    for page in 0..CROP_CACHE_PAGES as u32 + 4 {
+        session.navigate_to(page).unwrap();
+        session.render_selected_framed(80, 80, &crop).unwrap();
+        assert!(session.crops.len() <= CROP_CACHE_PAGES);
+    }
+    assert_eq!(session.crops.len(), CROP_CACHE_PAGES);
+    assert_eq!(session.crops.first().map(|(page, _)| *page), Some(4));
+}
+
+#[test]
+fn reflowable_pages_ignore_fixed_framing() {
+    let fixture = Fixture::new("book.epub", &epub_fixture(""));
+    let mut session = fixture.open(NARROW);
+    let zoomed = Frame {
+        fit: PageFit::Width,
+        zoom: 3,
+        crop: true,
+        ..Frame::FIT
+    };
+    let plain = session.render_selected(260, 360).unwrap();
+    let framed = session.render_selected_framed(260, 360, &zoomed).unwrap();
+    assert_eq!(plain.image.pixels(), framed.image.pixels());
+    assert!(!framed.placement.pans());
+    assert!(session.crops.is_empty());
 }

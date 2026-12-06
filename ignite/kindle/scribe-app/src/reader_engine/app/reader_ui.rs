@@ -1,4 +1,4 @@
-//! Controls of the immersive EPUB reader (FT.4A).
+//! Controls of the immersive reader: EPUB (FT.4A), PDF and CBZ (FT.4B).
 //!
 //! Reading is distraction-free: the page fills the screen above a one-line status. A tap (finger
 //! or pen) in the left or right third turns the page, as before; a tap in the middle third opens
@@ -7,7 +7,11 @@
 //! - top: BOOKS (close the book), the title, SETTINGS (the shared reading settings);
 //! - bottom: chapter and progress, a scrubber (tap to jump to that point of the book), previous
 //!   and next chapter, CONTENTS (table of contents), GO TO (page number), and RETURN TO PAGE n
-//!   after a jump.
+//!   after a jump;
+//! - fixed layouts (PDF, CBZ) add a view row: FIT PAGE / FIT WIDTH, zoom out, the zoom level (tap
+//!   to reset), zoom in, CROP, the reading direction and, for comics, INVERT.
+//!
+//! With right-to-left reading (manga) the page-turn zones, swipes and the scrubber are mirrored.
 //!
 //! Tapping the page outside the controls closes them. Everything here is pure state, hit testing
 //! and painting; the reader loop owns the framebuffer, display authority and refreshes.
@@ -18,6 +22,7 @@ use super::display::Action;
 use super::gesture::Gesture;
 use super::preferences::ReadingPreferences;
 use super::settings::{SettingsAction, SettingsOutcome, SettingsPanel};
+use crate::reader_engine::fixed::{Frame, PageFit, Pan, ReadingDirection};
 use crate::reader_engine::ContentsEntry;
 use crate::ui_gfx::{
     fit_text, scale_to_fit, text_width, Canvas, Rect, UiPoint, BLACK, GLYPH_H, GRAY, WHITE,
@@ -31,6 +36,96 @@ pub struct ReadingStatus<'a> {
     pub title: &'a str,
     pub contents: &'a [ContentsEntry],
     pub return_to: Option<u32>,
+    /// Fixed layouts only: how pages are framed and drawn.
+    pub view: Option<ViewStatus>,
+}
+
+/// The fixed-layout view the controls show and change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewStatus {
+    /// The requested frame (its pan is irrelevant here).
+    pub frame: Frame,
+    /// Comic inversion, for image archives only (`None` hides the control).
+    pub invert: Option<bool>,
+}
+
+/// A change to the fixed-layout view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewAction {
+    Fit,
+    ZoomOut,
+    ZoomReset,
+    ZoomIn,
+    Crop,
+    Direction,
+    Invert,
+}
+
+impl ViewStatus {
+    fn actions(self) -> &'static [ViewAction] {
+        use ViewAction::*;
+        if self.invert.is_some() {
+            &[Fit, ZoomOut, ZoomReset, ZoomIn, Crop, Direction, Invert]
+        } else {
+            &[Fit, ZoomOut, ZoomReset, ZoomIn, Crop, Direction]
+        }
+    }
+
+    fn label(self, action: ViewAction) -> (String, bool) {
+        let frame = self.frame;
+        match action {
+            ViewAction::Fit => (frame.fit.label().into(), true),
+            ViewAction::ZoomOut => ("-".into(), frame.can_zoom_out()),
+            ViewAction::ZoomReset => (format!("{}%", frame.zoom_percent()), frame.can_zoom_out()),
+            ViewAction::ZoomIn => ("+".into(), frame.can_zoom_in()),
+            ViewAction::Crop => (if frame.crop { "CROP ON" } else { "CROP OFF" }.into(), true),
+            ViewAction::Direction => (frame.direction.label().into(), true),
+            ViewAction::Invert => (
+                if self.invert == Some(true) {
+                    "INVERT ON"
+                } else {
+                    "INVERT OFF"
+                }
+                .into(),
+                true,
+            ),
+        }
+    }
+
+    /// The view after `action`, or `None` when it changes nothing (a zoom bound).
+    pub fn apply(self, action: ViewAction) -> Option<Self> {
+        let mut next = self;
+        let frame = &mut next.frame;
+        match action {
+            ViewAction::Fit => {
+                frame.fit = match frame.fit {
+                    PageFit::Page => PageFit::Width,
+                    PageFit::Width => PageFit::Page,
+                }
+            }
+            ViewAction::ZoomOut if frame.can_zoom_out() => frame.zoom -= 1,
+            ViewAction::ZoomReset if frame.can_zoom_out() => frame.zoom = 0,
+            ViewAction::ZoomIn if frame.can_zoom_in() => frame.zoom += 1,
+            ViewAction::ZoomOut | ViewAction::ZoomReset | ViewAction::ZoomIn => return None,
+            ViewAction::Crop => frame.crop = !frame.crop,
+            ViewAction::Direction => {
+                frame.direction = match frame.direction {
+                    ReadingDirection::LeftToRight => ReadingDirection::RightToLeft,
+                    ReadingDirection::RightToLeft => ReadingDirection::LeftToRight,
+                }
+            }
+            ViewAction::Invert => next.invert = Some(!next.invert?),
+        }
+        frame.pan = Pan::Start;
+        Some(next)
+    }
+}
+
+impl ReadingStatus<'_> {
+    /// True when pages read right to left (manga): page-turn zones and the scrubber mirror.
+    pub fn rtl(&self) -> bool {
+        self.view.is_some_and(|view| view.frame.direction.is_rtl())
+    }
 }
 
 impl ReadingStatus<'_> {
@@ -147,6 +242,8 @@ pub enum Target {
     GoConfirm,
     /// Reading settings.
     Setting(SettingsAction),
+    /// Fixed-layout view row.
+    View(ViewAction),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +261,8 @@ pub enum UiEvent {
     Close,
     /// Persist and apply these preferences (the settings panel closed).
     Apply(ReadingPreferences),
+    /// Change the fixed-layout view (the controls stay open).
+    View(ViewStatus),
 }
 
 enum Panel {
@@ -213,18 +312,19 @@ impl Metrics {
         Rect::new(0, 0, self.width, self.margin + self.bar + self.margin / 2)
     }
 
-    fn bottom_rows(&self, return_row: bool) -> u32 {
-        3 + u32::from(return_row)
+    fn bottom_rows(&self, band: Band) -> u32 {
+        3 + u32::from(band.view) + u32::from(band.ret)
     }
 
-    fn bottom_band(&self, return_row: bool) -> Rect {
-        let h = self.margin / 2 + self.bar * self.bottom_rows(return_row) + self.margin;
+    fn bottom_band(&self, band: Band) -> Rect {
+        let h = self.margin / 2 + self.bar * self.bottom_rows(band) + self.margin;
         Rect::new(0, self.height - h, self.width, h)
     }
 
-    /// Row `index` of the bottom band (0 = status, 1 = scrubber, 2 = buttons, 3 = return).
-    fn bottom_row(&self, return_row: bool, index: u32) -> Rect {
-        let band = self.bottom_band(return_row);
+    /// Row `index` of the bottom band (0 = status, 1 = scrubber, 2 = buttons, then the view row
+    /// for fixed layouts and the return row after a jump; see [`Band`]).
+    fn bottom_row(&self, band: Band, index: u32) -> Rect {
+        let band = self.bottom_band(band);
         Rect::new(
             self.margin,
             band.y + self.margin / 2 + index * self.bar,
@@ -234,8 +334,17 @@ impl Metrics {
     }
 
     fn quarter(&self, row: Rect, index: u32) -> Rect {
-        let q = row.w / 4;
-        let w = if index == 3 { row.w - 3 * q } else { q };
+        self.slot(row, index, 4)
+    }
+
+    /// Slot `index` of `count` equal slots across `row` (the last takes the remainder).
+    fn slot(&self, row: Rect, index: u32, count: u32) -> Rect {
+        let q = row.w / count.max(1);
+        let w = if index + 1 == count {
+            row.w - (count - 1) * q
+        } else {
+            q
+        };
         Rect::new(row.x + index * q, row.y, w, row.h)
     }
 
@@ -288,6 +397,30 @@ impl Metrics {
         let w = body.w / 3;
         let (row, col) = (index / 3, index % 3);
         Rect::new(body.x + col * w, top + row * h, w, h)
+    }
+}
+
+/// Which optional rows the controls' bottom band has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Band {
+    /// The fixed-layout view row (row 3).
+    view: bool,
+    /// RETURN TO PAGE n (the last row).
+    ret: bool,
+}
+
+impl Band {
+    fn of(status: &ReadingStatus<'_>) -> Self {
+        Self {
+            view: status.view.is_some(),
+            ret: status.return_to.is_some(),
+        }
+    }
+
+    const VIEW_ROW: u32 = 3;
+
+    fn return_row(self) -> u32 {
+        3 + u32::from(self.view)
     }
 }
 
@@ -356,15 +489,22 @@ impl ReaderUi {
             return None;
         }
         match &self.panel {
-            None => Some(if p.x < m.width / 3 {
-                Target::TurnPrevious
-            } else if p.x >= m.width - m.width / 3 {
-                Target::TurnNext
-            } else {
-                Target::ShowControls
-            }),
+            None => {
+                let (left, right) = if status.rtl() {
+                    (Target::TurnNext, Target::TurnPrevious)
+                } else {
+                    (Target::TurnPrevious, Target::TurnNext)
+                };
+                Some(if p.x < m.width / 3 {
+                    left
+                } else if p.x >= m.width - m.width / 3 {
+                    right
+                } else {
+                    Target::ShowControls
+                })
+            }
             Some(Panel::Controls) => {
-                let ret = status.return_to.is_some();
+                let ret = Band::of(status);
                 let candidates = [
                     (m.third(0), Target::Books),
                     (m.third(2), Target::Settings),
@@ -377,7 +517,17 @@ impl ReaderUi {
                 if let Some((_, target)) = candidates.iter().find(|(r, _)| r.contains(p.x, p.y)) {
                     return Some(*target);
                 }
-                if ret && m.bottom_row(ret, 3).contains(p.x, p.y) {
+                if let Some(view) = status.view {
+                    let row = m.bottom_row(ret, Band::VIEW_ROW);
+                    let actions = view.actions();
+                    let count = actions.len() as u32;
+                    if let Some(index) =
+                        (0..count).find(|index| m.slot(row, *index, count).contains(p.x, p.y))
+                    {
+                        return Some(Target::View(actions[index as usize]));
+                    }
+                }
+                if ret.ret && m.bottom_row(ret, ret.return_row()).contains(p.x, p.y) {
                     return Some(Target::Return);
                 }
                 if m.top_band().contains(p.x, p.y) || m.bottom_band(ret).contains(p.x, p.y) {
@@ -416,13 +566,16 @@ impl ReaderUi {
         }
     }
 
-    /// The page a scrubber tap at `x` selects.
-    fn scrub_page(&self, x: u32, total: u32) -> u32 {
+    /// The page a scrubber tap at `x` selects (mirrored for right-to-left reading).
+    fn scrub_page(&self, x: u32, total: u32, rtl: bool) -> u32 {
         let m = &self.metrics;
         if total <= 1 {
             return 0;
         }
-        let offset = x.saturating_sub(m.margin).min(m.inner());
+        let mut offset = x.saturating_sub(m.margin).min(m.inner());
+        if rtl {
+            offset = m.inner() - offset;
+        }
         let page = u64::from(offset) * u64::from(total - 1) + u64::from(m.inner() / 2);
         (page / u64::from(m.inner().max(1))) as u32
     }
@@ -439,7 +592,7 @@ impl ReaderUi {
                 UiEvent::Leave
             }
             Target::Settings => self.open(Panel::Settings(SettingsPanel::new(self.preferences))),
-            Target::Scrub => self.jump(self.scrub_page(at.x, status.total)),
+            Target::Scrub => self.jump(self.scrub_page(at.x, status.total, status.rtl())),
             Target::PreviousChapter => match status.previous_chapter() {
                 Some(page) => self.jump(page),
                 None => UiEvent::None,
@@ -509,6 +662,10 @@ impl ReaderUi {
                 Some(page) => self.jump(page),
                 None => UiEvent::None,
             },
+            Target::View(action) => match status.view.and_then(|view| view.apply(action)) {
+                Some(view) => UiEvent::View(view),
+                None => UiEvent::None,
+            },
             Target::Setting(action) => {
                 let Some(Panel::Settings(panel)) = self.panel.as_mut() else {
                     return UiEvent::None;
@@ -548,7 +705,9 @@ impl ReaderUi {
                 if start.x < edge || start.x >= m.width - edge {
                     return None;
                 }
-                let forward = end.x < start.x;
+                // A leftward swipe moves forward, except right to left (manga), where it is
+                // mirrored like the tap zones.
+                let forward = (end.x < start.x) != status.rtl();
                 match &self.panel {
                     None => Some((
                         if forward {
@@ -610,8 +769,7 @@ impl ReaderUi {
             None => Ok(Vec::new()),
             Some(Panel::Controls) => {
                 self.paint_controls(canvas, status);
-                let ret = status.return_to.is_some();
-                Ok(vec![m.top_band(), m.bottom_band(ret)])
+                Ok(vec![m.top_band(), m.bottom_band(Band::of(status))])
             }
             Some(Panel::Settings(panel)) => {
                 panel.paint(canvas, &self.geo)?;
@@ -659,7 +817,7 @@ impl ReaderUi {
 
     fn paint_controls(&self, canvas: &mut Canvas<'_>, status: &ReadingStatus<'_>) {
         let m = &self.metrics;
-        let ret = status.return_to.is_some();
+        let ret = Band::of(status);
         let small = m.unit.saturating_sub(3).max(1);
 
         let top = m.top_band();
@@ -708,18 +866,27 @@ impl ReaderUi {
         let mid = scrub.y + scrub.h / 2;
         canvas.fill(Rect::new(scrub.x, mid - 2, scrub.w, 4), BLACK);
         let total = status.total.max(1);
+        // Offsets along the scrubber run right to left for right-to-left reading.
+        let along = |offset: u32| {
+            if status.rtl() {
+                scrub.w - 1 - offset.min(scrub.w - 1)
+            } else {
+                offset
+            }
+        };
         for start in status.starts() {
-            let x = scrub.x + (u64::from(start) * u64::from(scrub.w) / u64::from(total)) as u32;
+            let x =
+                scrub.x + along((u64::from(start) * u64::from(scrub.w) / u64::from(total)) as u32);
             canvas.fill(
                 Rect::new(x.min(scrub.right() - 3), mid - scrub.h / 8, 3, scrub.h / 4),
                 BLACK,
             );
         }
-        let read = if total <= 1 {
+        let read = along(if total <= 1 {
             0
         } else {
             (u64::from(status.page) * u64::from(scrub.w - 1) / u64::from(total - 1)) as u32
-        };
+        });
         let knob = (scrub.h / 3).max(6);
         let kx = (scrub.x + read)
             .saturating_sub(knob / 2)
@@ -738,9 +905,18 @@ impl ReaderUi {
         );
         self.button(canvas, m.quarter(buttons, 2), "GO TO", true);
         self.button(canvas, m.quarter(buttons, 3), "CHAPTER >", next);
+        if let Some(view) = status.view {
+            let row = m.bottom_row(ret, Band::VIEW_ROW);
+            let actions = view.actions();
+            let count = actions.len() as u32;
+            for (index, action) in actions.iter().enumerate() {
+                let (label, enabled) = view.label(*action);
+                self.button(canvas, m.slot(row, index as u32, count), &label, enabled);
+            }
+        }
         if let Some(page) = status.return_to {
             let label = format!("RETURN TO PAGE {}", page + 1);
-            self.button(canvas, m.bottom_row(ret, 3), &label, true);
+            self.button(canvas, m.bottom_row(ret, ret.return_row()), &label, true);
         }
     }
 
