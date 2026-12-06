@@ -3,7 +3,7 @@ use crate::display_events::{ReaderDisplaySource, ReaderObservation};
 use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
 use crate::reader_engine::app::gesture::{Gesture, Tracker};
 use crate::reader_engine::app::library::{
-    preview::Worker as PreviewWorker, BookList, LibraryAction,
+    activity, preview::Worker as PreviewWorker, BookList, LibraryAction, Redraw,
 };
 use crate::reader_engine::app::preferences::{self, ReadingPreferences};
 use crate::reader_engine::app::reader_ui::{ReaderUi, ReadingStatus, Target, UiEvent, ViewStatus};
@@ -670,6 +670,7 @@ pub(super) fn run(
             RefreshPolicy::fixed()
         },
     };
+    let activity_paths = launch.paths.clone();
     let mut mode = ReaderMode::start(launch.paths, SavePolicy::default())
         .map_err(|error| error.to_string())?;
     mode.enter(&launch.book, layout)
@@ -958,7 +959,31 @@ pub(super) fn run(
                 && finger.idle_for_repaint(devices.touch),
         ));
     }
+    let record = screen.reading_record();
     screen.shutdown()?;
+    if let Some(record) = record {
+        // FT.4C: the library's reading activity. Advisory: the position store already holds
+        // the position, so a failure here is only logged.
+        let read_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |age| age.as_secs());
+        let progress = record
+            .progress
+            .map(|(page, total)| activity::Progress { page, total });
+        match activity::record(
+            &activity_paths,
+            record.identity,
+            &launch.book,
+            progress,
+            read_at,
+        ) {
+            Ok(()) => println!(
+                "reading_activity_recorded progress={:?}",
+                progress.map(|p| p.percent())
+            ),
+            Err(error) => eprintln!("reading_activity_record_failed detail={error}"),
+        }
+    }
     if let Some(error) = failure {
         return Err(error);
     }
@@ -1046,8 +1071,12 @@ pub(super) fn run_library(
     let mut previews = PreviewWorker::start(paths.clone()).ok();
     let mut preview_dirty = false;
     let mut last_paint = Instant::now();
+    let mut last_activity = Instant::now();
     let mut pending = None;
     let mut painted = None;
+    // A repaint the list asked for while the current paint is still valid (FT.4C: typing,
+    // filters and covers use a partial update; page and mode changes a full one).
+    let mut redraw = Redraw::None;
     let mut ready = false;
     let mut down = None;
     loop {
@@ -1081,6 +1110,13 @@ pub(super) fn run_library(
                         let Some(book) = list.book(index) else {
                             continue;
                         };
+                        if !list.available(index, paths) {
+                            // Removed or replaced since the list was read: say so, never open.
+                            list.refresh(paths);
+                            list.report("That book is no longer in the Books folder.".into());
+                            redraw = Redraw::Full;
+                            continue;
+                        }
                         let launch = Launch::for_book(
                             paths.clone(),
                             book.name.clone(),
@@ -1124,7 +1160,12 @@ pub(super) fn run_library(
             && devices.input.tool_in_proximity() == Some(false)
             && finger.idle_for_repaint(devices.touch)
             && last_paint.elapsed() >= Duration::from_millis(750);
-        if painted != Some(current) || refresh_previews {
+        if refresh_previews && redraw == Redraw::None {
+            redraw = Redraw::Partial;
+        }
+        let full = painted != Some(current) || redraw == Redraw::Full;
+        if full || redraw != Redraw::None {
+            redraw = Redraw::None;
             ready = false;
             down = None;
             painted = None;
@@ -1137,7 +1178,11 @@ pub(super) fn run_library(
                         .reader_observation_for(devices.authority_source),
                     devices.stop.load(Ordering::SeqCst),
                 ) {
-                    let (_, collision) = transport.refresh_full()?;
+                    let (_, collision) = if full {
+                        transport.refresh_full()?
+                    } else {
+                        transport.refresh_partial_screen()?
+                    };
                     finger.reset(devices.touch);
                     if devices.retains_authority(current) {
                         if collision != 0 {
@@ -1205,10 +1250,10 @@ pub(super) fn run_library(
                 }
                 Some(action) => {
                     pending = None;
-                    list.navigate(action, paths);
-                    preview_dirty = false;
-                    painted = None;
-                    ready = false;
+                    redraw = list.navigate(action, paths);
+                    if redraw != Redraw::None {
+                        preview_dirty = false;
+                    }
                     finger.reset(devices.touch);
                 }
                 None => {}
@@ -1224,7 +1269,21 @@ pub(super) fn run_library(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(2));
+        let busy = selected.is_some()
+            || pending.is_some()
+            || down.is_some()
+            || redraw != Redraw::None
+            || preview_dirty
+            || previews.as_ref().is_some_and(|worker| worker.busy());
+        if busy {
+            last_activity = Instant::now();
+        }
+        thread::sleep(poll_interval(
+            last_activity.elapsed(),
+            devices.input.backlog() == 0
+                && devices.input.tool_in_proximity() != Some(true)
+                && finger.idle_for_repaint(devices.touch),
+        ));
     }
 }
 

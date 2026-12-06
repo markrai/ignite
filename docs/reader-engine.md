@@ -790,6 +790,10 @@ cache validation and replacement, symlink refusal, worker admission and
 failure isolation, stale generation handling, and grayscale thumbnail
 composition. D.2 and D.3 remain the navigation and typography phases.
 
+FT.4C (below) replaced parts of this section: requests are matched by generation and file name
+only (no index), up to 18 previews stay in memory, and the cache has 512 slots of 16-level
+thumbnails.
+
 ### Reader controls and single-finger navigation (D.2)
 
 Since FT.4B no book opens in this "classic" screen any more: EPUB books open in the
@@ -1158,6 +1162,127 @@ Host tests cover:
 - Zoom levels are fixed steps. There is no pinch or drag panning, and no double-page spreads.
 - Crop is per page, so consecutive cropped pages may differ slightly in scale.
 - View-row labels are scaled to fit each button separately, so their sizes differ.
+
+### Books library refinement (FT.4C)
+
+FT.4C makes the Books library usable for a collection of hundreds of books. It reuses D.1's
+discovery, the D.1B preview worker and cache, the D.3 settings panel and the Home screen's search
+keyboard. The EPUB, PDF and CBZ readers are unchanged apart from reporting a finished session.
+
+#### What the library shows
+
+- **Top bar:** NOTEBOOKS (back to Home), SEARCH (or the applied search in quotes), SETTINGS.
+- **Filter row:** ALL, EPUB, PDF, CBZ; the sort order (tap to cycle TITLE, READ, ADDED);
+  REFRESH, or CLEAR while a search is applied.
+- **CONTINUE READING:** a card for the most recently read book in the folder, with its cover,
+  title, author and progress. It is hidden while searching and when there is no history.
+- **Books:** five rows with the card, six without. Each shows the cover, the title, the author
+  and format, and a progress bar with a percentage when progress is known.
+- **Pager:** PREV, "page/pages · N BOOKS", NEXT. Swipes also page.
+- **States:**
+  - an empty folder says where books go;
+  - a search or filter with no results says so;
+  - a book that vanished since the list was read is refused with "That book is no longer in the
+    Books folder." and the list is refreshed;
+  - a book whose preview failed shows UNREADABLE on its placeholder;
+  - a book whose preview succeeded without a cover shows NO COVER.
+
+#### Design decisions
+
+- **Reading activity is a separate, advisory record.**
+  - What it is: `reading-activity-v1.json` in the reader root
+    (`library/activity.rs`). Each entry holds the book's content identity (SHA-256 and length,
+    the position store's key), the file stamp that identity was computed for, the last file
+    name, the time it was read, and optional progress.
+  - How the library uses it: it matches files by stamp, so entering the library only `stat`s
+    files. Nothing is opened, hashed or rendered.
+  - When it is written: once, after a clean close, best-effort. The position store and its
+    anchors are untouched.
+  - Limits: at most 512 books (least recently read dropped) and 256 KB, written atomically.
+    Symlinks are refused.
+  - *Alternative:* hashing every book on entry to look up the position store. That is too slow
+    for hundreds of books, and the position store holds anchors, not percentages.
+- **Progress is never invented.**
+  - What is recorded: the page the reader saved, out of the page total under the layout the
+    book was read in. For EPUB that is what the reader's own status line showed. It is never
+    recomputed for another layout.
+  - When nothing new is recorded:
+    - the close did not confirm a durable save;
+    - the position was a protected fallback;
+    - no page was shown.
+
+    In those cases the earlier value stands, or there is none.
+  - When nothing is shown: a file whose stamp changed (rewritten, or renamed where the file
+    system updates the change time) shows no progress until it is opened again. Opening it
+    restores its position through the content-keyed store, as before.
+- **Identity is content, not file name.** A renamed book keeps one entry, which moves to the new
+  stamp when it is next read. File names are only for display.
+- **Sorting uses metadata every book has.**
+  - TITLE: the file name, case-insensitive, with numbers in natural order (Vol 2 before Vol 10).
+    Embedded titles arrive lazily, so ordering by them would reshuffle the list while browsing.
+  - READ: the activity record; unread books follow by title.
+  - ADDED: the file's status-change time, which reflects when it arrived on the device.
+- **Search.**
+  - Matching: the query matches the file name and any known embedded title or author, all
+    terms, case-insensitive.
+  - How titles become known: while searching, the preview worker also answers "text-only"
+    requests from the preview cache, reading our cache records and never a book. So titles of
+    books previewed before become searchable; never-previewed books match by file name.
+  - Input: the Home search keyboard (`TitleEditor`, `KeyboardLayout::docked`) is reused.
+    Results update as you type, DONE keeps the search, CANCEL clears it.
+- **Previews are keyed by file name.**
+  - Matching: results carry the generation and the file name, not a list position. A result
+    that arrives after sorting, filtering or paging lands on the same book, and a refresh
+    rejects anything in flight.
+  - Memory: at most 18 previews (the least recently used off-screen one goes first), plus the
+    text of books seen this session.
+  - Failures: a failed preview is remembered and not retried until REFRESH.
+- **The preview cache holds the whole library.**
+  - Size: one slot per book the library can admit (512, by a 16-bit path hash). Thumbnails are
+    stored at the panel's 16 gray levels, one hex digit per pixel, about 36 KB per book
+    instead of about 130 KB.
+  - Compatibility: the schema moved to 2, so older records are ignored and overwritten in place
+    (slots 0 to 63 keep their names).
+  - Why: with 64 single-record slots a large library rendered most covers again on every visit.
+- **Non-ASCII titles.**
+  - Text the 5x7 bitmap font can show uses it, consistent with the rest of Ignite.
+  - Other text uses the Source Sans 3 face already embedded for notebook text, rasterised by
+    `fontdue` (`app/label.rs`). That covers Latin, Greek and Cyrillic; CJK and other scripts
+    still show replacement marks.
+  - No font file or dependency was added; the face is parsed once, on first use.
+- **Quieter refreshes and idle loop.**
+  - Refreshes: page and mode changes use a full refresh. Typing, filter and sort changes, and
+    arriving covers use a partial one.
+  - Polling: the library loop uses the reader's adaptive polling (2 ms while active, 12 ms after
+    a quiet second) instead of a constant 2 ms.
+  - No new thread: the preview worker is the D.1B worker, alive only while Books is open.
+
+#### Tests
+
+Host tests cover:
+- activity records: round trip by stamp, identity across renames, progress kept when not
+  re-saved, the size bound, corrupt and oversized files, and symlink refusal;
+- the screen's reading record after a clean close, and none before a page is confirmed;
+- format filters, every sort order, natural order, the CONTINUE READING card and progress
+  from activity, and progress disappearing for a rewritten file;
+- search through the docked keyboard, DONE and CANCEL, CLEAR, and titles learned from cached
+  text;
+- previews attached by name across sorting and paging, rejection after refresh, bounded memory,
+  and unreadable books not retried;
+- vanished books, the empty-folder state, thumbnail scaling and inversion;
+- cache encoding at 16 levels, text-only lookups that never open books, and slot capacity;
+- non-ASCII titles drawn inside their box, and ellipsis fitting.
+
+#### Not established
+
+- No physical qualification: library entry time with hundreds of books, preview cache behaviour
+  on the Kindle file system, refresh quality and the TTF titles were not measured on the device.
+- The device clock orders READ; a wrong clock orders recent books wrongly but changes no
+  progress.
+- Duplicate copies of the same content share one activity entry, so only the copy read most
+  recently shows progress.
+- Search covers embedded titles only for books previewed before; others match by file name.
+- CJK and other scripts outside Source Sans 3 still show replacement marks.
 
 ### Physical baseline and follow-up (E.1 / E.1A)
 

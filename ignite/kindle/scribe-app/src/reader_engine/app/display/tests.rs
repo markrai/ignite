@@ -1050,3 +1050,36 @@ fn reframing_respects_the_modal_barrier_and_suspension() {
     screen.leave().unwrap();
     close(&mut screen);
 }
+
+#[test]
+fn a_clean_close_reports_the_saved_page_for_the_library() {
+    let fixture = Fixture::new();
+    // Identities are offered for reuse only once the file's stamp has settled.
+    std::thread::sleep(Duration::from_millis(3_200));
+    let mut screen = fixture.screen();
+    first_page(&mut screen);
+    screen.action(Action::Next).unwrap();
+    assert_eq!(present_next(&mut screen), 1);
+    assert_eq!(
+        screen.reading_record(),
+        None,
+        "nothing until the book is closed"
+    );
+    screen.leave().unwrap();
+    close(&mut screen);
+    let record = screen.reading_record().expect("record after a clean close");
+    assert_eq!(record.progress, Some((1, 3)));
+    assert_eq!(
+        record.identity.identity.len,
+        fs::metadata(fixture.root.join("books/book.cbz"))
+            .unwrap()
+            .len()
+    );
+    screen.shutdown().unwrap();
+
+    // Closing before any page was confirmed reports nothing.
+    let mut early = fixture.screen();
+    early.leave().unwrap();
+    close(&mut early);
+    assert_eq!(early.reading_record(), None);
+}

@@ -10,7 +10,7 @@ use super::location::PositionStore;
 use super::session::{
     OpenStatus, PageLayout, ReaderSession, RenderedPage, SaveStatus, SessionError,
 };
-use super::ContentsEntry;
+use super::{ContentsEntry, KnownIdentity};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -59,6 +59,7 @@ pub enum Reply {
         page_count: u32,
         selected_page: Option<u32>,
         contents: Vec<ContentsEntry>,
+        identity: Option<KnownIdentity>,
     },
     Relaid {
         page_count: u32,
@@ -408,6 +409,7 @@ fn execute(active: &mut Option<(u64, ReaderSession)>, command: Command) -> Respo
                 page_count: session.page_count(),
                 selected_page: session.selected_page(),
                 contents: session.contents(),
+                identity: session.known_identity(),
             };
             *active = Some((id, session));
             Ok(reply)

@@ -30,7 +30,7 @@ const METRIC_PX: f32 = 100.0;
 static PRIMARY: OnceLock<Font> = OnceLock::new();
 static EMOJI: OnceLock<Font> = OnceLock::new();
 
-fn primary_face() -> &'static Font {
+pub(crate) fn primary_face() -> &'static Font {
     PRIMARY.get_or_init(|| {
         Font::from_bytes(DEFAULT_SANS_V1_TTF, FontSettings::default())
             .expect("default-sans-v1.ttf must parse")

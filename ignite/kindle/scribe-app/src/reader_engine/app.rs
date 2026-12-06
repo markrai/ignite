@@ -289,6 +289,7 @@ impl ReaderMode {
 pub mod diagnostic;
 pub mod display;
 pub mod gesture;
+pub mod label;
 pub mod library;
 pub mod preferences;
 pub mod reader_ui;

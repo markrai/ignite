@@ -132,16 +132,16 @@ fn worker_is_single_flight_and_bad_books_do_not_poison_it() {
     for (index, name) in ["broken.pdf", "book.pdf"].into_iter().enumerate() {
         let request = Request {
             generation: 1,
-            index,
             name: name.into(),
+            text_only: false,
         };
         worker.submit(request).unwrap();
         assert!(worker.busy());
         assert!(worker
             .submit(Request {
                 generation: 2,
-                index,
                 name: name.into(),
+                text_only: false,
             })
             .is_err());
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -152,7 +152,7 @@ fn worker_is_single_flight_and_bad_books_do_not_poison_it() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         };
-        assert_eq!(response.request.index, index);
+        assert_eq!(response.request.name, PathBuf::from(name));
         assert_eq!(response.preview.is_some(), index == 1);
         assert!(!worker.busy());
     }
@@ -189,4 +189,68 @@ fn cache_slot_is_stable_but_replacement_changes_the_key() {
     assert!(load_cache(&new_slot, &new_key).is_none());
     fs::remove_file(&path).unwrap();
     assert!(preview(&fixture.paths, Path::new("book.pdf")).is_err());
+}
+
+fn wait(worker: &mut Worker) -> Response {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(response) = worker.poll().unwrap() {
+            return response;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn text_only_lookups_read_the_cache_and_never_open_books() {
+    let fixture = Fixture::new();
+    // Not a document: a lookup that opened it would fail; a cache lookup never opens it.
+    let path = fixture.write("cached.pdf", b"not a document");
+    let mut worker = Worker::start(fixture.paths.clone()).unwrap();
+    let ask = |name: &str| Request {
+        generation: 1,
+        name: name.into(),
+        text_only: true,
+    };
+    worker.submit(ask("cached.pdf")).unwrap();
+    assert_eq!(wait(&mut worker).preview, None, "nothing cached yet");
+    // Cache records exist only for settled file stamps.
+    thread::sleep(Duration::from_millis(3_200));
+    let identity = file_identity(&path).unwrap();
+    let (slot, key) = cache_location(&fixture.paths, &path, &identity).expect("settled stamp");
+    store_cache(&slot, key, &sample()).unwrap();
+    worker.submit(ask("cached.pdf")).unwrap();
+    let text = wait(&mut worker).preview.expect("cached text");
+    assert_eq!(
+        (
+            text.title.as_deref(),
+            text.author.as_deref(),
+            text.thumbnail
+        ),
+        (Some("Book"), Some("Author"), None)
+    );
+    worker.submit(ask("missing.pdf")).unwrap();
+    assert_eq!(wait(&mut worker).preview, None);
+}
+
+#[test]
+fn thumbnails_are_cached_at_sixteen_gray_levels() {
+    let preview = Preview {
+        title: None,
+        author: None,
+        thumbnail: Some(Thumbnail {
+            width: 4,
+            height: 1,
+            pixels: vec![0, 9, 100, 255],
+        }),
+    };
+    let json = serde_json::to_string(&preview).unwrap();
+    assert!(json.contains("\"016f\""), "{json}");
+    let back: Preview = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.thumbnail.unwrap().pixels, vec![0, 17, 102, 255]);
+    assert!(serde_json::from_str::<Thumbnail>(r#"{"width":1,"height":1,"pixels":"g"}"#).is_err());
+    // One slot per book the library can hold.
+    const _: () = assert!(CACHE_SLOTS >= super::super::MAX_BOOKS);
 }

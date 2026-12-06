@@ -142,6 +142,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Darkens one pixel to at most `value` (anti-aliased ink over a light background).
+    pub fn darken(&mut self, x: u32, y: u32, value: u8) {
+        if x >= self.geo.xres || y >= self.geo.yres {
+            return;
+        }
+        let i = self.row_start(y) + x as usize;
+        if let Some(pixel) = self.fb.get_mut(i) {
+            *pixel = (*pixel).min(value);
+        }
+    }
+
     pub fn fill(&mut self, rect: Rect, value: u8) {
         let Some(r) = rect.clamp_to(&self.geo) else {
             return;
@@ -345,7 +356,6 @@ pub fn wrap_text(text: &str, scale: u32, width: u32, max_lines: usize) -> Vec<St
 }
 
 /// Whether the font has a dedicated glyph (others render as `?`; stored text is unchanged).
-#[cfg(test)]
 pub fn has_glyph(ch: char) -> bool {
     ch == '?' || glyph_bits(ch) != &REPLACEMENT
 }

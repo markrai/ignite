@@ -9,7 +9,7 @@ use crate::reader_engine::coordinator::{CoordinatorError, Event};
 use crate::reader_engine::fixed::{self, Frame, Pan, Placement, Step};
 use crate::reader_engine::session::{PageLayout, SaveStatus};
 use crate::reader_engine::worker::{PagePixels, PageRequestId};
-use crate::reader_engine::ContentsEntry;
+use crate::reader_engine::{ContentsEntry, KnownIdentity};
 use crate::ui_gfx::{text_width, Canvas, Rect, BLACK, GLYPH_H, GRAY, WHITE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +380,14 @@ pub struct PresentInfo<'a> {
     pub frame: Frame,
 }
 
+/// A finished reading session, for the library (see [`ReaderScreen::reading_record`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadingRecord {
+    pub identity: KnownIdentity,
+    /// The saved page and the page total under the layout it was read in.
+    pub progress: Option<(u32, u32)>,
+}
+
 #[derive(Debug)]
 pub enum Presentation {
     Presented,
@@ -423,6 +431,9 @@ pub struct ReaderScreen {
     frame: Frame,
     requested_frame: Option<Frame>,
     displayed_frame: Option<(Frame, Placement)>,
+    /// The open book's identity (FT.4C reading activity) and the last save outcome.
+    identity: Option<KnownIdentity>,
+    last_save: Option<SaveStatus>,
 }
 
 impl ReaderScreen {
@@ -438,6 +449,8 @@ impl ReaderScreen {
             frame: Frame::FIT,
             requested_frame: None,
             displayed_frame: None,
+            identity: None,
+            last_save: None,
             mode,
             view,
             total: 0,
@@ -716,8 +729,10 @@ impl ReaderScreen {
                 selected_page,
                 page_count,
                 contents,
+                identity,
                 ..
             }) if !self.leaving => {
+                self.identity = identity;
                 self.contents = contents;
                 self.total = page_count;
                 self.initial = selected_page;
@@ -844,6 +859,7 @@ impl ReaderScreen {
             }
             Some(Event::SaveComplete(status)) => {
                 self.close_failures = 0;
+                self.last_save = Some(status);
                 return Ok(Some(Notice::SaveComplete(status)));
             }
             Some(Event::Closed) => return Ok(Some(Notice::Closed)),
@@ -854,6 +870,26 @@ impl ReaderScreen {
         }
         self.dispatch()?;
         Ok(None)
+    }
+
+    /// What the library may record after a clean close: the book's identity and, when the
+    /// position store holds the last confirmed page, that page out of the page total. A protected
+    /// fallback position is never reported as progress, and nothing is reported before a page
+    /// was confirmed or while the close has not completed.
+    pub fn reading_record(&self) -> Option<ReadingRecord> {
+        if !self.is_closed() {
+            return None;
+        }
+        let identity = self.identity?;
+        let page = self.confirmed?;
+        let durable = matches!(
+            self.last_save,
+            Some(SaveStatus::Saved(_) | SaveStatus::Unchanged)
+        );
+        Some(ReadingRecord {
+            identity,
+            progress: (durable && self.total > 0).then_some((page, self.total)),
+        })
     }
 
     pub fn abort(self) -> Result<(), String> {

@@ -5,7 +5,7 @@ use super::fixed::Frame;
 use super::session::{OpenStatus, PageLayout, SaveStatus};
 use super::worker::{Command, CommandError, Reply, SubmitError};
 use super::worker::{DisplayToken, PagePixels, PageRequestId, ReaderWorker};
-use super::ContentsEntry;
+use super::{ContentsEntry, KnownIdentity};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SavePolicy {
@@ -41,6 +41,8 @@ pub enum Event {
         page_count: u32,
         selected_page: Option<u32>,
         contents: Vec<ContentsEntry>,
+        /// The book's identity and file stamp, for the library's reading activity.
+        identity: Option<KnownIdentity>,
     },
     OpenFailed(CommandError),
     /// The document was re-laid out; page indices of the previous layout are void.
@@ -297,6 +299,7 @@ impl ReaderCoordinator {
                     page_count,
                     selected_page,
                     contents,
+                    identity,
                 }),
             ) => {
                 self.phase = Phase::Idle;
@@ -305,6 +308,7 @@ impl ReaderCoordinator {
                     page_count,
                     selected_page,
                     contents,
+                    identity,
                 }
             }
             (

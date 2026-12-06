@@ -169,6 +169,13 @@ impl ReaderSession {
 
     /// The table of contents for the current layout (reflowable documents only; empty for
     /// fixed layouts and when the outline cannot be read).
+    /// The book's content identity and the file stamp it was computed for (`None` while the
+    /// file's stamp is too recent to trust for reuse). Used to recognise the book in the library
+    /// without hashing it again.
+    pub fn known_identity(&self) -> Option<super::KnownIdentity> {
+        self.book.known_identity()
+    }
+
     /// The table of contents: EPUB navigation, or a PDF outline (FT.4B). Image archives have
     /// none.
     pub fn contents(&self) -> Vec<ContentsEntry> {
