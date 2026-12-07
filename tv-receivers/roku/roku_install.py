@@ -1,10 +1,9 @@
 """Optional sideload of the Ignite TV package onto a Roku in developer mode (adapted from the
 FITBAUS receiver installer; no runtime dependency on FITBAUS).
 
-A Roku holds one sideloaded developer app: installing Ignite TV REPLACES whatever developer app is
-there (for example the FITBAUS receiver). The prompt names the installed app when the Roku reports
-it and requires typing "replace". The developer password is read at a hidden prompt and never
-stored, logged or passed on a command line; only the TV's address is remembered.
+A Roku holds one sideloaded developer app. Refuse installation over an unrelated or unknown app;
+require explicit confirmation when updating Ignite TV. The developer password is read at a hidden
+prompt and never stored, logged or passed on a command line; only the TV's address is remembered.
 """
 
 import getpass
@@ -160,24 +159,29 @@ def remember_address(path, address):
 def upload_prompt(archive, *, prompt=input, secret=getpass.getpass, installer=install,
                   query=installed_developer_app):
     """Asks before anything is sent; returns True only after a confirmed installation."""
-    print("A Roku keeps ONE sideloaded developer app. Installing Ignite TV replaces it.")
+    print("A Roku keeps ONE sideloaded developer app. Other apps will not be replaced.")
     if prompt("Install on a Roku now? [y/N]: ").strip().lower() not in ("y", "yes"):
         return False
     settings = Path(archive).parent / "roku-install.json"
     previous = remembered_address(settings)
     address = lan_address(prompt(f"Roku IP [{previous}]: " if previous else "Roku IP: ").strip() or previous)
     current = query(address)
-    if current:
-        print(f"The Roku reports this developer app installed: {current}")
-    elif current is None:
-        print("Could not ask the Roku which developer app is installed (it may still have one).")
-    if current != "" and prompt('Type "replace" to replace it with Ignite TV: ').strip() != "replace":
+    if current is None:
+        print("Cannot verify the installed developer app. Not installed. The ZIP is kept.")
+        return False
+    if current not in ("", "Ignite TV"):
+        print(f"Preserving the installed developer app: {current}. Not installed. The ZIP is kept.")
+        return False
+    if current == "Ignite TV" and prompt('Type "replace" to update Ignite TV: ').strip() != "replace":
         print("Not installed. The ZIP is kept.")
         return False
     print("Use only your trusted private LAN: the developer installer uses HTTP Digest, not TLS.")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         password = secret("Roku developer password (user rokudev): ")
+    if query(address) != current:
+        print("The installed developer app changed or could not be verified. Not installed. The ZIP is kept.")
+        return False
     print("Uploading Ignite TV to " + address + "...")
     installer(address, password, archive)
     try:
