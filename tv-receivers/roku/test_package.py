@@ -117,20 +117,40 @@ class InstallerTests(unittest.TestCase):
             installer=lambda *a: calls.append(a), query=lambda a: ""))
         self.assertEqual(calls, [])
 
-    def test_replacing_an_installed_app_requires_typing_replace(self):
-        for reported in ("Fitbaus Read Along TV", None):
+    def test_unrelated_or_unknown_developer_app_is_preserved(self):
+        for reported in ("Fitbaus Read Along TV", "Other app", None):
             calls = []
             self.assertFalse(roku_install.upload_prompt(
-                self.archive, prompt=self.answers("y", "192.168.1.50", "y"), secret=lambda _: "pw",
+                self.archive, prompt=self.answers("y", "192.168.1.50"),
+                secret=lambda _: self.fail("must not request credentials"),
                 installer=lambda *a: calls.append(a), query=lambda a: reported))
-            self.assertEqual(calls, [], f"not replaced without 'replace' ({reported})")
+            self.assertEqual(calls, [])
+
+    def test_updating_ignite_tv_requires_confirmation(self):
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50", "y"),
+            secret=lambda _: self.fail("must not request credentials"),
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: "Ignite TV"))
+
+    def test_empty_developer_slot_can_be_used(self):
+        calls = []
+        self.assertTrue(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50"), secret=lambda _: "pw",
+            installer=lambda *a: calls.append(a), query=lambda a: ""))
+        self.assertEqual(len(calls), 1)
+
+    def test_changed_developer_slot_aborts_before_upload(self):
+        states = iter(("", "Fitbaus Read Along TV"))
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50"), secret=lambda _: "pw",
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: next(states)))
 
     def test_confirmed_install_remembers_only_the_address(self):
         calls = []
         self.assertTrue(roku_install.upload_prompt(
             self.archive, prompt=self.answers("y", "192.168.1.50", "replace"),
             secret=lambda _: "s3cret-pw", installer=lambda *a: calls.append(a),
-            query=lambda a: "Fitbaus Read Along TV"))
+            query=lambda a: "Ignite TV"))
         self.assertEqual(calls, [("192.168.1.50", "s3cret-pw", self.archive)])
         saved = (self.archive.parent / "roku-install.json").read_text()
         self.assertEqual(json.loads(saved), {"roku_ip": "192.168.1.50"})

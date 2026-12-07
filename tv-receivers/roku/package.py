@@ -55,7 +55,7 @@ def build(output=OUTPUT, root=ROOT):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the Ignite TV Roku package")
     parser.add_argument("--upload-prompt", action="store_true",
-                        help="offer to install the package on a Roku (asks before replacing)")
+                        help="offer to install on an empty development Roku or update Ignite TV")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args(argv)
     output = build(args.output)

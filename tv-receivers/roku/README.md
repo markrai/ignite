@@ -50,12 +50,20 @@ tv-receivers\roku\generate-ignite-tv.bat              # Windows: the same; --zip
 
 The package contains no credentials or configuration; pairing happens at runtime.
 
-**A Roku holds one sideloaded developer app. Installing Ignite TV replaces it, for example the FITBAUS
-receiver.** The prompt defaults to No, asks the Roku which developer app it has (Roku ECP
-`/query/apps`) and installs only after you type `replace`. The developer password (user `rokudev`)
+Ignite TV is a standalone Roku app with its own package and identity. FITBAUS remains a separate
+application. **Roku development mode permits only one sideloaded app per device.** The optional
+installer defaults to No and checks Roku ECP `/query/apps`. It refuses to install if another
+sideloaded app is present or the current app cannot be determined. Updating an existing Ignite TV
+sideload requires typing `replace`. Use a separate development Roku or a separately distributed
+channel for coexistence; this package is not yet a published channel. The developer password (user `rokudev`)
 is read at a hidden prompt and never stored; only the TV's address is remembered, in
 `target/ignite-tv/roku-install.json`. The developer installer uses HTTP Digest, not TLS: trusted LAN
-only. You can also upload the ZIP yourself at `http://<roku-ip>` (Development Application Installer).
+only. Manual installation at `http://<roku-ip>` (Development Application Installer) bypasses this
+protection and must not be used on a device whose existing sideload is to be retained.
+
+The HD (290 × 218) and FHD (540 × 405) channel icons use the original pixel-art logo extracted
+from `tools/kindle_launcher/assets/scribe-icon.png`, with white lettering on a black background.
+The Kindle asset and in-app wordmark remain unchanged.
 
 ## Synthetic sender
 
@@ -106,7 +114,8 @@ prompts. The sender is exercised against a loopback receiver written to the same
 
 ## Physical acceptance (pending)
 
-Needs your approval to install (it replaces the sideloaded app). Then, with the synthetic sender:
+Use an available development Roku with no unrelated sideloaded app. Do not replace FITBAUS.
+Then, with the synthetic sender:
 
 1. Ignite TV opens, shows the wordmark, the TV's name, address and id; BACK leaves.
 2. `discover` lists the TV. `send` shows a 6-digit code on the TV; a wrong code is refused and nothing
