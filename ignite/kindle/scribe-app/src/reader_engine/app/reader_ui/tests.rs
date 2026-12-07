@@ -45,6 +45,7 @@ fn status<'a>(
         contents,
         return_to,
         view: None,
+        links: &[],
     }
 }
 
@@ -588,4 +589,72 @@ fn fixed_layouts_add_a_view_row_that_changes_the_frame() {
         fb[mid..mid + 1860].contains(&BLACK),
         "view row buttons are drawn"
     );
+}
+
+fn link(x: u32, y: u32, w: u32, h: u32, page: u32) -> ScreenLink {
+    ScreenLink {
+        rect: Rect::new(x, y, w, h),
+        page,
+    }
+}
+
+#[test]
+fn a_tap_on_a_link_follows_it_and_other_taps_still_turn_pages() {
+    // Two contents lines in the left third, one footnote mark in the right third.
+    let links = [
+        link(120, 400, 300, 60, 12),
+        link(120, 470, 300, 60, 30),
+        link(1500, 900, 40, 50, 99),
+    ];
+    let s = ReadingStatus {
+        links: &links,
+        ..status(2, &[], None)
+    };
+    let mut ui = ui();
+    assert_eq!(ui.hit(p(200, 430), &s), Some(Target::Link(12)));
+    assert_eq!(ui.hit(p(200, 500), &s), Some(Target::Link(30)));
+    assert_eq!(ui.hit(p(1520, 920), &s), Some(Target::Link(99)));
+    // Finger-sized slop picks the nearest link; beyond it the page-turn zones apply.
+    assert_eq!(ui.hit(p(200, 380), &s), Some(Target::Link(12)));
+    assert_eq!(
+        ui.hit(p(200, 535), &s),
+        Some(Target::Link(30)),
+        "nearest of two"
+    );
+    assert_eq!(ui.hit(p(200, 1200), &s), Some(Target::TurnPrevious));
+    assert_eq!(ui.hit(p(1700, 1200), &s), Some(Target::TurnNext));
+    assert_eq!(ui.hit(p(930, 1200), &s), Some(Target::ShowControls));
+
+    // Following a link is a jump: RETURN is offered as for contents jumps.
+    assert_eq!(
+        ui.activate(Target::Link(30), p(200, 500), &s),
+        UiEvent::Jump(30)
+    );
+    // A link to the page already shown consumes the tap without turning.
+    assert_eq!(ui.activate(Target::Link(2), p(200, 500), &s), UiEvent::None);
+
+    // A finger tap must start and end on the same link; swipes still turn pages over links.
+    let tap = |a, b| Gesture::Tap { start: a, end: b };
+    assert_eq!(
+        ui.gesture(tap(p(200, 430), p(205, 435)), &s),
+        Some((Target::Link(12), p(205, 435)))
+    );
+    assert_eq!(ui.gesture(tap(p(200, 430), p(200, 500)), &s), None);
+    assert_eq!(
+        ui.gesture(
+            Gesture::Swipe {
+                start: p(600, 430),
+                end: p(200, 430)
+            },
+            &s
+        ),
+        Some((Target::TurnNext, p(200, 430)))
+    );
+
+    // With the controls open, links under them are inert: the controls' own targets apply.
+    assert_eq!(
+        ui.activate(Target::ShowControls, p(930, 1200), &s),
+        UiEvent::Repaint
+    );
+    assert_ne!(ui.hit(p(200, 430), &s), Some(Target::Link(12)));
 }

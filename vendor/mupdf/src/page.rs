@@ -365,8 +365,17 @@ impl Iterator for LinkIter {
         unsafe {
             self.next = (*node).next;
             let bounds = (*node).rect.into();
+            // Ignite: a missing URI or a destination MuPDF cannot resolve is a link without an
+            // internal destination, never a panic (book content is untrusted).
+            if (*node).uri.is_null() {
+                return Some(Link {
+                    bounds,
+                    dest: None,
+                    uri: String::new(),
+                });
+            }
             let uri = CStr::from_ptr((*node).uri);
-            let dest = LinkDestination::from_uri(&self.doc, uri).unwrap();
+            let dest = LinkDestination::from_uri(&self.doc, uri).unwrap_or(None);
 
             Some(Link {
                 bounds,

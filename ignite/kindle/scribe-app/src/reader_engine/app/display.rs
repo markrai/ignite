@@ -4,6 +4,7 @@ use kindle_platform::FbGeometry;
 
 use super::gesture::Gesture;
 use super::preferences::Margins;
+use super::reader_ui::ScreenLink;
 use super::{ModeError, ModeState, ReaderMode};
 use crate::reader_engine::coordinator::{CoordinatorError, Event};
 use crate::reader_engine::fixed::{self, Frame, Pan, Placement, Step};
@@ -228,6 +229,18 @@ pub fn compose_with_view(
     compose_page(fb, geo, page, total, view, None)
 }
 
+/// The links of `page` where it is drawn on the panel (see [`compose_page`]).
+fn screen_links(view: Viewport, page: &PagePixels) -> Vec<ScreenLink> {
+    let (left, top) = view.page_origin(page.width, page.height);
+    page.links
+        .iter()
+        .map(|link| ScreenLink {
+            rect: Rect::new(left + link.x, top + link.y, link.w, link.h),
+            page: link.page,
+        })
+        .collect()
+}
+
 /// The one-line status of the immersive reader: the chapter on the left, progress on the right.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusLine {
@@ -434,6 +447,9 @@ pub struct ReaderScreen {
     /// The open book's identity (FT.4C reading activity) and the last save outcome.
     identity: Option<KnownIdentity>,
     last_save: Option<SaveStatus>,
+    /// The internal links of the last presented page, on the panel (FT.5A). Only offered while
+    /// that page is the displayed one.
+    links: (u32, Vec<ScreenLink>),
 }
 
 impl ReaderScreen {
@@ -451,6 +467,7 @@ impl ReaderScreen {
             displayed_frame: None,
             identity: None,
             last_save: None,
+            links: (0, Vec::new()),
             mode,
             view,
             total: 0,
@@ -523,6 +540,15 @@ impl ReaderScreen {
 
     pub fn contents(&self) -> &[ContentsEntry] {
         &self.contents
+    }
+
+    /// The internal links of the displayed page, where they are on the panel (none while no page
+    /// is displayed, so a tap never follows a link of a page the reader cannot see).
+    pub fn links(&self) -> &[ScreenLink] {
+        match self.displayed {
+            Some(page) if page == self.links.0 && !self.relayout_pending() => &self.links.1,
+            _ => &[],
+        }
     }
 
     /// The page a jump left, offered as "return" until the next jump or relayout.
@@ -807,6 +833,7 @@ impl ReaderScreen {
                             self.mode.presented(pixels.token)?;
                             self.acknowledging = Some(pixels.page);
                             self.displayed = Some(pixels.page);
+                            self.links = (pixels.page, screen_links(self.view, &pixels));
                             self.displayed_frame = Some((
                                 self.requested_frame.unwrap_or(self.frame),
                                 pixels.placement,

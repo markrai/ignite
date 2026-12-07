@@ -47,6 +47,10 @@ const MAX_CONTENTS_TITLE_CHARS: usize = 160;
 const MAX_CONTENTS_VISITS: usize = 8 * MAX_CONTENTS_ENTRIES;
 /// Most title bytes read from one outline entry before whitespace folding.
 const MAX_CONTENTS_TITLE_BYTES: usize = 4 * 1_024;
+/// Most in-book links kept for one page (FT.5A); further links on the page are ignored.
+pub const MAX_PAGE_LINKS: usize = 256;
+/// Most links examined on one page, kept or not.
+const MAX_PAGE_LINK_VISITS: usize = 4 * MAX_PAGE_LINKS;
 
 /// Bounds of one table-of-contents walk (see [`Book::contents`]).
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +80,17 @@ const MAX_LAYOUT_DIMENSION_POINTS: f32 = 4_096.0;
 const MIN_LAYOUT_DIMENSION_POINTS: f32 = 1.0;
 const MIN_LAYOUT_EM_POINTS: f32 = 1.0;
 const MAX_LAYOUT_EM_POINTS: f32 = 512.0;
+
+/// An internal link on a rendered page (FT.5A): its area in the page image's pixels and the
+/// page of the current layout it leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageLink {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub page: u32,
+}
 
 /// A rendered page: `width * height` gray pixels, row-major, 0 = black, 255 = white.
 #[derive(Debug)]
@@ -344,6 +359,61 @@ impl Book {
 
     pub fn page_count(&self) -> Result<u32, ReaderError> {
         page_count_from_mupdf(self.doc.page_count()?)
+    }
+
+    /// The internal links on page `index` of a reflowable document, in the pixels of that page
+    /// rendered whole at `width` x `height` (FT.5A). Only links to another page of the current
+    /// layout are kept; external links (web addresses) and unresolvable ones are dropped. Fixed
+    /// layouts return none. Bounded by [`MAX_PAGE_LINKS`].
+    pub fn page_links(
+        &self,
+        index: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<PageLink>, ReaderError> {
+        if !self.is_reflowable()? || width == 0 || height == 0 {
+            return Ok(Vec::new());
+        }
+        let page_count = self.page_count()?;
+        let number =
+            i32::try_from(index).map_err(|_| ReaderError("page index too large".into()))?;
+        let page = self.doc.load_page(number)?;
+        let bounds = page.bounds()?;
+        let (page_w, page_h) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+        if !(page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0) {
+            return Ok(Vec::new());
+        }
+        let (sx, sy) = (width as f32 / page_w, height as f32 / page_h);
+        let mut links = Vec::new();
+        for link in page.links()?.take(MAX_PAGE_LINK_VISITS) {
+            let Some(target) = link.dest.map(|dest| dest.loc.page_number) else {
+                continue;
+            };
+            if target >= page_count {
+                continue;
+            }
+            let r = link.bounds;
+            let x0 = ((r.x0 - bounds.x0) * sx).clamp(0.0, width as f32);
+            let y0 = ((r.y0 - bounds.y0) * sy).clamp(0.0, height as f32);
+            let x1 = ((r.x1 - bounds.x0) * sx).clamp(0.0, width as f32);
+            let y1 = ((r.y1 - bounds.y0) * sy).clamp(0.0, height as f32);
+            if !(x0.is_finite() && y0.is_finite() && x1 > x0 && y1 > y0) {
+                continue;
+            }
+            links.push(PageLink {
+                x: x0.floor() as u32,
+                y: y0.floor() as u32,
+                w: (x1.ceil() - x0.floor()).max(1.0) as u32,
+                h: (y1.ceil() - y0.floor()).max(1.0) as u32,
+                page: target,
+            });
+            if links.len() >= MAX_PAGE_LINKS {
+                break;
+            }
+        }
+        // MuPDF lists a reflowed page's links last first: keep them in reading order.
+        links.sort_by_key(|link| (link.y, link.x));
+        Ok(links)
     }
 
     /// Renders page `index` (0-based) as large as fits in `box_w` x `box_h` pixels, keeping its
@@ -1927,6 +1997,93 @@ mod tests {
             entries.push(("OEBPS/toc.ncx", ncx.as_bytes()));
         }
         stored_zip(&entries)
+    }
+
+    /// A contents page of links (like Project Gutenberg's) followed by two chapters.
+    fn linked_epub() -> Vec<u8> {
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let package = br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="bookid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">ignite-links</dc:identifier><dc:title>Links Test</dc:title><dc:language>en</dc:language></metadata>
+<manifest><item id="toc" href="toc.xhtml" media-type="application/xhtml+xml"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="toc"/><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#;
+        let toc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Contents</title></head><body>
+<h1>Contents</h1>
+<p><a href="c1.xhtml">CHAPTER ONE</a></p>
+<p><a href="c1.xhtml#late">LATE SECTION</a></p>
+<p><a href="c2.xhtml">CHAPTER TWO</a></p>
+<p><a href="https://example.invalid/">WEBSITE</a></p>
+<p><a href="missing.xhtml">MISSING FILE</a></p>
+<p><a href="c2.xhtml#no-such-id">BAD ANCHOR</a></p>
+</body></html>"#;
+        let c1 = chapter(
+            "One",
+            r#"<h2 id="late">Late Section</h2><p>The end of one.</p>"#,
+        );
+        let c2 = chapter("Two", "");
+        stored_zip(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", package),
+            ("OEBPS/toc.xhtml", toc),
+            ("OEBPS/c1.xhtml", c1.as_bytes()),
+            ("OEBPS/c2.xhtml", c2.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn page_links_resolve_internal_links_to_pages_and_drop_the_rest() {
+        let mut book = Book::open_bytes(&linked_epub(), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let counts = book.chapter_page_counts().unwrap();
+        let (one, two) = (counts[0], counts[0] + counts[1]);
+        let (width, height) = (600, 800);
+        let links = book.page_links(0, width, height).unwrap();
+        let targets: Vec<u32> = links.iter().map(|link| link.page).collect();
+        assert_eq!(targets.len(), 4, "{links:?}");
+        assert_eq!(targets[0], one, "chapter one");
+        assert!(
+            targets[1] > one && targets[1] < two,
+            "the anchor inside chapter one"
+        );
+        assert_eq!(targets[2], two, "chapter two");
+        assert_eq!(
+            targets[3], two,
+            "an unknown anchor falls back to its chapter; the web link and the missing file are \
+             dropped, and nothing panics"
+        );
+        for pair in links.windows(2).take(2) {
+            assert!(
+                pair[0].y + pair[0].h <= pair[1].y + 1,
+                "in reading order: {pair:?}"
+            );
+        }
+        for link in &links {
+            assert!(link.w > 0 && link.h > 0);
+            assert!(
+                link.x + link.w <= width && link.y + link.h <= height,
+                "{link:?}"
+            );
+        }
+        // Scaled with the image: the same links in an image twice the size.
+        let doubled = book.page_links(0, width * 2, height * 2).unwrap();
+        assert_eq!(doubled.len(), links.len());
+        assert!(doubled[0].y.abs_diff(links[0].y * 2) <= 2);
+
+        // Another layout resolves to that layout's pages.
+        book.layout(300.0, 400.0, 20.0).unwrap();
+        let larger = book.page_links(0, width, height).unwrap();
+        assert_eq!(larger[0].page, book.chapter_page_counts().unwrap()[0]);
+
+        // A page without links, and fixed layouts, have none.
+        assert!(book.page_links(one + 1, width, height).unwrap().is_empty());
+        let pdf = Book::open_bytes(&rectangle_pdf(), "pdf").unwrap();
+        assert!(pdf.page_links(0, width, height).unwrap().is_empty());
     }
 
     #[test]

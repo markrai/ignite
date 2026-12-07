@@ -10,7 +10,7 @@ use super::location::PositionStore;
 use super::session::{
     OpenStatus, PageLayout, ReaderSession, RenderedPage, SaveStatus, SessionError,
 };
-use super::{ContentsEntry, KnownIdentity};
+use super::{ContentsEntry, KnownIdentity, PageLink};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -28,6 +28,8 @@ pub struct PagePixels {
     pub height: u32,
     /// Where the pixels sit on the framed page (FT.4B; the whole page for plain renders).
     pub placement: Placement,
+    /// Internal links on the page, in these pixels (FT.5A).
+    pub links: Vec<PageLink>,
     pub pixels: Box<[u8]>,
     pub render_elapsed: Duration,
     pub copy_elapsed: Duration,
@@ -342,6 +344,7 @@ fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> Pa
         width: rendered.image.width,
         height: rendered.image.height,
         placement: rendered.placement,
+        links: rendered.links,
         pixels,
         render_elapsed,
         copy_elapsed,

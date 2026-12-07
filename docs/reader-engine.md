@@ -1284,6 +1284,35 @@ Host tests cover:
 - Search covers embedded titles only for books previewed before; others match by file name.
 - CJK and other scripts outside Source Sans 3 still show replacement marks.
 
+### In-book links (FT.5A)
+
+Found during personal acceptance: tapping a chapter link on a contents page (Project Gutenberg's
+War & Peace has twelve pages of them) turned the page instead. EPUB pages now follow internal links.
+
+- **Links win, taps stay.** On the reading page a tap (finger or pen) on a link jumps to its page,
+  remembering the page left for RETURN like any contents jump. A tap within 24 px of a link
+  follows the nearest one, for finger-sized taps on small text. Every other tap keeps the
+  thirds: previous, controls, next. Swipes always turn pages. While the controls or a panel are
+  open, links are inert. A link to the page already shown consumes the tap.
+- **Only internal links.** Links to another page of the current layout are kept. Web addresses
+  and links MuPDF cannot resolve are dropped, so a tap there turns the page as before. An unknown
+  `#fragment` resolves to the start of its chapter (MuPDF's behaviour).
+- **Collected with the render.** The worker reads the page's links (`Book::page_links`) right
+  after rendering it and returns them in the page's pixels. At most 256 are kept per page, out of
+  at most 1,024 examined, in reading order. A failure to read links shows the page without them.
+  The screen keeps the links of the presented page mapped to the panel and offers them only while
+  that page is the displayed one: not while suspended, during a relayout, or before the first page.
+- **Reflowable only.** PDFs and comics have no link targets yet: zoom, crop and panning would need
+  the frame's mapping, and their taps keep the FT.4B behaviour.
+- **Fork fix.** The vendored `Page::links` iterator panicked when a destination could not be
+  resolved; it now yields such links without a destination (see `vendor/README.md`).
+- **Log.** `reader_link_followed from=<page> to=<page>`.
+
+Tests: link resolution, order, scaling, relayout and dropping (engine); hit priority, slop,
+nearest link, same-page taps, gestures, swipes and open controls (UI); placement on the panel and
+lifetime with the displayed page (display). Checked against War & Peace on the host: every
+contents line leads to its chapter.
+
 ### Physical baseline and follow-up (E.1 / E.1A)
 
 The operator reported `E1_PHYSICAL_BASELINE_PASS` for a supervised first-generation

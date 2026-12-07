@@ -3,7 +3,7 @@ use std::path::Path;
 use super::fixed::{Frame, Placement};
 use super::location::{PositionStore, PositionStoreError, Restore, SavedPosition};
 use super::typography::TextStyle;
-use super::{Book, ContentsEntry, GrayPage, ReaderError};
+use super::{Book, ContentsEntry, GrayPage, PageLink, ReaderError};
 
 /// Content crops remembered per session (fixed layouts with cropping on), most recent last.
 const CROP_CACHE_PAGES: usize = 16;
@@ -97,6 +97,8 @@ pub struct RenderedPage {
     pub image: GrayPage,
     /// Where the image sits on the framed page (the whole page for plain renders).
     pub placement: Placement,
+    /// Internal links on the page, in the image's pixels (reflowable pages only, FT.5A).
+    pub links: Vec<PageLink>,
 }
 
 #[derive(Clone)]
@@ -295,11 +297,8 @@ impl ReaderSession {
             .next_token
             .checked_add(1)
             .ok_or(SessionError::RenderTokenExhausted)?;
-        let frame = if self.book.is_reflowable()? {
-            Frame::FIT
-        } else {
-            *frame
-        };
+        let reflowable = self.book.is_reflowable()?;
+        let frame = if reflowable { Frame::FIT } else { *frame };
         let content = if frame.crop {
             self.content_bounds(page)?
         } else {
@@ -308,6 +307,14 @@ impl ReaderSession {
         let (image, placement) = self
             .book
             .render_page_framed(page, box_width, box_height, &frame, content)?;
+        // Links are a convenience: a page whose links cannot be read is shown without them.
+        let links = if reflowable {
+            self.book
+                .page_links(page, image.width, image.height)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.next_token = token;
         self.rendered = Some((token, page));
         Ok(RenderedPage {
@@ -315,6 +322,7 @@ impl ReaderSession {
             token,
             image,
             placement,
+            links,
         })
     }
 

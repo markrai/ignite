@@ -323,6 +323,7 @@ fn status<'a>(
         contents: screen.contents(),
         return_to: screen.return_to(),
         view: view_status(screen, fixed),
+        links: screen.links(),
     })
 }
 
@@ -843,6 +844,8 @@ pub(super) fn run(
                         frame: info.frame,
                         invert: comic.then(|| view.inverts_pages()),
                     }),
+                    // Painting only: links matter for taps on the displayed page.
+                    links: &[],
                 };
                 let line = status.status_line();
                 let composed = display::compose_immersive(
@@ -1021,7 +1024,12 @@ fn activate(
         return Ok(Follow::None);
     };
     let event = match status(screen, &imm.title, imm.fixed) {
-        Some(status) => imm.ui.activate(target, point, &status),
+        Some(status) => {
+            if let Target::Link(page) = target {
+                eprintln!("reader_link_followed from={} to={page}", status.page);
+            }
+            imm.ui.activate(target, point, &status)
+        }
         None => return Ok(Follow::None),
     };
     handle_ui(event, screen, imm, devices, observed, geo)

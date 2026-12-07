@@ -1083,3 +1083,75 @@ fn a_clean_close_reports_the_saved_page_for_the_library() {
     close(&mut early);
     assert_eq!(early.reading_record(), None);
 }
+
+#[test]
+fn links_of_the_displayed_page_are_offered_where_the_page_is_drawn() {
+    let files = TempDocumentDir::new("reader-display-links");
+    let root = files.0.join("reader");
+    fs::create_dir_all(root.join("books")).unwrap();
+    let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let package = br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">links</dc:identifier><dc:title>Links</dc:title><dc:language>en</dc:language></metadata>
+<manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="b.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="a"/><itemref idref="b"/></spine>
+</package>"#;
+    let a = br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>A</title></head><body><p><a href="b.xhtml">GO</a></p></body></html>"#;
+    let b = br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>B</title></head><body><p>End.</p></body></html>"#;
+    let epub = stored_zip(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", container),
+        ("content.opf", package),
+        ("a.xhtml", a),
+        ("b.xhtml", b),
+    ]);
+    fs::write(root.join("books/book.epub"), epub).unwrap();
+    let view = Viewport::immersive(&geometry(), Margins::Default).unwrap();
+    let (width, height) = view.render_box();
+    let paths = ReaderPaths::new(&root, &[]).unwrap();
+    let mut mode = ReaderMode::start(paths, SavePolicy::default()).unwrap();
+    let layout = PageLayout {
+        width: width as f32,
+        height: height as f32,
+        em: 12.0,
+        style: crate::reader_engine::typography::TextStyle::BOOK,
+    };
+    mode.enter(Path::new("book.epub"), layout).unwrap();
+    let mut screen = ReaderScreen::new(mode, view);
+    assert!(screen.links().is_empty(), "nothing displayed yet");
+    assert_eq!(present_next(&mut screen), 0);
+
+    let links = screen.links().to_vec();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].page, 1);
+    let (side, top) = (view.footer().x, 4);
+    let area = Rect::new(side, top, width, height);
+    assert!(
+        links[0].rect.x >= area.x
+            && links[0].rect.y >= area.y
+            && links[0].rect.right() <= area.right()
+            && links[0].rect.bottom() <= area.bottom(),
+        "on the panel, inside the page area: {links:?} {area:?}"
+    );
+
+    // While the next page renders the old one is still shown, and so are its links.
+    assert!(screen.go_to(1, true));
+    assert_eq!(screen.links(), links.as_slice());
+    assert_eq!(present_next(&mut screen), 1);
+    assert!(screen.links().is_empty(), "the second page has none");
+    assert!(screen.go_to(0, false));
+    assert_eq!(present_next(&mut screen), 0);
+    assert_eq!(screen.links().len(), 1);
+    screen.suspend();
+    assert!(
+        screen.links().is_empty(),
+        "nothing is visible while suspended"
+    );
+    screen.leave().unwrap();
+    close(&mut screen);
+}

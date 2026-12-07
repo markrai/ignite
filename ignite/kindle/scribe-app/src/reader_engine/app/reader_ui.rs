@@ -38,6 +38,39 @@ pub struct ReadingStatus<'a> {
     pub return_to: Option<u32>,
     /// Fixed layouts only: how pages are framed and drawn.
     pub view: Option<ViewStatus>,
+    /// Internal links of the displayed page, on the panel (FT.5A; reflowable pages only).
+    pub links: &'a [ScreenLink],
+}
+
+/// An internal link of the displayed page: where it is on the panel and the page it leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenLink {
+    pub rect: Rect,
+    pub page: u32,
+}
+
+/// How far (pixels) outside a link a tap still follows it, for finger-sized taps on small text.
+const LINK_SLOP: u32 = 24;
+
+/// The link a tap at `p` follows: one containing it, else the nearest within [`LINK_SLOP`].
+fn link_at(links: &[ScreenLink], p: UiPoint) -> Option<u32> {
+    let distance = |rect: &Rect| {
+        let dx = rect
+            .x
+            .saturating_sub(p.x)
+            .max(p.x.saturating_sub(rect.right().saturating_sub(1)));
+        let dy = rect
+            .y
+            .saturating_sub(p.y)
+            .max(p.y.saturating_sub(rect.bottom().saturating_sub(1)));
+        dx.max(dy)
+    };
+    links
+        .iter()
+        .map(|link| (distance(&link.rect), link.page))
+        .filter(|(d, _)| *d <= LINK_SLOP)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, page)| page)
 }
 
 /// The fixed-layout view the controls show and change.
@@ -219,6 +252,8 @@ pub enum Target {
     TurnPrevious,
     TurnNext,
     ShowControls,
+    /// An internal link of the page, leading to this page.
+    Link(u32),
     /// Controls.
     Books,
     Settings,
@@ -490,6 +525,10 @@ impl ReaderUi {
         }
         match &self.panel {
             None => {
+                // A link wins over the page-turn zones (FT.5A); elsewhere taps turn as before.
+                if let Some(page) = link_at(status.links, p) {
+                    return Some(Target::Link(page));
+                }
                 let (left, right) = if status.rtl() {
                     (Target::TurnNext, Target::TurnPrevious)
                 } else {
@@ -586,6 +625,9 @@ impl ReaderUi {
             Target::TurnPrevious => UiEvent::Turn(Action::Previous),
             Target::TurnNext => UiEvent::Turn(Action::Next),
             Target::ShowControls => self.open(Panel::Controls),
+            // A link to the page already shown does nothing (the tap is still consumed).
+            Target::Link(page) if page == status.page => UiEvent::None,
+            Target::Link(page) => self.jump(page),
             Target::Dismiss => self.close(),
             Target::Books => {
                 self.panel = None;

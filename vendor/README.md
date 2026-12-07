@@ -37,3 +37,6 @@ Ignite additions to the Rust and wrapper API (no native source change):
   materialized as a tree. It bounds Rust-side traversal and allocation only: `fz_load_outline`
   still builds MuPDF's full native outline first. `Document::outlines` (upstream, recursive,
   unbounded) now also tolerates a NULL entry title instead of passing it to `CStr::from_ptr`.
+- `Page::links` (in-book links, FT.5A): the upstream iterator panicked (`unwrap`) when MuPDF could
+  not resolve a link's destination and passed the URI to `CStr::from_ptr` unchecked. It now yields
+  such a link, or one with a NULL URI, with no destination (`dest: None`), like an external link.
