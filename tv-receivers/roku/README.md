@@ -48,6 +48,20 @@ tv-receivers/roku/generate-ignite-tv.sh               # Linux: build, then offer
 tv-receivers\roku\generate-ignite-tv.bat              # Windows: the same; --zip-only skips the prompt
 ```
 
+From the repository root on Windows:
+
+```bat
+deploy-roku.bat
+deploy-roku.bat --zip-only
+deploy-roku.bat --roku-ip 192.168.1.50
+```
+
+The launcher rebuilds the package and offers installation. Enter the Roku IP on the first
+installation; after a confirmed successful upload, subsequent runs reuse that IP without
+prompting for it. Use `--roku-ip` to change the destination. The developer password is
+requested each time; it is never saved. The existing installation confirmations and
+unrelated-app refusal remain in effect.
+
 The package contains no credentials or configuration; pairing happens at runtime.
 
 Ignite TV is a standalone Roku app with its own package and identity. FITBAUS remains a separate

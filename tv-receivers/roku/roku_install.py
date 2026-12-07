@@ -157,14 +157,20 @@ def remember_address(path, address):
 
 
 def upload_prompt(archive, *, prompt=input, secret=getpass.getpass, installer=install,
-                  query=installed_developer_app):
+                  query=installed_developer_app, roku_ip=None):
     """Asks before anything is sent; returns True only after a confirmed installation."""
     print("A Roku keeps ONE sideloaded developer app. Other apps will not be replaced.")
     if prompt("Install on a Roku now? [y/N]: ").strip().lower() not in ("y", "yes"):
         return False
     settings = Path(archive).parent / "roku-install.json"
     previous = remembered_address(settings)
-    address = lan_address(prompt(f"Roku IP [{previous}]: " if previous else "Roku IP: ").strip() or previous)
+    if roku_ip is not None:
+        address = lan_address(roku_ip)
+    elif previous:
+        address = previous
+        print(f"Using saved Roku IP: {address} (use --roku-ip to change it).")
+    else:
+        address = lan_address(prompt("Roku IP: "))
     current = query(address)
     if current is None:
         print("Cannot verify the installed developer app. Not installed. The ZIP is kept.")

@@ -36,6 +36,14 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(info.date_time, package.EPOCH)
                 self.assertEqual(info.external_attr >> 16, 0o100644)
 
+    def test_zip_only_does_not_offer_installation(self):
+        from unittest.mock import patch
+        output = self.out / "zip-only.zip"
+        with patch("roku_install.upload_prompt") as upload:
+            self.assertEqual(package.main(["--upload-prompt", "--zip-only", "--output", str(output)]), 0)
+            upload.assert_not_called()
+        self.assertTrue(output.is_file())
+
     def test_manifest_icons_and_components(self):
         with ZipFile(package.build(self.out / "p.zip")) as archive:
             manifest = dict(line.split("=", 1) for line in
@@ -85,6 +93,11 @@ class PackageTests(unittest.TestCase):
         self.assertIn(b"\r\n", batch)
         self.assertNotIn(b"\n", batch.replace(b"\r\n", b""), "CRLF line endings only")
         self.assertIn(b"package.py", batch)
+        self.assertIn(b"--upload-prompt %*", batch)
+        deploy = (package.REPO / "deploy-roku.bat").read_bytes()
+        self.assertIn(b"\r\n", deploy)
+        self.assertNotIn(b"\n", deploy.replace(b"\r\n", b""))
+        self.assertIn(br'call "%~dp0tv-receivers\roku\generate-ignite-tv.bat" %*', deploy)
 
     @unittest.skipUnless(os.environ.get("IGNITE_TV_BSC"), "set IGNITE_TV_BSC to a brighterscript bsc")
     def test_brightscript_compiles(self):
@@ -155,6 +168,37 @@ class InstallerTests(unittest.TestCase):
         saved = (self.archive.parent / "roku-install.json").read_text()
         self.assertEqual(json.loads(saved), {"roku_ip": "192.168.1.50"})
         self.assertNotIn("s3cret", saved)
+
+    def test_saved_address_is_reused_without_an_ip_prompt(self):
+        settings = self.archive.parent / "roku-install.json"
+        roku_install.remember_address(settings, "192.168.1.50")
+        calls = []
+        self.assertTrue(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "replace"), secret=lambda _: "pw",
+            installer=lambda *a: calls.append(a), query=lambda a: "Ignite TV"))
+        self.assertEqual(calls, [("192.168.1.50", "pw", self.archive)])
+
+    def test_explicit_address_updates_saved_ip_only_after_success(self):
+        settings = self.archive.parent / "roku-install.json"
+        roku_install.remember_address(settings, "192.168.1.50")
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y"), secret=lambda _: self.fail("must not ask"),
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: "Other app",
+            roku_ip="192.168.1.51"))
+        self.assertEqual(roku_install.remembered_address(settings), "192.168.1.50")
+        self.assertTrue(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y"), secret=lambda _: "pw",
+            installer=lambda *a: None, query=lambda a: "", roku_ip="192.168.1.51"))
+        self.assertEqual(roku_install.remembered_address(settings), "192.168.1.51")
+
+    def test_invalid_saved_address_prompts_again(self):
+        settings = self.archive.parent / "roku-install.json"
+        settings.write_text('{"roku_ip":"8.8.8.8"}')
+        calls = []
+        self.assertTrue(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.51"), secret=lambda _: "pw",
+            installer=lambda *a: calls.append(a), query=lambda a: ""))
+        self.assertEqual(calls, [("192.168.1.51", "pw", self.archive)])
 
     def test_public_addresses_are_refused(self):
         with self.assertRaises(roku_install.InstallError):
