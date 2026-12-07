@@ -1,0 +1,10 @@
+title=Ignite TV
+subtitle=Show your Ignite page on the TV
+major_version=0
+minor_version=1
+build_version=00001
+ui_resolutions=fhd
+mm_icon_focus_hd=pkg:/images/channel-icon-hd.png
+mm_icon_focus_fhd=pkg:/images/channel-icon-fhd.png
+splash_color=#101010
+splash_min_time=0

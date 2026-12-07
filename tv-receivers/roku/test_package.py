@@ -1,0 +1,153 @@
+"""Package and installer tests (stdlib only; no Roku is contacted)."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import package
+import roku_install
+
+ROOT = Path(__file__).resolve().parent
+
+
+class PackageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.out = Path(self.directory.name)
+
+    def test_the_zip_is_deterministic_and_holds_exactly_the_app(self):
+        first = package.build(self.out / "a.zip")
+        second = package.build(self.out / "b.zip")
+        self.assertEqual(first.read_bytes(), second.read_bytes(), "byte-identical rebuilds")
+        with ZipFile(first) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.namelist(), sorted(package.FILES))
+            for info in archive.infolist():
+                self.assertEqual(info.date_time, package.EPOCH)
+                self.assertEqual(info.external_attr >> 16, 0o100644)
+
+    def test_manifest_icons_and_components(self):
+        with ZipFile(package.build(self.out / "p.zip")) as archive:
+            manifest = dict(line.split("=", 1) for line in
+                            archive.read("manifest").decode("ascii").splitlines() if "=" in line)
+            self.assertEqual(manifest["title"], "Ignite TV")
+            self.assertEqual(manifest["ui_resolutions"], "fhd")
+            for resolution, size in (("hd", (290, 218)), ("fhd", (540, 405))):
+                name = "images/channel-icon-" + resolution + ".png"
+                self.assertEqual(manifest["mm_icon_focus_" + resolution], "pkg:/" + name)
+                data = archive.read(name)
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack(">II", data[16:24]), size)
+            names = set(archive.namelist())
+            for name in names:
+                if name.endswith(".xml"):
+                    root = ElementTree.fromstring(archive.read(name))
+                    for script in root.iter("script"):
+                        self.assertIn(script.get("uri").removeprefix("pkg:/"), names)
+            scene = ElementTree.fromstring(archive.read("components/IgniteTvScene.xml"))
+            self.assertIsNotNone(scene.find(".//ReceiverTask"))
+            self.assertIn("pkg:/images/wordmark.png", archive.read("components/IgniteTvScene.xml").decode())
+
+    def test_no_credentials_and_no_runtime_tie_to_fitbaus(self):
+        with ZipFile(package.build(self.out / "p.zip")) as archive:
+            for name in archive.namelist():
+                if name.endswith(".png"):
+                    continue
+                text = archive.read(name).decode("utf-8")
+                self.assertNotRegex(text.lower(), r"passw|rokudev|fitbaus|transcriber")
+                self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", text), name)
+            self.assertNotIn("config.json", archive.namelist())
+
+    def test_receiver_constants_match_the_protocol(self):
+        task = (ROOT / "components" / "ReceiverTask.brs").read_text()
+        import igtv
+        self.assertIn(f"return {igtv.PORT}", task)
+        self.assertIn(f"return {igtv.MAX_HEADER}", task)
+        self.assertIn(f"return {igtv.MAX_BODY}", task)
+        for prefix in ("IGTV1|auth|", "IGTV1|pair|", "IGTV1|key|", "IGTV1|welcome|"):
+            self.assertIn(prefix, task)
+
+    def test_launchers(self):
+        shell = (ROOT / "generate-ignite-tv.sh").read_text()
+        self.assertTrue(shell.startswith("#!/usr/bin/env sh"))
+        self.assertTrue(os.access(ROOT / "generate-ignite-tv.sh", os.X_OK))
+        batch = (ROOT / "generate-ignite-tv.bat").read_bytes()
+        self.assertIn(b"\r\n", batch)
+        self.assertNotIn(b"\n", batch.replace(b"\r\n", b""), "CRLF line endings only")
+        self.assertIn(b"package.py", batch)
+
+    @unittest.skipUnless(os.environ.get("IGNITE_TV_BSC"), "set IGNITE_TV_BSC to a brighterscript bsc")
+    def test_brightscript_compiles(self):
+        app = self.out / "app"
+        for name in package.FILES:
+            (app / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, app / name)
+        result = subprocess.run([os.environ["IGNITE_TV_BSC"], "--rootDir", str(app), "--createPackage",
+                                 "false", "--stagingDir", str(self.out / "staging")],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotRegex(result.stdout, r"\berror\b")
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.archive = Path(self.directory.name) / "ignite-tv.zip"
+        self.archive.write_bytes(b"PK zip")
+
+    def answers(self, *values):
+        values = list(values)
+        return lambda text: values.pop(0)
+
+    def test_default_answer_installs_nothing(self):
+        calls = []
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers(""), secret=lambda _: "pw",
+            installer=lambda *a: calls.append(a), query=lambda a: ""))
+        self.assertEqual(calls, [])
+
+    def test_replacing_an_installed_app_requires_typing_replace(self):
+        for reported in ("Fitbaus Read Along TV", None):
+            calls = []
+            self.assertFalse(roku_install.upload_prompt(
+                self.archive, prompt=self.answers("y", "192.168.1.50", "y"), secret=lambda _: "pw",
+                installer=lambda *a: calls.append(a), query=lambda a: reported))
+            self.assertEqual(calls, [], f"not replaced without 'replace' ({reported})")
+
+    def test_confirmed_install_remembers_only_the_address(self):
+        calls = []
+        self.assertTrue(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50", "replace"),
+            secret=lambda _: "s3cret-pw", installer=lambda *a: calls.append(a),
+            query=lambda a: "Fitbaus Read Along TV"))
+        self.assertEqual(calls, [("192.168.1.50", "s3cret-pw", self.archive)])
+        saved = (self.archive.parent / "roku-install.json").read_text()
+        self.assertEqual(json.loads(saved), {"roku_ip": "192.168.1.50"})
+        self.assertNotIn("s3cret", saved)
+
+    def test_public_addresses_are_refused(self):
+        with self.assertRaises(roku_install.InstallError):
+            roku_install.upload_prompt(self.archive, prompt=self.answers("y", "8.8.8.8"),
+                                       secret=lambda _: "pw", installer=lambda *a: None,
+                                       query=lambda a: "")
+
+    def test_install_success_must_be_explicit(self):
+        roku_install.confirm_success(b"<html><body><font>Install Success.</font></body></html>")
+        for body in (b"<html>OK</html>", b"Install Success. Install Failure: compile error"):
+            with self.assertRaises(roku_install.InstallError):
+                roku_install.confirm_success(body)
+
+
+if __name__ == "__main__":
+    unittest.main()

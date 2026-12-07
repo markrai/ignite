@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ignite TV (FHD, 1920 x 1080): the shared page, the waiting and pairing screens, and an overlay. -->
+<component name="IgniteTvScene" extends="Scene">
+    <script type="text/brightscript" uri="pkg:/components/IgniteTvScene.brs" />
+    <children>
+        <Rectangle width="1920" height="1080" color="0x101010FF" />
+
+        <!-- The page fills the screen height, keeping its aspect ratio. -->
+        <Poster id="page" width="1920" height="1080" loadDisplayMode="scaleToFit" visible="false" />
+
+        <Group id="waiting">
+            <Poster translation="[705,250]" width="510" height="173" uri="pkg:/images/wordmark.png" />
+            <Label id="headline" translation="[160,500]" width="1600" height="70" horizAlign="center" color="0xF2F1EEFF" font="font:LargeBoldSystemFont" text="Ignite TV" />
+            <Label id="instruction" translation="[160,590]" width="1600" height="120" horizAlign="center" wrap="true" color="0xC8C6C0FF" font="font:MediumSystemFont" />
+            <Label id="code" translation="[160,720]" width="1600" height="140" horizAlign="center" color="0xFFFFFFFF" font="font:LargestSystemFont" />
+            <Label id="details" translation="[160,940]" width="1600" height="40" horizAlign="center" color="0x8A8882FF" font="font:SmallSystemFont" />
+        </Group>
+
+        <!-- OK shows or hides this bar over the page. -->
+        <Group id="overlay" visible="false">
+            <Rectangle translation="[0,960]" width="1920" height="120" color="0x000000D0" />
+            <Label id="overlayTitle" translation="[60,980]" width="1200" height="40" color="0xF2F1EEFF" font="font:MediumBoldSystemFont" />
+            <Label id="overlayPage" translation="[1260,980]" width="600" height="40" horizAlign="right" color="0xF2F1EEFF" font="font:MediumSystemFont" />
+            <Label id="overlayHint" translation="[60,1025]" width="1800" height="34" color="0xA8A6A0FF" font="font:SmallSystemFont" />
+        </Group>
+
+        <!-- Native screensaver suppression while a page is shown; no media is ever loaded. -->
+        <Video id="keepAwake" visible="false" disableScreenSaver="false" />
+        <ReceiverTask id="receiver" />
+    </children>
+</component>

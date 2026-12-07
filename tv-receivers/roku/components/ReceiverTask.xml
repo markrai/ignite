@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Ignite TV receiver (PROTOCOL.md): listens on TCP 8790 while the app is open. -->
+<component name="ReceiverTask" extends="Task">
+    <interface>
+        <!-- Task to scene. -->
+        <field id="status" type="assocarray" alwaysNotify="true" />
+        <field id="page" type="assocarray" alwaysNotify="true" />
+        <!-- Scene to task. -->
+        <field id="keyPress" type="string" alwaysNotify="true" />
+        <field id="shown" type="integer" alwaysNotify="true" />
+        <field id="failed" type="integer" alwaysNotify="true" />
+        <field id="quit" type="boolean" alwaysNotify="true" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/components/ReceiverTask.brs" />
+</component>

@@ -1,0 +1,131 @@
+# Ignite TV (Roku receiver)
+
+Ignite TV shows the page open in Ignite on a Kindle (an EPUB, PDF or CBZ page, or a notebook page)
+on a Roku TV on the same local network, and lets the Roku remote turn pages. This directory holds
+the native Roku app, the protocol it speaks ([PROTOCOL.md](PROTOCOL.md)), a synthetic sender that
+stands in for the Kindle, and the packaging tools.
+
+Status: **FT.4D.1**. The receiver, protocol, pairing, synthetic sender and packaging are complete
+and tested on the host. The Kindle sender (books FT.4D.2, notebooks FT.4D.3) is not built yet. The
+receiver has not run on a Roku: everything below under "Physical acceptance" is still to do.
+
+## Architecture (FT.4D.1 audit)
+
+**Direct LAN, Kindle connects out.** The Roku app listens on TCP 8790 while it is open; the Kindle
+connects to it. There is no relay and no server.
+
+- The Kindle firewall drops unsolicited inbound traffic (`discovery.rs` documents it and opens a
+  narrow, temporary mDNS rule for Ignite Server discovery). Outbound TCP already works (sync uses
+  it). So the Kindle never listens, exposes no document endpoint, and needs no firewall change.
+- FITBAUS has the Roku poll an HTTP relay (Transcriber). Copying that would have meant either the
+  Kindle serving HTTP (a firewall hole on the Kindle while casting) or a mandatory relay. Ignite
+  Server could relay, but it is optional for Ignite, and pages would then cross a server for no
+  benefit. It is not needed.
+- The Roku keeps the remote's keys on the same connection, so navigation needs no second channel
+  and no polling. A sender keeps a connection only while the user is sharing.
+- **Discovery**: the Kindle probes its own private /24 for port 8790, in one bounded pass, only while
+  the user is choosing a TV. Each open receiver answers with its name and id. Roku's own discovery
+  (SSDP) and mDNS answer by UDP, which the Kindle firewall drops without a new rule; they are not
+  used. A receiver must be open on the TV to be found, which is also when it can show pages.
+- **Authorization**: the first connection from a Kindle shows a 6-digit code on the TV, typed once on
+  the Kindle. Both keep a key for that pair; later connections authenticate silently. Every frame
+  after the handshake is MAC-authenticated and sequence-numbered (stale, duplicate, replayed and
+  other-session frames end the session). No account, cloud service or repeated login.
+- **Pages, not video**: the Kindle sends a page image only when what it shows changes: grayscale
+  PNG, at most 1920 × 1080 and 4 MiB, fitted with its aspect ratio. Never the framebuffer, never
+  chrome or menus.
+
+What is reused from FITBAUS: the SceneGraph scene and Task split, the `Video.disableScreenSaver`
+keep-awake technique (no media loaded), the prompted sideload with Digest authentication and an
+explicit "Install Success" check, private-LAN-only addresses, and the Windows launcher pattern.
+Ignite TV has no runtime dependency on FITBAUS.
+
+## Build and install
+
+```sh
+python3 tv-receivers/roku/package.py                  # target/ignite-tv/ignite-tv.zip (deterministic)
+tv-receivers/roku/generate-ignite-tv.sh               # Linux: build, then offer a prompted sideload
+tv-receivers\roku\generate-ignite-tv.bat              # Windows: the same; --zip-only skips the prompt
+```
+
+The package contains no credentials or configuration; pairing happens at runtime.
+
+**A Roku holds one sideloaded developer app. Installing Ignite TV replaces it, for example the FITBAUS
+receiver.** The prompt defaults to No, asks the Roku which developer app it has (Roku ECP
+`/query/apps`) and installs only after you type `replace`. The developer password (user `rokudev`)
+is read at a hidden prompt and never stored; only the TV's address is remembered, in
+`target/ignite-tv/roku-install.json`. The developer installer uses HTTP Digest, not TLS: trusted LAN
+only. You can also upload the ZIP yourself at `http://<roku-ip>` (Development Application Installer).
+
+## Synthetic sender
+
+```sh
+python3 tv-receivers/roku/synthetic_sender.py discover --interface <this computer's LAN IPv4>
+python3 tv-receivers/roku/synthetic_sender.py send --receiver <roku IPv4> [--pages 12] [--rtl]
+```
+
+Open Ignite TV on the Roku first. On the first `send`, type the code the TV shows. Test pages have a
+large page number, the reading direction and a gray band. Ctrl+C clears the TV and ends the session.
+Pairings are kept in `~/.config/ignite-tv/synthetic-sender.json` (mode 0600).
+
+## Remote
+
+| Key | Effect |
+|---|---|
+| RIGHT / LEFT | next / previous page; mirrored for right-to-left (manga) books |
+| FAST FORWARD / REWIND | next / previous in reading order, whatever the direction |
+| OK | show or hide the title and page overlay |
+| BACK | leave Ignite TV normally |
+
+Keys go to the Kindle, which turns the page through its own navigation and sends the new page; the
+TV never changes a document. At most 10 keys per second are forwarded. UP/DOWN do nothing yet
+(TV-only zoom is optional and deferred).
+
+## Lifecycle
+
+- The receiver listens only while the app is open; leaving it closes every connection.
+- When a session ends (the Kindle stops sharing or sleeps, Wi-Fi drops, 30 s of silence, a protocol
+  error), the TV removes the page and its stored images and returns to the waiting screen.
+- The screensaver is suppressed only while a page is on screen, and released when the session ends.
+- A newly authenticated Kindle replaces the current session. At most 3 connections at once; at most
+  8 paired Kindles are remembered (registry `ignite_tv`).
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tv-receivers/roku -p "test_*.py"
+IGNITE_TV_BSC=/path/to/bsc python3 -m unittest discover -s tv-receivers/roku -p "test_*.py"  # also compiles the BrightScript
+```
+
+They cover the protocol vectors, framing limits and MACs, sequence rules, key mapping by direction,
+pairing (right code, wrong code, impostor receiver, reconnect without a code), replayed frames from
+another session, discovery probes, page images, the private pairing store, deterministic packaging,
+manifest and icons, the absence of credentials and FITBAUS references, launchers and the installer
+prompts. The sender is exercised against a loopback receiver written to the same rules as
+`ReceiverTask.brs`; that does not prove the BrightScript, which only a Roku can.
+
+## Physical acceptance (pending)
+
+Needs your approval to install (it replaces the sideloaded app). Then, with the synthetic sender:
+
+1. Ignite TV opens, shows the wordmark, the TV's name, address and id; BACK leaves.
+2. `discover` lists the TV. `send` shows a 6-digit code on the TV; a wrong code is refused and nothing
+   is shown; the right code shows page 1.
+3. RIGHT/LEFT and FAST FORWARD/REWIND turn pages; `--rtl` mirrors LEFT/RIGHT only. Fast repeated
+   presses are all followed. The page fills the height, sharp and with the gray band intact.
+4. OK toggles the overlay. Leave the TV untouched past its screensaver delay: the page stays.
+5. A second `send` connects without a code. Ctrl+C: the TV clears at once. Kill the sender
+   (`kill -9`) or unplug the computer's network: the TV clears within about 30 s, then the
+   screensaver is allowed again.
+6. Reopen the app after leaving it: it waits again and the previous pairing still works.
+
+Record the Roku model, OS version and anything unexpected.
+
+## Not established
+
+- Roku behaviour of the listening socket, grayscale PNG decoding, `disableScreenSaver` without media,
+  and display timing are unverified until physical acceptance.
+- No encryption: pages cross the LAN in clear, and a captured pairing exchange can be brute-forced
+  (10⁶ codes). Trusted private networks only. See PROTOCOL.md.
+- The receiver accepts connections from any address that reaches it; only paired senders can show
+  anything. Do not forward port 8790.
