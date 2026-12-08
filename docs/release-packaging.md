@@ -69,7 +69,9 @@ and the official host script enables Books. Because of that:
   Without `.git`, the build checks the MuPDF tree against the archive's own
   `SOURCE-PROVENANCE.txt` (recorded MuPDF revision, manifest digest) and
   `SOURCE-MANIFEST.sha256` (every file, mode and symlink; nothing extra) instead of
-  `git submodule status`; CI runs that check on every extracted archive. External prerequisites,
+  `git submodule status`; the notices generator uses the same validated revision. CI checks
+  every extracted archive and runs the complete packaging procedure in the separate
+  Kindle corresponding-source rebuild job. External prerequisites,
   which are not in the archive and are fetched by digest or checksum: Docker with the
   digest-pinned `rust:1-bullseye` image; the fixed Debian snapshot (`DEBIAN_SNAPSHOT` in
   `tools/ci/mupdf_build_env.sh`) for clang/libclang, the ARM cross GCC/binutils, make and python3;
