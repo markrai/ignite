@@ -46,6 +46,9 @@ mod runtime_staging;
 #[cfg(unix)]
 mod updater_lock;
 
+#[cfg(unix)]
+mod storage_transition;
+
 #[cfg(all(test, unix))]
 mod lock_test_support;
 
@@ -67,6 +70,11 @@ mod unix_main {
         ack_value, relay_line_for_powerd_event, request_id_from_payload, result_property,
         runresult_value, unrequested_exit_reason, DisplayMonitor, CHILD_DISPLAY_EVENTS_FLAG,
         EVENT_EXITING_SCREENSAVER, EVENT_GOING_TO_SCREENSAVER, KINDLE_HOME_APP_URI, POWERD,
+    };
+    use crate::storage_transition::{
+        run_bounded, wait_or_kill, StopOutcome, StorageAction, StorageEvent, StorageTransition,
+        HELPER_BUDGET, KILL_REAP_BUDGET, PROP_DEFER_UNMOUNT, PROP_READY_TO_UNMOUNT,
+        STORAGE_SHUTDOWN_BUDGET, VOLUMD,
     };
     use std::ffi::CStr;
     use std::io::Write;
@@ -100,6 +108,8 @@ mod unix_main {
     static EVIDENCE_IDENTITY: OnceLock<(String, Option<PathBuf>)> = OnceLock::new();
     /// RAM-first log routing for this session (U1B.1a); absent = storage route (pre-U1B.1a).
     static RAM_LOGS: OnceLock<crate::log_sink::RamLogs> = OnceLock::new();
+    /// FT.5B.2b: USB drive-mode state for this host process (see `storage_transition`).
+    static STORAGE: Mutex<StorageTransition> = Mutex::new(StorageTransition::new());
 
     /// Internal re-exec handoff from the installed host to its staged generation (U1B.1).
     #[derive(Debug, Clone)]
@@ -950,6 +960,129 @@ mod unix_main {
         }
     }
 
+    /// FT.5B.2b: a volumd storage notice. Advisory and possibly late, duplicated or missing:
+    /// crash safety comes from runtime staging, not from this callback. Only bookkeeping happens
+    /// on the LIPC thread; the leave itself runs on its own thread so `unload` stays responsive.
+    unsafe extern "C" fn on_volumd_event(
+        _lipc: LipcHandle,
+        name: *const c_char,
+        event: *mut c_void,
+        _data: *mut c_void,
+    ) -> LIPCcode {
+        let name = cstr(name).to_string();
+        let param = lib().event_int_param(event);
+        let Some(parsed) = StorageEvent::parse(&name, param) else {
+            return LIPC_OK;
+        };
+        let (action, label) = {
+            let mut storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner());
+            let action = storage.observe(parsed);
+            (action, storage.label())
+        };
+        state().log(&format!(
+            "storage_event name={name} param={} state={label}",
+            param.map_or_else(|| "none".to_owned(), |value| value.to_string())
+        ));
+        if let StorageAction::Leave { defer } = action {
+            if let Err(error) = std::thread::Builder::new()
+                .name("storage-leave".into())
+                .spawn(move || run_storage_leave(defer))
+            {
+                state().log(&format!("storage_leave_spawn_failed err={error}"));
+            }
+        }
+        LIPC_OK
+    }
+
+    fn set_volumd_property(property: &str) -> bool {
+        match run_bounded(
+            Command::new("lipc-set-prop").args(["-i", VOLUMD, property, "1"]),
+            HELPER_BUDGET,
+        ) {
+            Ok(ok) => {
+                state().log(&format!("storage_volumd_set prop={property} ok={ok}"));
+                ok
+            }
+            Err(error) => {
+                state().log(&format!("storage_volumd_set prop={property} err={error}"));
+                false
+            }
+        }
+    }
+
+    /// One bounded graceful leave: optional deferral, SIGTERM with a short budget (then SIGKILL),
+    /// release, and the established handoff to Kindle Home so appmgrd unloads Ignite.
+    fn run_storage_leave(defer: bool) {
+        state().log(&format!("storage_leave begin defer={defer}"));
+        let deferred = defer && set_volumd_property(PROP_DEFER_UNMOUNT);
+        let stopped = stop_child_for_storage();
+        if deferred {
+            set_volumd_property(PROP_READY_TO_UNMOUNT);
+        }
+        // Only a foreground session hands the panel back; a paused Ignite has no child, and
+        // forcing Home then would disturb whatever the user is doing.
+        if stopped && !state().done.load(Ordering::SeqCst) {
+            handoff_to_kindle_home();
+        }
+        state().log(&format!("storage_leave done child_stopped={stopped}"));
+    }
+
+    /// SIGTERM the child (its ordinary shutdown: input stops, pending notebook and reader state
+    /// is saved through the existing contracts) and wait at most [`STORAGE_SHUTDOWN_BUDGET`],
+    /// then SIGKILL. Returns whether a child was running. The session is recorded as
+    /// interrupted, never as an ordinary stop, so it can never qualify an install.
+    fn stop_child_for_storage() -> bool {
+        let mut guard = match state().child.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let Some(sup) = guard.as_mut() else {
+            return false;
+        };
+        let Some(pid) = sup.child.as_ref().map(std::process::Child::id) else {
+            state().log("storage_child_stop skipped reason=no_child");
+            return false;
+        };
+        if let Some(health) = sup.health.as_mut() {
+            let attempt = health.attempt().to_owned();
+            let after = health.interrupted();
+            state().log(&format!(
+                "launch_health attempt={attempt} pid={pid} state={} reason=storage_transition",
+                after.as_str()
+            ));
+        }
+        sup.events = None;
+        state().log(&format!(
+            "child_stop reason=storage pid={pid} signal=SIGTERM budget_ms={}",
+            STORAGE_SHUTDOWN_BUDGET.as_millis()
+        ));
+        if let Err(e) = signal_term(pid) {
+            state().log(&format!("child_sigterm_failed pid={pid} err={e}"));
+        }
+        let child = sup.child.as_mut().expect("child checked above");
+        let outcome = wait_or_kill(
+            child,
+            STORAGE_SHUTDOWN_BUDGET,
+            KILL_REAP_BUDGET,
+            Duration::from_millis(20),
+        );
+        state().log(&format!(
+            "child_exited pid={pid} reason=storage outcome={outcome:?}"
+        ));
+        if let Some(evidence) = sup.evidence.as_mut() {
+            evidence.record_interrupted(Instant::now());
+        }
+        // Even an unreaped child is abandoned: nothing may wait on storage that is gone.
+        if matches!(outcome, StopOutcome::Unreaped { .. }) {
+            state().log(&format!("storage_child_unreaped pid={pid} action=abandon"));
+        }
+        sup.child = None;
+        sup.health = None;
+        sup.evidence = None;
+        sup.running_activity = None;
+        true
+    }
+
     unsafe extern "C" fn on_load(
         lipc: LipcHandle,
         property: *const c_char,
@@ -1398,6 +1531,17 @@ mod unix_main {
             }
         }
 
+        if !args.probe {
+            for event in crate::storage_transition::SUBSCRIBED_EVENTS {
+                match lib().subscribe(handle, VOLUMD, event, Some(on_volumd_event as _)) {
+                    Ok(()) => state().log(&format!("subscribed source={VOLUMD} event={event}")),
+                    Err(e) => state().log(&format!(
+                        "subscribe_failed source={VOLUMD} event={event} err={e}"
+                    )),
+                }
+            }
+        }
+
         let run = runresult_value(&args.service);
         if let Err(e) = lib().set_string(handle, APPMGRD, "runresult", &run) {
             state().log(&format!("runresult_failed err={e}"));
@@ -1427,7 +1571,17 @@ mod unix_main {
         }
         // Post-shutdown path (not inside on_unload): host generation is still live for
         // DecisionBoundary confirmation; child is already reaped.
-        run_post_shutdown_work();
+        // FT.5B.2b: never qualify or install against storage that is (or was this session) in
+        // USB drive mode.
+        let storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if storage.permits_post_shutdown_work() {
+            run_post_shutdown_work();
+        } else {
+            state().log(&format!(
+                "post_shutdown_skipped reason=storage_transition state={}",
+                storage.label()
+            ));
+        }
         lib().close(handle);
         std::process::exit(0);
     }

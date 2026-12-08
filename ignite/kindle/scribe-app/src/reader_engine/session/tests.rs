@@ -687,3 +687,125 @@ fn reflowable_pages_ignore_fixed_framing() {
     assert!(!framed.placement.pans());
     assert!(session.crops.is_empty());
 }
+
+// FT.5B.2b: USB drive mode takes the userstore away while a book is open. Storage loss must
+// never be acknowledged as a durable save, and must never replace the last durable position
+// with anything the reader did not display.
+
+fn three_page_cbz() -> Vec<u8> {
+    stored_zip(&[
+        ("p1.pgm", b"P5\n2 2\n255\n\x00\xff\x80\x40"),
+        ("p2.pgm", b"P5\n2 2\n255\n\xff\x00\x40\x80"),
+        ("p3.pgm", b"P5\n2 2\n255\n\x80\x80\x80\x80"),
+    ])
+}
+
+fn storage_loss_formats() -> [(&'static str, Vec<u8>); 3] {
+    [
+        ("book.epub", epub_fixture("")),
+        ("book.pdf", framed_pdf()),
+        ("book.cbz", three_page_cbz()),
+    ]
+}
+
+fn saved_page(status: &OpenStatus) -> Option<u32> {
+    match status {
+        OpenStatus::Saved(Restore::Exact { page, .. }) => Some(*page),
+        _ => None,
+    }
+}
+
+#[test]
+fn storage_loss_never_replaces_the_last_durable_position() {
+    for (name, bytes) in storage_loss_formats() {
+        let fixture = Fixture::new(name, &bytes);
+        let mut session = fixture.open(NARROW);
+        assert!(session.page_count() >= 3, "{name}");
+        session.navigate_to(1).unwrap();
+        fixture.confirm(&mut session);
+        assert_eq!(
+            session.save_displayed().unwrap(),
+            SaveStatus::Saved(1),
+            "{name}"
+        );
+
+        // The positions directory vanishes (replaced, so nothing can recreate it).
+        let away = fixture.store_root.with_extension("away");
+        fs::rename(&fixture.store_root, &away).unwrap();
+        fs::write(&fixture.store_root, b"").unwrap();
+        session.navigate_to(2).unwrap();
+        fixture.confirm(&mut session);
+        assert!(
+            session.save_displayed().is_err(),
+            "{name}: a failed save is not durable"
+        );
+        assert!(
+            session.save_displayed().is_err(),
+            "{name}: nor is its retry"
+        );
+        drop(session);
+
+        // Storage returns: the last durable position is intact and exact.
+        fs::remove_file(&fixture.store_root).unwrap();
+        fs::rename(&away, &fixture.store_root).unwrap();
+        let reopened = fixture.open(NARROW);
+        assert_eq!(
+            saved_page(reopened.status()),
+            Some(1),
+            "{name}: {:?}",
+            reopened.status()
+        );
+    }
+}
+
+#[test]
+fn an_open_book_whose_storage_vanishes_fails_cleanly_and_saves_only_what_was_displayed() {
+    for (name, bytes) in storage_loss_formats() {
+        let fixture = Fixture::new(name, &bytes);
+        let mut session = fixture.open(NARROW);
+        session.navigate_to(1).unwrap();
+        fixture.confirm(&mut session);
+        assert_eq!(
+            session.save_displayed().unwrap(),
+            SaveStatus::Saved(1),
+            "{name}"
+        );
+
+        // The document's bytes become unreadable through the open handle (same inode).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture.path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let expected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Whatever MuPDF still has cached may render; nothing may panic, and a save may
+            // only record a page that was actually displayed.
+            if session.navigate_to(2).is_err() {
+                return 1;
+            }
+            let Ok(rendered) = session.render_selected(260, 360) else {
+                return 1;
+            };
+            if session.acknowledge_displayed(rendered.token).is_err() {
+                return 1;
+            }
+            match session.save_displayed() {
+                Ok(SaveStatus::Saved(_)) => 2,
+                _ => 1,
+            }
+        }))
+        .unwrap_or_else(|_| panic!("{name}: storage loss panicked the reader"));
+        drop(session);
+
+        // Storage returns with the same content.
+        fs::write(&fixture.path, &bytes).unwrap();
+        let reopened = fixture.open(NARROW);
+        assert_eq!(
+            saved_page(reopened.status()),
+            Some(expected),
+            "{name}: {:?}",
+            reopened.status()
+        );
+    }
+}

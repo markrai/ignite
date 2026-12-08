@@ -47,6 +47,7 @@ type FnLipcGetErrorString = unsafe extern "C" fn(LIPCcode) -> *const c_char;
 type FnLipcGetStringProperty =
     unsafe extern "C" fn(LipcHandle, *const c_char, *const c_char, *mut *mut c_char) -> LIPCcode;
 type FnLipcFreeString = unsafe extern "C" fn(*mut c_char);
+type FnLipcGetIntParam = unsafe extern "C" fn(*mut c_void, *mut c_int) -> LIPCcode;
 type FnLipcSubscribeExt = unsafe extern "C" fn(
     LipcHandle,
     *const c_char,
@@ -67,6 +68,9 @@ pub struct LipcLib {
     /// symbols still loads; the monitor then reports an unknown initial state.
     get_string: Option<FnLipcGetStringProperty>,
     free_string: Option<FnLipcFreeString>,
+    /// Optional: reads an event's integer parameter (volumd `driveModeStateChanged`, FT.5B.2b).
+    /// Without it the storage transition waits for `userstoreUnAvailable` instead.
+    get_int_param: Option<FnLipcGetIntParam>,
 }
 
 impl LipcLib {
@@ -100,6 +104,10 @@ impl LipcLib {
                 .get::<FnLipcFreeString>(b"LipcFreeString\0")
                 .ok()
                 .map(|f| *f);
+            let get_int_param = lib
+                .get::<FnLipcGetIntParam>(b"LipcGetIntParam\0")
+                .ok()
+                .map(|f| *f);
             Ok(Self {
                 _lib: lib,
                 open_ex,
@@ -110,6 +118,7 @@ impl LipcLib {
                 subscribe_ext,
                 get_string,
                 free_string,
+                get_int_param,
             })
         }
     }
@@ -205,6 +214,18 @@ impl LipcLib {
             .into_owned();
         unsafe { free(value) };
         Ok(text)
+    }
+
+    /// The first integer parameter of an event delivered to an event callback, if the library
+    /// offers `LipcGetIntParam` and the event carries one.
+    pub fn event_int_param(&self, event: *mut c_void) -> Option<i32> {
+        let get = self.get_int_param?;
+        if event.is_null() {
+            return None;
+        }
+        let mut value: c_int = 0;
+        let code = unsafe { get(event, &mut value) };
+        (code == LIPC_OK).then_some(value)
     }
 
     /// Subscribe to one named event from `source` (callbacks run on the LIPC thread).
