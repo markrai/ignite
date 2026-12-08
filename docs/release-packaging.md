@@ -38,6 +38,15 @@ Neither metadata file is a new build artifact, and promotion never modifies the 
 GitHub also attaches source archives. The developer/support ZIP may be produced
 locally; it is **not** a Release asset.
 
+**Reader-enabled releases (not yet implemented).** Once the Kindle app links MuPDF (`reader`
+feature), GitHub's automatic source archives are no longer complete corresponding source: they
+omit the `vendor/mupdf-sys/mupdf` submodule and its recursive third-party submodules, which are
+fetched from Artifex's repositories. Before the first reader-enabled public release, the release
+must also provide a complete source archive of the tagged commit with all submodules at their
+recorded revisions (or an equivalent, maintainer-controlled mirror), and the installer payload
+must carry `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES.md`. See
+[`../ignite/assets/THIRD_PARTY_NOTICES.md`](../ignite/assets/THIRD_PARTY_NOTICES.md).
+
 Authenticated Kindle update metadata and the offline procedure are specified in
 [`kindle-release-manifest.md`](kindle-release-manifest.md). The code path is implemented, but the
 production public-key pin is still `UNPROVISIONED`; **Promote release is intentionally blocked**
