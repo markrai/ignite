@@ -331,7 +331,12 @@ Do **not** treat the following as decided by this slice:
    second signing system is added. The local Option A path may still name the ceremony's
    `promote-authenticated-assets/` via `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR` (never
    together with the binding-signature input); its evidence and binding must be
-   byte-identical to the rebuilt ones, so stale or foreign bundles refuse.
+   byte-identical to the rebuilt ones, so bundles for different Kindle content refuse.
+   The release and binding signatures authenticate Kindle content, not the CI commit/run ID
+   or Linux/source archives. CI provenance is independently established through the trusted
+   run lookup, measurement/association checks and explicit recorded hashes. Byte-identical
+   installers and profiles can produce identical signatures across different runs; this is
+   intentional for compatibility with the existing Kindle verification format.
 6. **Failure recovery** — revoke/re-pin procedure if a signature or pin is
    compromised; policy for yanking a bad GitHub Release tag.
 

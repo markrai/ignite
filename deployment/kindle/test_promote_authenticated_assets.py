@@ -138,6 +138,43 @@ def test_measurement_without_provenance_refuses(tmp_path: Path, candidate) -> No
         _assemble(bare, tmp_path / "out", binding_signature_hex=sig_hex)
 
 
+@pytest.mark.parametrize(("field", "value"), [("source_revision", "f" * 40), ("workflow_run_id", "100")])
+def test_signatures_authenticate_content_not_ci_identity(tmp_path: Path, candidate, field, value) -> None:
+    artifacts, prepared, root, sig_hex = candidate
+    other = tmp_path / "identical-content"
+    shutil.copytree(artifacts, other)
+    meas = next(other.glob("*measurement*"))
+    original = meas.read_bytes()
+    previous = SOURCE_REV if field == "source_revision" else RUN_ID
+    meas.write_bytes(original.replace(f"{field}={previous}\n".encode(), f"{field}={value}\n".encode()))
+    assert meas.read_bytes() != original
+    changed = prepare_ceremony(
+        tag=TAG, ci_artifacts=other,
+        expected_source_revision=value if field == "source_revision" else SOURCE_REV,
+    )
+    assert changed.measurement_sha256 != prepared.measurement_sha256
+    assert changed.scriptlet_sha256 == prepared.scriptlet_sha256
+    assert changed.evidence == prepared.evidence
+    assert changed.publication_binding == prepared.publication_binding
+    assert changed.release_manifest == prepared.release_manifest
+    with pytest.raises(AssembleError, match="does not name the promoted"):
+        _assemble(other, tmp_path / "wrong-identity", binding_signature_hex=sig_hex)
+    out = tmp_path / "matching-identity"
+    _assemble(other, out, binding_signature_hex=sig_hex,
+              **({"commit": value} if field == "source_revision" else {"run_id": value}))
+    release_sig = sign_release_manifest(
+        prepared.release_manifest, private_key_path=root.private_key_path, public_key=root.public_key
+    )
+    authenticated = authenticate_publication_chain_with_key(
+        release_manifest=changed.release_manifest, release_signature=release_sig,
+        binding_manifest=(out / NAMES["publication_binding"]).read_bytes(),
+        binding_signature=(out / NAMES["binding_signature"]).read_bytes(),
+        publication_evidence=(out / NAMES["publication_evidence"]).read_bytes(),
+        expected_tag=TAG, public_key=root.public_key,
+    )
+    assert authenticated.release.sha256 == prepared.scriptlet_sha256
+
+
 def test_cli(tmp_path: Path, candidate, capsys) -> None:
     artifacts, _prepared, _root, sig_hex = candidate
     out = tmp_path / "cli"

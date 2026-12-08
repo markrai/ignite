@@ -321,6 +321,40 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  kindle-source-rebuild:
+    name: Kindle corresponding-source rebuild
+    needs: kindle-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ignite-source-release
+          path: source-release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rebuild the official installer from the published-format archive without Git
+        env:
+          IGNITE_DROPBEAR_FORCE: "1"
+        run: |
+          set -euo pipefail
+          cd source-release
+          shopt -s nullglob
+          archives=(ignite-*-source.tar.gz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          sha256sum -c "$archive.sha256"
+          tar -xzf "$archive"
+          cd "${archive%.tar.gz}"
+          test ! -e .git
+          v="$(tr -d '[:space:]' <ignite/VERSION)"
+          bash scripts/kindle/package-release.sh --out-root target/package/kindle-from-source
+          (cd target/package/kindle-from-source && sha256sum -c "Install Ignite v$v.sha256")
+          python3 deployment/kindle/validate_stage.py --sfx "target/package/kindle-from-source/Install Ignite v$v.sh" --version "$v"
+          python3 deployment/kindle/release_notices.py check --notices target/kindle-notices/NOTICES.txt
+          grep -qx PRODUCTION_ARMV7_OK target/kindle-release/evidence/production-armv7.txt
+
   ignite-web:
     name: ignite-web production build
     runs-on: ubuntu-latest

@@ -3,9 +3,10 @@
 # Slice 3k: also requires the offline ceremony's publication evidence, binding and binding
 # signature, verified against the repository production pin. FT.5B.3a: no files are handed
 # to this workflow. Promotion rebuilds evidence and binding from the CI run's own Scriptlet
-# and packaging measurement (bound to the recorded commit and run) and attaches the two
-# offline signatures supplied below as hex. A missing, stale, mismatched or tampered
-# signature refuses; nothing private ever reaches GitHub. Fixture-signed assets never qualify.
+# and packaging measurement (cross-checked against the recorded commit and run) and attaches
+# the two offline content signatures. CI identity is verified separately, not signed by these
+# Kindle signatures. Missing, content-mismatched or tampered signatures refuse; nothing private
+# ever reaches GitHub. Fixture-signed assets never qualify.
 # Inputs reach shell steps through env only, never through ${{ }} inside run scripts.
 name: Promote release
 

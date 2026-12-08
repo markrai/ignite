@@ -213,6 +213,18 @@ def _mutate(root: Path, name: str) -> None:
         manifest.write_bytes(manifest.read_bytes() + b"\n")
 
 
+def test_archive_mode_notices_revision_without_git(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "deployment" / "kindle"))
+    import release_notices as rn
+
+    root = _extracted_archive(tmp_path / "notices")
+    assert not (root / ".git").exists()
+    assert rn.mupdf_revision(root) == _env_value("MUPDF_NATIVE_REVISION")
+    _mutate(root, "tampered")
+    with pytest.raises(rn.NoticesError, match="source validation failed"):
+        rn.mupdf_revision(root)
+
+
 def test_archive_mode_source_check(tmp_path: Path) -> None:
     ok = _check(_extracted_archive(tmp_path / "intact"))
     assert ok.returncode == 0, ok.stderr

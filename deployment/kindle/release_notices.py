@@ -178,6 +178,22 @@ def linked_crates(repo: Path, metadata: dict) -> list[Crate]:
 
 
 def mupdf_revision(repo: Path) -> str:
+    if not (repo / ".git").exists():
+        try:
+            result = subprocess.run(
+                ["bash", "-c", '. tools/ci/mupdf_build_env.sh && mupdf_verify_sources "$PWD"'],
+                cwd=repo, capture_output=True, text=True,
+            )
+        except OSError as exc:
+            raise NoticesError(f"cannot validate extracted MuPDF sources: {exc}") from exc
+        revisions = re.findall(r"^mupdf_native_revision=([0-9a-f]{40})$", result.stdout, re.MULTILINE)
+        if (
+            result.returncode != 0
+            or len(revisions) != 1
+            or "mupdf_source=corresponding-source-archive" not in result.stdout.splitlines()
+        ):
+            raise NoticesError("extracted MuPDF source validation failed: " + result.stderr.strip())
+        return revisions[0]
     result = subprocess.run(
         ["git", "-C", str(repo / MUPDF_DIR), "rev-parse", "HEAD"],
         capture_output=True,

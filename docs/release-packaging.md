@@ -69,7 +69,9 @@ and the official host script enables Books. Because of that:
   Without `.git`, the build checks the MuPDF tree against the archive's own
   `SOURCE-PROVENANCE.txt` (recorded MuPDF revision, manifest digest) and
   `SOURCE-MANIFEST.sha256` (every file, mode and symlink; nothing extra) instead of
-  `git submodule status`; CI runs that check on every extracted archive. External prerequisites,
+  `git submodule status`; the notices generator uses the same validated revision. CI checks
+  every extracted archive and runs the complete packaging procedure in the separate
+  Kindle corresponding-source rebuild job. External prerequisites,
   which are not in the archive and are fetched by digest or checksum: Docker with the
   digest-pinned `rust:1-bullseye` image; the fixed Debian snapshot (`DEBIAN_SNAPSHOT` in
   `tools/ci/mupdf_build_env.sh`) for clang/libclang, the ARM cross GCC/binutils, make and python3;
@@ -158,7 +160,12 @@ Publication is [`.github/workflows/release-promote.yml`](../.github/workflows/re
    and publishes eleven assets in one operation only after reconstructing and authenticating the
    manifest, binding and evidence under the repository pin and re-verifying the corresponding
    source against the recorded commit. A missing, malformed, tampered, swapped or stale signature
-   (one made for another candidate) refuses.
+   (one made for different Kindle content) refuses. The existing Kindle signatures
+   authenticate installer bytes, version/tag, component profile and publication evidence;
+   they do not sign the CI commit, run ID, Linux archive or source archive. The authenticated
+   GitHub CI lookup, explicit dispatch inputs, measurement/association checks and recorded
+   hashes separately establish the selected run and its artifacts. Identical Kindle content
+   may reuse the same signatures across runs. No stronger cryptographic CI identity claim is made.
 7. Stable tags then run GHCR against the **published** Linux tarball (existing
    GHCR guards). `ghcr-publish.sh` still downloads only the Linux pair.
 
