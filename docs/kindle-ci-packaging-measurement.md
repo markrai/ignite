@@ -56,7 +56,7 @@ Required fields:
 - `scriptlet_artifact`, `scriptlet_bytes`, `scriptlet_sha256`
 - `payload_dirname`, `package_profile_sha256`, `archive_sha256`
 - `equivalence_result=pass`
-- `component_role_count=22`
+- `component_role_count=24`
 - Exactly 22 `component=` lines in `COMPONENT_ROLES` order
 - Optional operator/CI fields: `source_revision` (40 hex), `workflow_run_id`
 

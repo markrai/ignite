@@ -90,6 +90,8 @@ rm -f "$APP_ROOT/bin/scribe-app" \
   "$APP_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html" \
   "$APP_ROOT/assets/licenses/noto-emoji/upstream_info.md" \
   "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt" \
+  "$APP_ROOT/assets/licenses/ignite/LICENSE" \
+  "$APP_ROOT/assets/licenses/ignite/NOTICES.txt" \
   "$SCRIPTLET" \
   "$DOCS/Install Ignite v@@IGNITE_PACKAGE_VERSION@@.sh" \
   "$DOCS/Install-Ignite.sh" \
@@ -100,6 +102,8 @@ rm -f "$APP_ROOT/bin/scribe-app" \
   "$DOCS/Backup Ignite Data.sh" \
   "$DOCS/Diagnose Ignite.sh" \
   "$DOCS/Diagnose-Ignite.sh"
+
+rmdir "$APP_ROOT/assets/licenses/ignite" 2>/dev/null || true
 
 # Remove installed release helper tree (not logs/state/appreg-backups)
 rm -rf "$APP_ROOT/tools/ignite-release"
@@ -128,6 +132,8 @@ if [ "$PURGE_DATA" -eq 1 ]; then
 else
   log "notebooks preserved at $DATA_DIR (pass --purge-data to delete)"
 fi
+# Books and reading data are never removed, with or without --purge-data.
+log "books and reading data preserved at ${IGNITE_READER_ROOT:-/mnt/us/ignite-reader}"
 
 sync
 log "uninstall_ok"

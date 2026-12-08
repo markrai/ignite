@@ -1,22 +1,20 @@
-# Private reader build (developer-only)
+# Private reader build (developer-only, retained)
 
-This directory builds a **private, developer-only** Ignite package with the reader (Books, EPUB,
-PDF and CBZ) enabled inside the normally launched app. It is never a customer or public release:
-customer packaging scripts never reference the reader feature, and
-`tools/ci/check_reader_isolation.sh` enforces that.
+Since FT.5B.3 the **official** Kindle build includes the reader: `scripts/kindle/package-release.sh`
+builds the production app with Books, and the official host script enables it. This directory is
+retained only until that official pipeline is proven (CI artifacts plus a physical acceptance of
+an official installer); then remove it.
 
-The package uses the unmodified official packager and installer (`deployment/kindle/package_release.py`).
-It differs from a customer package in exactly two inputs:
-
-1. `scribe-app` is the reader-enabled release binary from `tools/ci/validate_reader_armv7.sh`
-   (`IGNITE_READER_BUILD_APP_RELEASE=1`). `scribe-lifecycle` is the ordinary customer build.
-2. The staged `scribe-lifecycle-host.sh` is derived from the customer script by inserting
-   `--experimental-display-monitor` (host) and `--reader-display-library` (child). Every other
-   line is preserved. The derivation fails if the customer script's shape changes.
+It builds a **private, developer-only** Ignite package from the unmodified official packager and
+installer (`deployment/kindle/package_release.py`). It differs from an official package in one
+input: `scribe-app` is the reader-enabled release binary from `tools/ci/validate_reader_armv7.sh`
+(`IGNITE_READER_BUILD_APP_RELEASE=1`) instead of `tools/docker_build_armv7hf.sh`. The official host
+script is used unchanged (it already passes `--experimental-display-monitor` and
+`--reader-display-library`); a pre-FT.5B.3 script still gets exactly those two insertions.
 
 The reader root defaults to `/mnt/us/ignite-reader` (books in `books/`, flat, `.epub`/`.pdf`/`.cbz`,
 at most 512 books). It is built into `scribe-app` (`DEFAULT_READER_ROOT`), not configured by the
-package.
+package. Official installers create `books/`.
 
 ## Build
 
@@ -26,7 +24,7 @@ Run from the repository root on a Linux host with Docker:
 git submodule update --init --recursive          # MuPDF sources (validated by the reader build)
 IMG="$(grep -m1 -oE 'rust_armv7hf=\S+' tools/pinned-docker-images.txt | cut -d= -f2)"
 
-# 1. Customer ARM build: provides target/armv7-unknown-linux-gnueabihf/release/scribe-lifecycle.
+# 1. Official ARM build: provides target/armv7-unknown-linux-gnueabihf/release/scribe-lifecycle.
 docker run --rm -v "$PWD:/src" -w /src "$IMG" bash /src/tools/docker_build_armv7hf.sh
 
 # 2. Reader-enabled release scribe-app (also links and checks the ordinary app).
@@ -40,7 +38,11 @@ docker run --rm -e IGNITE_READER_BUILD_APP_RELEASE=1 \
 # 3. target/dropbear-kindle, if not already present (PINNED.txt enforced).
 bash tools/dropbear/docker_build.sh
 
-# 4. Package. Pass an explicit version; the default is <ignite/VERSION>-reader.1.
+# 4. Third-party notices (required by the packager since FT.5B.3).
+python3 deployment/kindle/release_notices.py generate --dropbear-dir target/dropbear-kindle \
+  --out target/kindle-notices/NOTICES.txt
+
+# 5. Package. Pass an explicit version; the default is <ignite/VERSION>-reader.1.
 tools/reader-private/build-private.sh 0.9.25-reader.N
 ```
 
@@ -54,7 +56,7 @@ profiles and packaging measurements. The packaged binaries are in `target/reader
 
 ```sh
 python3 -m pytest tools/reader-private/test_package_private.py   # host-script derivation
-bash tools/ci/check_reader_isolation.sh                           # customer builds stay reader-free
+bash tools/ci/check_reader_production.sh                          # official build includes the reader
 ```
 
 ## Install

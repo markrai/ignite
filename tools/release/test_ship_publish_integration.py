@@ -75,7 +75,7 @@ class NineFileAssembleTests(unittest.TestCase):
             linux_bundle_name=acquired.identity.linux_bundle_name,
         )
         self.assertEqual(tuple(expected), inventory.asset_names)
-        self.assertEqual(9, len(inventory.asset_digests))
+        self.assertEqual(11, len(inventory.asset_digests))
         for name in expected:
             path = inventory.root / name
             self.assertTrue(path.is_file(), name)

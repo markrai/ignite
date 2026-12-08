@@ -1,24 +1,29 @@
-# Reader engine (experimental, opt-in)
+# Reader engine (MuPDF)
 
-Status: **experimental reader display integration, developer-only.** The opt-in application has
-a minimal pen-operated reader screen and an exclusive no-display lifecycle check. No customer
-build contains the engine. Background and plan:
-[markrai/ignite#22](https://github.com/markrai/ignite/issues/22).
+Status (FT.5B.3): **the Books reader is part of the official Kindle build.** The official ARM
+build (`tools/docker_build_armv7hf.sh`) enables the `reader` feature, the official host script
+passes `--experimental-display-monitor` and `--reader-display-library`, and the installer creates
+`/mnt/us/ignite-reader/books/`. Licensing and corresponding source: `docs/release-packaging.md`.
+The sections below are the engineering record of how the engine reached that point; statements
+there that the reader is developer-only or off in customer builds describe earlier milestones.
+Background and plan: [markrai/ignite#22](https://github.com/markrai/ignite/issues/22).
 
 ## What is here
 
-- `scribe-app` has a Cargo feature, `reader`, that is **off by default**. It pulls in Ignite's
+- `scribe-app` has a Cargo feature, `reader`, that is **off by default** for developer and host
+  builds and **on in the official Kindle build**. It pulls in Ignite's
   source-pinned `mupdf` 0.8.0 fork, which builds MuPDF 1.28.6 from source.
 - `ignite/kindle/scribe-app/src/reader_engine.rs` (compiled only with the feature) opens existing
   PDF, EPUB and CBZ files by path without reading the complete file into a Rust buffer. It retains
   `Book::open_bytes` for generated test fixtures, lays out reflowable formats, and renders a page
   as bounded 8-bit gray output. Its tests exercise generated PDF, EPUB and CBZ files, reflow,
   corrupt inputs, path policy, render limits and repeated open/render/close cycles.
-- CI job **Reader engine (experimental, opt-in)** in `.github/workflows/ci.yml`. It runs
-  separately from the release jobs:
-  1. `tools/ci/check_reader_isolation.sh`: `reader` is not a default feature, no packaging or
-     release script enables it, and without it `mupdf` is not in `scribe-app`'s dependency graph
-     or ordinary ARM executable. The enabled graph must contain both `mupdf` and `mupdf-sys`.
+- CI job **Reader engine (MuPDF)** in `.github/workflows/ci.yml`:
+  1. `tools/ci/check_reader_production.sh` (replaced `check_reader_isolation.sh` in FT.5B.3): the
+     official ARM build enables exactly `restore_from_server,reader` for the `scribe-app`
+     executable alone, the official host script enables Books, the production graph contains
+     `mupdf` and `mupdf-sys`, builds without the feature do not, and no diagnostic, harness or QA
+     component reaches packaging.
   2. The `reader_engine` tests execute MuPDF rendering and reflow on the Linux host.
   3. `tools/ci/validate_reader_armv7.sh` links an ordinary ARM executable without MuPDF, an
      equivalent reader-disabled library test executable, and the feature-enabled library test

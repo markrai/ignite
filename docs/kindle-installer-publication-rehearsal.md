@@ -59,7 +59,7 @@ Tests: `deployment/kindle/test_installer_publication_rehearsal.py`
   cleanup.
 - Real `install-runtime.sh` via existing `_run_install` / `IGNITE_*` overrides.
 - Independent A and B package evidence from `release_component_profiles`.
-- Post-condition observation of all 22 roles at symbolic destinations via
+- Post-condition observation of all 24 roles at symbolic destinations via
   descriptor-based hashing (`O_NOFOLLOW`, hardlink refusal, identity checks).
 - Pending-health: **structurally-valid** (exact 14-line contract) is separated from
   **consistent** (LKG inventory exists and matches, live app/lifecycle digests

@@ -359,3 +359,79 @@ fn a_notice_while_ignite_is_paused_does_not_force_kindle_home() {
         .log()
         .contains("post_shutdown_skipped reason=storage_transition"));
 }
+
+// FT.5B.3: launch attempts while storage is unavailable.
+
+#[test]
+fn a_launch_during_drive_mode_is_refused_and_allowed_again_once_storage_is_back() {
+    let mut f = Fixture::start("launch-gate", "exit 0");
+    f.volumd("driveModeStateChanged", Some(2)); // STARTING, nothing running yet
+    f.wait_for_log(
+        "storage_leave done child_stopped=false",
+        Duration::from_secs(10),
+    );
+    f.send("prop go 7:app://test.ft5b2b");
+    f.wait_for_log(
+        "go_refused reason=storage_transition state=leaving",
+        Duration::from_secs(10),
+    );
+    f.volumd("userstoreUnAvailable", None);
+    f.wait_until("unavailable logged", Duration::from_secs(5), |f| {
+        f.count("storage_event ") >= 2
+    });
+    f.send("prop go 7:app://test.ft5b2b");
+    f.wait_for_log(
+        "go_refused reason=storage_transition state=unavailable",
+        Duration::from_secs(10),
+    );
+    assert!(f.read("child.marks").is_empty(), "the app never started");
+
+    // Drive mode ends and storage returns: the same host admits a launch again, and a second
+    // USB connection leaves gracefully again.
+    f.volumd("driveModeStateChanged", Some(0));
+    f.volumd("userstoreAvailable", None);
+    f.wait_until("settled", Duration::from_secs(5), |f| {
+        f.log().contains("state=available_after_transition")
+    });
+    f.launch();
+    f.volumd("driveModeStateChanged", Some(2));
+    f.wait_for_log(
+        "storage_leave done child_stopped=true",
+        Duration::from_secs(10),
+    );
+    assert_eq!(f.count("storage_leave begin"), 2);
+    let (_, success) = f.unload_and_wait(Duration::from_secs(10));
+    assert!(success);
+    let log = f.log();
+    assert!(
+        log.contains("post_shutdown_skipped reason=storage_transition"),
+        "{log}"
+    );
+    assert!(!log.contains("qualify_"), "{log}");
+}
+
+#[test]
+fn a_launch_is_refused_when_the_installed_app_is_unreachable_without_any_notice() {
+    // Storage exported before this host subscribed (or the notice was lost): the installed app
+    // cannot be reached, so the launch is refused instead of starting an app without its data.
+    let mut f = Fixture::start("unreachable", "exit 0");
+    let child = f.root.join("child.sh");
+    let hidden = f.root.join("child.sh.hidden");
+    fs::rename(&child, &hidden).unwrap();
+    f.send("prop go 7:app://test.ft5b2b");
+    f.wait_for_log(
+        "go_refused reason=storage_unavailable",
+        Duration::from_secs(10),
+    );
+    assert!(f.read("child.marks").is_empty());
+    assert_eq!(f.count("storage_leave begin"), 0, "no notice, no leave");
+
+    fs::rename(&hidden, &child).unwrap();
+    f.launch();
+    let (_, success) = f.unload_and_wait(Duration::from_secs(20));
+    assert!(success);
+    assert!(
+        f.log().contains("qualify_"),
+        "ordinary post-shutdown work ran"
+    );
+}

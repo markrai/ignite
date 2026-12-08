@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dry = sub.add_parser(
         "dry-run",
-        help="Nonpublishing acquire+match+nine-file+promote-release.sh dry-run",
+        help="Nonpublishing acquire+match+eleven-file+promote-release.sh dry-run",
     )
     dry.add_argument("--tag", required=True)
     dry.add_argument("--run-id", type=int, required=True)
@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         "--work",
         type=Path,
         required=True,
-        help="unused work directory for acquisition staging and nine-file candidate",
+        help="unused work directory for acquisition staging and eleven-file candidate",
     )
     dry.add_argument(
         "--acquired",
@@ -113,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ci_head_sha={bundle.identity.ci_head_sha}")
             print(f"scriptlet_sha256={bundle.identity.scriptlet_sha256}")
             print(f"linux_bundle_sha256={bundle.identity.linux_bundle_sha256}")
+            print(f"source_archive_sha256={bundle.identity.source_archive_sha256}")
             print("artifact_digest_kind=extracted-tree-sha256-not-github-archive-digest")
             print("github_api_provenance=associated-not-cryptographic-attestation")
             print("github_mutation=false")

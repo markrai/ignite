@@ -49,6 +49,11 @@ grep -qE '^  ghcr:' "$CI" && fail "ci.yml must not call GHCR (promotion owns GHC
 [ "$(grep -c 'packages: write' "$CI")" = 0 ] || fail "ci.yml must not grant packages: write"
 grep -qE '^  kindle-package:' "$CI" || fail "ci.yml missing kindle-package job"
 grep -q 'name: ignite-kindle-release' "$CI" || fail "ci.yml must upload ignite-kindle-release"
+grep -q 'name: ignite-source-release' "$CI" || fail "ci.yml must upload the corresponding source"
+grep -q 'submodules: recursive' <(block "$CI" '^  kindle-package:') \
+  || fail "kindle-package must check out every submodule (MuPDF)"
+grep -q 'IGNITE_PROMOTE_SOURCE_SHA256:.*inputs.source_sha256' "$WF" \
+  || fail "the recorded source archive digest must reach promotion through the environment"
 grep -q 'retention-days: 30' "$CI" || fail "release artifacts must be retained for hardware qualification"
 grep -q 'python3 tools/release/test_kindle_release_sign.py' "$CI" \
   || fail "CI must run the offline signing helper tests"
@@ -80,6 +85,7 @@ PUB_RUN="$TEST_REPOSITORY/tools/release/promote-release.sh"
 mkdir -p "$TEST_REPOSITORY/tools/release" "$TEST_REPOSITORY/deployment"
 cp "$PUB" "$PUB_RUN"
 cp "$ROOT/tools/release/kindle_release_sign.py" "$TEST_REPOSITORY/tools/release/"
+cp "$ROOT/tools/release/corresponding_source.py" "$TEST_REPOSITORY/tools/release/"
 cp "$TEST_PUBLIC_PIN" "$TEST_REPOSITORY/tools/release/kindle-release-public-key.hex"
 # Isolated harness tree: preflight uses THIS tree's pin (disposable), never a
 # shipping-path public-key or PREFLIGHT override. Fixture emitter stays test-only.
@@ -174,20 +180,46 @@ make_linux() {
   (cd "$T/arts/ignite-server-linux-release" && sha256sum "$top.tar.gz" >"$top.tar.gz.sha256")
 }
 
+# Synthetic complete corresponding source for a commit (required members, MuPDF license
+# files). Writing it again replaces the archive and its sidecar in place.
+make_source() {
+  local commit="${1:-$COMMIT}"
+  "$PYTHON_REAL" - "$ROOT" "$T/arts/ignite-source-release" "$V" "$commit" <<'PY'
+import sys
+from pathlib import Path
+root, out, version, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+sys.path.insert(0, str(root / "tools" / "release"))
+sys.path.insert(0, str(root / "deployment" / "kindle"))
+import corresponding_source as cs
+from release_notices import MUPDF_COMPONENTS
+paths = set(cs.REQUIRED_MEMBERS)
+paths.update(f"{cs.MUPDF_PATH}/{rel}" for _c, _l, files in MUPDF_COMPONENTS for rel in files)
+members = []
+for path in sorted(paths):
+    data = b'#define FZ_VERSION "1.28.6"\n' if path == cs.MUPDF_VERSION_HEADER else f"{path}\n".encode()
+    members.append(cs.Member(path, "file", 0o644, data))
+info = {"git_head": commit, "commit_time": "0", "source_state": "clean"}
+cs.write_archive(out, version, members, info, [(cs.MUPDF_PATH, "d" * 40)])
+PY
+  SOURCE_SHA="$(sha256sum "$T/arts/ignite-source-release/ignite-$V-source.tar.gz" | awk '{print $1}')"
+}
+
 reset() {
   rm -rf "$T/work" "$T/arts" "$T/signing" "$T/publish.log" "$T/release-exists" "$T/tag.tsv" \
     "$T/tag.http" "$T/tag.network" "$T/tag.after.tsv" "$T/tag.no-create" \
     "$T/tagobj" "$T/tagobj.err" "$T/compare.err" "$T/version.err" "$T/reg-status" \
     "$T/workflow.err"
-  mkdir -p "$T/arts/ignite-kindle-release" "$T/arts/ignite-server-linux-release" "$T/work"
+  mkdir -p "$T/arts/ignite-kindle-release" "$T/arts/ignite-server-linux-release" \
+    "$T/arts/ignite-source-release" "$T/work"
   printf '161335\n' >"$T/workflow.id"
   printf 'success\tcompleted\t%s\tpush\tmain\t.github/workflows/ci.yml\t161335\n' "$COMMIT" >"$T/run.tsv"
   printf '0\n' >"$T/compare.ahead"
   printf '%s\n' "$V" >"$T/version.txt"
-  printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\n' >"$T/artifacts.tsv"
+  printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\tfalse\n' >"$T/artifacts.tsv"
   printf 'stub installer\n' >"$T/arts/ignite-kindle-release/Install Ignite v$V.sh"
   (cd "$T/arts/ignite-kindle-release" && sha256sum "Install Ignite v$V.sh" >"Install Ignite v$V.sha256")
   make_linux
+  make_source
   KINDLE_SHA="$(sha256sum "$T/arts/ignite-kindle-release/Install Ignite v$V.sh" | awk '{print $1}')"
   LINUX_SHA="$(sha256sum "$T/arts/ignite-server-linux-release/ignite-server-$V-linux-x86_64.tar.gz" | awk '{print $1}')"
   sign_output="$("$PYTHON_REAL" "$ROOT/tools/release/kindle_release_sign.py" sign \
@@ -228,6 +260,7 @@ run() {
     IGNITE_PROMOTE_KINDLE_SHA256="$KINDLE_SHA"
     IGNITE_PROMOTE_KINDLE_SIGNATURE="$KINDLE_SIGNATURE"
     IGNITE_PROMOTE_LINUX_SHA256="$LINUX_SHA"
+    IGNITE_PROMOTE_SOURCE_SHA256="$SOURCE_SHA"
     IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$AUTH_OFFLINE"
     IGNITE_PROMOTE_WORK="$T/work"
   )
@@ -300,12 +333,16 @@ printf 'ignite-kindle-release\ttrue\nignite-server-linux-release\tfalse\n' >"$T/
 run r-exp resolve; refused r-exp "missing or expired"
 printf 'ignite-server-linux-release\tfalse\n' >"$T/artifacts.tsv"
 run r-miss resolve; refused r-miss "ignite-kindle-release"
-pass "resolve: designated CI on main, file@ref paths, version match, current Kindle+Linux artifacts only"
+printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\n' >"$T/artifacts.tsv"
+run r-no-source resolve; refused r-no-source "ignite-source-release"
+printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\ttrue\n' >"$T/artifacts.tsv"
+run r-exp-source resolve; refused r-exp-source "ignite-source-release artifact (missing or expired)"
+pass "resolve: designated CI on main, file@ref paths, version match, current Kindle, Linux and source artifacts only"
 
 reset
 run f-ok fetch; ok f-ok
 run f-again fetch; refused f-again "already exists"
-pass "fetch: downloads both artifacts once"
+pass "fetch: downloads the Kindle, Linux and source artifacts once"
 
 reset
 run f-ok fetch; ok f-ok
@@ -321,7 +358,7 @@ source_after="$(sha256sum \
   "$T/work/linux/ignite-server-$V-linux-x86_64.tar.gz" \
   "$T/work/linux/ignite-server-$V-linux-x86_64.tar.gz.sha256")"
 [ "$source_before" = "$source_after" ] || fail "verification changed an original CI artifact"
-[ "$(find "$T/work/dist" -maxdepth 1 -type f | wc -l | tr -d ' ')" = 9 ] \
+[ "$(find "$T/work/dist" -maxdepth 1 -type f | wc -l | tr -d ' ')" = 11 ] \
   || fail "verification must stage the authenticated Kindle bundle plus Linux pair"
 for asset in \
   "Install Ignite v$V.sh" \
@@ -332,7 +369,9 @@ for asset in \
   "ignite-kindle-v$V.publication-binding" \
   "ignite-kindle-v$V.publication-binding.sig" \
   "ignite-server-$V-linux-x86_64.tar.gz" \
-  "ignite-server-$V-linux-x86_64.tar.gz.sha256"; do
+  "ignite-server-$V-linux-x86_64.tar.gz.sha256" \
+  "ignite-$V-source.tar.gz" \
+  "ignite-$V-source.tar.gz.sha256"; do
   [ -f "$T/work/dist/$asset" ] || fail "staged release is missing $asset"
 done
 echo extra >"$T/work/kindle/stray.txt"
@@ -401,6 +440,24 @@ BAD_LINUX_SHA="$(sha256sum "$T/work/linux/ignite-server-$V-linux-x86_64.tar.gz" 
   >"ignite-server-$V-linux-x86_64.tar.gz.sha256")
 run v-bad-extract verify IGNITE_PROMOTE_LINUX_SHA256="$BAD_LINUX_SHA"
 refused v-bad-extract "Linux archive extraction failed"
+
+# Corresponding source: recorded digest, sidecar, commit binding and completeness.
+reset; run f-ok fetch; ok f-ok
+run v-source-sha verify IGNITE_PROMOTE_SOURCE_SHA256="$(printf 'e%.0s' {1..64})"
+refused v-source-sha "refusing to publish unverified bytes"
+reset; run f-ok fetch; ok f-ok
+printf '%s  ignite-%s-source.tar.gz\n' "$(printf 'e%.0s' {1..64})" "$V" \
+  >"$T/work/source/ignite-$V-source.tar.gz.sha256"
+run v-source-sum verify; refused v-source-sum "source archive checksum sidecar validation failed"
+reset
+make_source "$(printf 'f%.0s' {1..40})"
+run f-ok fetch; ok f-ok
+run v-source-commit verify; refused v-source-commit "corresponding source archive failed verification"
+grep -qF "is not $COMMIT" "$T/v-source-commit.err" || fail "source commit refusal must name the commit"
+reset; run f-ok fetch; ok f-ok
+echo extra >"$T/work/source/stray.txt"
+run v-source-extra verify; refused v-source-extra "source artifact file set mismatch"
+[ ! -f "$T/publish.log" ] || fail "an unverified source archive reached publication"
 
 # Inventory creation refuses after authentication when staged set is mutated.
 reset; run f-ok fetch; ok f-ok
@@ -517,7 +574,7 @@ grep -q "promote-phase=verify-ok" "$T/d-ok.out" || fail "dry-run must mark verif
 grep -q "no GitHub release create performed" "$T/d-ok.out" \
   || fail "dry-run must state that no release create occurred"
 [ ! -f "$T/publish.log" ] || fail "dry-run must not call gh release create"
-[ "$(find "$T/work/dist" -maxdepth 1 -type f | wc -l | tr -d ' ')" = 9 ] \
+[ "$(find "$T/work/dist" -maxdepth 1 -type f | wc -l | tr -d ' ')" = 11 ] \
   || fail "dry-run must stage the authenticated bundle"
 inv1="$(cat "$T/work/release-candidate.sha256")"
 # Unchanged staged candidate: recomputed inventory must match the authenticated one.
@@ -534,7 +591,9 @@ done < <(printf '%s\n' \
   "ignite-kindle-v$V.publication-binding.sig" \
   "ignite-kindle-v$V.publication-evidence" \
   "ignite-server-$V-linux-x86_64.tar.gz" \
-  "ignite-server-$V-linux-x86_64.tar.gz.sha256" | LC_ALL=C sort)
+  "ignite-server-$V-linux-x86_64.tar.gz.sha256" \
+  "ignite-$V-source.tar.gz" \
+  "ignite-$V-source.tar.gz.sha256" | LC_ALL=C sort)
 [ "$inv1" = "$(cat "$T/work/release-candidate.recheck.sha256")" ] \
   || fail "unchanged staged bundle must recompute to the authenticated inventory"
 pass "dry-run: verifies authenticated bundle without GitHub mutation; inventory stable"
@@ -617,6 +676,7 @@ db_bytes="$(wc -c <"$DBT/dropbearmulti" | tr -d ' ')"
 printf 'elf_sha256=%s\nelf_bytes=%s\n' "$db_sha" "$db_bytes" >"$DBT/PINNED.txt"
 printf '%s\n' "$db_sha" >"$DBT/elf.sha256"
 printf 'name=dropbearmulti\nrole=test-stub\n' >"$DBT/provenance.txt"
+printf 'Dropbear license (fixture)\n' >"$DBT/LICENSE"
 cat >"$DBT/bin/docker" <<STUB
 #!/bin/sh
 echo docker-invoked >>"$DBT/docker.log"

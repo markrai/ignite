@@ -47,6 +47,32 @@ The leave, on its own thread (the LIPC thread stays free for `unload`):
 Each `lipc-set-prop` helper is killed after 1 s. Worst case from notice to a stopped child is
 about 3 s plus the helpers.
 
+## Launches and work in progress (FT.5B.3)
+
+- **Launch during storage unavailability.** A `go` is refused (`go_refused reason=…`, no
+  `goresult`) instead of starting an app that cannot reach its data, when either:
+  - this host has seen drive mode on, storage unavailable, or a leave still in progress
+    (`reason=storage_transition`); or
+  - the installed app on the userstore cannot be reached (`reason=storage_unavailable`). This
+    covers notices that were missed or arrived before the host subscribed. A staged host runs
+    from RAM, so it probes the installed path.
+
+  A charger's "likely to unmount" alone never refuses a launch. Before the host starts at all,
+  U1 staging already refuses when the installed executables are unreadable.
+- **Re-arm.** Once drive mode is off and storage is available again, launches are admitted again
+  and the leave re-arms. A paused Ignite brought back in the same host process therefore leaves
+  gracefully on the next USB connection as well. Post-shutdown work stays refused for the whole
+  process after any transition.
+- **Qualification or install already running.** Post-shutdown work re-checks the storage state
+  before each irreversible step: before qualification or install starts, before the
+  qualification commit, before sealing a deferred install, and immediately before the sealed
+  installer is executed. A transition stops it there (`post_shutdown_stopped step=…`); the
+  pending-health record and the install intent stay on storage for the next ordinary session.
+  Once the sealed installer has been executed it is out of the host's hands. Storage loss then
+  fails it like any interrupted install: its activation journal makes the next Install Ignite roll
+  back to the previous complete release, and the Kindle app refuses installation authorization
+  while that journal is present.
+
 ## If storage disappears first
 
 Saving is then impossible, and the contracts make sure nothing pretends otherwise:
@@ -82,9 +108,7 @@ consolidated physical acceptance.
 
 - volumd's deferral semantics are inferred from strings and configuration, not tested on the
   device (U1A). Nothing depends on them.
-- A launch while drive mode is on is not refused by the host (the Kindle cannot launch apps from
-  the userstore then); post-shutdown work already in progress when USB is connected is not
-  interrupted.
+- An installer that the host has already executed is not interrupted (see above).
 - After drive mode ends, Ignite is relaunched by the user; it does not resume by itself.
 
 ## Tests
@@ -95,7 +119,11 @@ consolidated physical acceptance.
 - `scribe-lifecycle/tests/storage_transition_linux.rs`: the real host binary with a fake liblipc
   (`tests/support/fake_liblipc.c`) and a stand-in child: graceful leave and handoff, a stuck child
   killed within the bound, storage already gone, a charger warning followed by an ordinary Exit
-  (post-shutdown work still runs), and a notice while Ignite is paused.
+  (post-shutdown work still runs), a notice while Ignite is paused, launches refused during drive
+  mode and admitted again after it (with a second graceful leave), and a launch refused when the
+  installed app is unreachable without any notice.
+- `scribe-lifecycle/src/deferred_install.rs`: a refused deferred install runs no seal helper and
+  keeps the intent.
 - `scribe-app` reader session: positions directory lost mid-session and a document truncated under
   an open handle, for EPUB, PDF and CBZ.
 - Existing: `orch::tests::persist_fail_is_fatal_no_next_stroke`, the position store's interruption

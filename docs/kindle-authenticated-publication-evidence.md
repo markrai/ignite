@@ -40,7 +40,7 @@ Binds:
 - exact Scriptlet artifact name, bytes, SHA-256
 - payload directory name
 - package component-profile SHA-256
-- closed 22-role set with presence, size, SHA-256, package classification,
+- closed 24-role set with presence, size, SHA-256, package classification,
   production member mode (`0755`/`0644`/`-`), and candidate-B mapping
 
 Trailer: `publisher_authentication_scope=test-trust-root-only`

@@ -19,7 +19,7 @@ from package_release import (  # noqa: E402
     package,
     sha256_file,
 )
-from test_validate_stage import _write_arm32le_elf, make_payload  # noqa: E402
+from test_validate_stage import _write_arm32le_elf, make_payload, write_fixture_notices  # noqa: E402
 from validate_stage import installer_sfx_name, validate_sfx  # noqa: E402
 
 
@@ -81,6 +81,7 @@ def test_package_emits_customer_sfx(tmp_path: Path) -> None:
         dropbear_dir=drop,
         out_root=out,
         pinned=pin,
+        notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
         support_zip=True,
     )
     sfx = Path(str(result["sfx"]))
@@ -118,6 +119,7 @@ def test_package_pin_mismatch_refuses(tmp_path: Path) -> None:
             dropbear_dir=drop,
             out_root=tmp_path / "out",
             pinned=pin,
+            notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
             support_zip=False,
         )
 
@@ -138,6 +140,7 @@ def test_package_missing_provenance_refuses(tmp_path: Path) -> None:
             dropbear_dir=drop,
             out_root=tmp_path / "out",
             pinned=pin,
+            notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
             support_zip=False,
         )
 

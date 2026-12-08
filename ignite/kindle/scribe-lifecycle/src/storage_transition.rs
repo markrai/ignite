@@ -19,7 +19,13 @@
 //! 4. The deferral is released, and the host hands the panel to Kindle Home, so appmgrd unloads
 //!    Ignite normally.
 //! 5. Post-shutdown work (qualification, deferred install) is refused for the rest of this host's
-//!    life: it would otherwise run against storage that is gone or that just came back.
+//!    life: it would otherwise run against storage that is gone or that just came back. Work
+//!    already running re-checks before each irreversible step (FT.5B.3).
+//!
+//! FT.5B.3 additions: while drive mode is on, storage is unavailable or a leave is in progress,
+//! a launch (`go`) is refused instead of starting an app that cannot reach its data. Once drive
+//! mode is off and storage is available again, the leave re-arms, so a later USB connection in
+//! the same host process (a paused Ignite brought back) is handled again.
 //!
 //! `userstoreIsLikelyToUnMount` alone only records the warning: volumd retracts it
 //! (`userstoreNotUnMountingNevermind`) for a charger, and Ignite must not exit for a charger.
@@ -97,7 +103,12 @@ pub enum StorageAction {
 pub struct StorageTransition {
     likely: bool,
     unavailable: bool,
+    /// A leave started and storage has not settled back (drive mode off and available) since.
     leaving: bool,
+    /// `driveModeStateChanged` last reported a non-zero (STARTING, ON) state.
+    drive_mode: bool,
+    /// Any leave happened in this process: permanent, it blocks post-shutdown work.
+    transitioned: bool,
 }
 
 impl StorageTransition {
@@ -106,6 +117,8 @@ impl StorageTransition {
             likely: false,
             unavailable: false,
             leaving: false,
+            drive_mode: false,
+            transitioned: false,
         }
     }
 
@@ -122,14 +135,21 @@ impl StorageTransition {
             StorageEvent::Available => {
                 self.likely = false;
                 self.unavailable = false;
+                self.rearm_if_settled();
                 StorageAction::None
             }
-            // OFF ends drive mode; an unreadable state cannot tell STARTING from OFF, so it
-            // waits for `userstoreUnAvailable` instead of guessing.
-            StorageEvent::DriveMode(Some(DRIVE_MODE_OFF)) | StorageEvent::DriveMode(None) => {
+            StorageEvent::DriveMode(Some(DRIVE_MODE_OFF)) => {
+                self.drive_mode = false;
+                self.rearm_if_settled();
                 StorageAction::None
             }
-            StorageEvent::DriveMode(Some(_)) => self.leave(),
+            // An unreadable state cannot tell STARTING from OFF, so it waits for
+            // `userstoreUnAvailable` instead of guessing.
+            StorageEvent::DriveMode(None) => StorageAction::None,
+            StorageEvent::DriveMode(Some(_)) => {
+                self.drive_mode = true;
+                self.leave()
+            }
             StorageEvent::Unavailable => {
                 self.unavailable = true;
                 self.leave()
@@ -142,8 +162,16 @@ impl StorageTransition {
             return StorageAction::None;
         }
         self.leaving = true;
+        self.transitioned = true;
         StorageAction::Leave {
             defer: !self.unavailable,
+        }
+    }
+
+    /// Drive mode is off and storage is available: the next transition starts a new leave.
+    fn rearm_if_settled(&mut self) {
+        if !self.drive_mode && !self.unavailable {
+            self.leaving = false;
         }
     }
 
@@ -151,7 +179,14 @@ impl StorageTransition {
     /// a committed transition and storage was not reported unavailable. A leave is permanent for
     /// the process: storage that came back mid-session is not evidence of an ordinary session.
     pub fn permits_post_shutdown_work(&self) -> bool {
-        !self.leaving && !self.unavailable
+        !self.transitioned && !self.leaving && !self.unavailable && !self.drive_mode
+    }
+
+    /// A launch may start the app only while drive mode is off, storage is available and no
+    /// leave is in progress. Unlike post-shutdown work, launches are allowed again after storage
+    /// has settled back. A charger's `userstoreIsLikelyToUnMount` alone never refuses a launch.
+    pub fn permits_launch(&self) -> bool {
+        !self.leaving && !self.unavailable && !self.drive_mode
     }
 
     #[cfg(test)]
@@ -160,11 +195,18 @@ impl StorageTransition {
     }
 
     pub fn label(&self) -> &'static str {
-        match (self.leaving, self.unavailable, self.likely) {
-            (_, true, _) => "unavailable",
-            (true, false, _) => "leaving",
-            (false, false, true) => "likely_to_unmount",
-            (false, false, false) => "available",
+        if self.unavailable {
+            "unavailable"
+        } else if self.leaving {
+            "leaving"
+        } else if self.drive_mode {
+            "drive_mode"
+        } else if self.likely {
+            "likely_to_unmount"
+        } else if self.transitioned {
+            "available_after_transition"
+        } else {
+            "available"
         }
     }
 }
@@ -356,6 +398,70 @@ mod tests {
         };
         assert!(!state.permits_post_shutdown_work());
         state.observe(StorageEvent::Available);
+        assert!(state.permits_post_shutdown_work());
+    }
+
+    #[test]
+    fn launches_are_refused_from_the_first_notice_until_storage_has_settled_back() {
+        let mut state = StorageTransition::default();
+        assert!(state.permits_launch());
+        state.observe(StorageEvent::DriveMode(Some(STARTING)));
+        assert!(!state.permits_launch(), "drive mode starting");
+        state.observe(StorageEvent::Unavailable);
+        assert!(!state.permits_launch(), "storage exported");
+        state.observe(StorageEvent::Available);
+        assert!(!state.permits_launch(), "drive mode still on");
+        state.observe(StorageEvent::DriveMode(Some(DRIVE_MODE_OFF)));
+        assert!(state.permits_launch(), "drive mode off and storage back");
+        assert_eq!(state.label(), "available_after_transition");
+        assert!(
+            !state.permits_post_shutdown_work(),
+            "post-shutdown work stays refused for the process"
+        );
+    }
+
+    #[test]
+    fn a_settled_transition_rearms_the_leave_for_the_next_connection() {
+        // Paused Ignite brought back after one USB session, then connected again.
+        let (state, actions) = run(&[
+            StorageEvent::DriveMode(Some(STARTING)),
+            StorageEvent::Unavailable,
+            StorageEvent::DriveMode(Some(DRIVE_MODE_OFF)),
+            StorageEvent::Available,
+            StorageEvent::DriveMode(Some(STARTING)),
+            StorageEvent::DriveMode(Some(ON)),
+        ]);
+        let leaves: Vec<_> = actions
+            .iter()
+            .filter(|action| matches!(action, StorageAction::Leave { .. }))
+            .collect();
+        assert_eq!(leaves, [&StorageAction::Leave { defer: true }; 2]);
+        assert!(state.leaving());
+    }
+
+    #[test]
+    fn storage_back_with_drive_mode_still_on_does_not_rearm() {
+        // Available before OFF: wait for OFF before another leave can start.
+        let (state, actions) = run(&[
+            StorageEvent::DriveMode(Some(STARTING)),
+            StorageEvent::Unavailable,
+            StorageEvent::Available,
+            StorageEvent::DriveMode(Some(ON)),
+        ]);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, StorageAction::Leave { .. }))
+                .count(),
+            1
+        );
+        assert!(!state.permits_launch());
+    }
+
+    #[test]
+    fn a_charger_never_refuses_a_launch() {
+        let (state, _) = run(&[StorageEvent::LikelyToUnmount]);
+        assert!(state.permits_launch());
         assert!(state.permits_post_shutdown_work());
     }
 

@@ -32,9 +32,9 @@ scriptlet_bytes=<canonical decimal>
 scriptlet_sha256=<64 lowercase hex>
 payload_dirname=Ignite-Kindle-X.Y.Z
 package_profile_sha256=<64 lowercase hex>
-component_role_count=22
+component_role_count=24
 component=<role>|file|<size>|<sha256>|<class>|<mode>|<mapping>
-… (exactly 22 roles, fixed order) …
+… (exactly 24 roles, fixed order) …
 publisher_authentication_scope=production-pin-required
 ```
 

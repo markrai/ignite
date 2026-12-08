@@ -33,7 +33,7 @@ pub const MAX_COMPONENT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Closed installed/package closure for schema v1. Roles are identities, not filesystem paths;
 /// callers must supply one explicit actual path for every role.
-pub const COMPONENT_ROLES: [&str; 22] = [
+pub const COMPONENT_ROLES: [&str; 24] = [
     "scribe-app",
     "scribe-lifecycle",
     "scribe-lifecycle-host",
@@ -44,6 +44,8 @@ pub const COMPONENT_ROLES: [&str; 22] = [
     "license-noto-emoji-description",
     "license-noto-emoji-upstream-info",
     "license-source-sans-3",
+    "license-ignite",
+    "notices-ignite",
     "install-runtime",
     "uninstall-runtime",
     "backup-runtime",
@@ -140,6 +142,8 @@ fn presence_requirement(role: &str) -> Option<PresenceRequirement> {
         | "icon"
         | "license-noto-emoji"
         | "license-source-sans-3"
+        | "license-ignite"
+        | "notices-ignite"
         | "install-runtime"
         | "uninstall-runtime"
         | "backup-runtime"
@@ -1470,7 +1474,7 @@ mod tests {
                 .iter()
                 .filter(|requirement| **requirement == PresenceRequirement::StageConditional)
                 .count(),
-            17
+            19
         );
         assert_eq!(
             classified
@@ -1723,7 +1727,7 @@ mod tests {
             (&format!("source_commit={COMMIT}"), "source_commit=xyz"),
             ("ci_workflow_run_id=123456", "ci_workflow_run_id=0123456"),
             ("installer_bytes=34", "installer_bytes=0"),
-            ("component_count=22", "component_count=21"),
+            ("component_count=24", "component_count=23"),
             (
                 "data_compatibility=unknown",
                 "data_compatibility=compatible",

@@ -43,6 +43,20 @@ Then follow the same steps as Install Ignite.
 Your notebooks are kept.
 
 
+Books
+-----
+Ignite can open EPUB, PDF and CBZ books. Installing Ignite creates an
+ignite-reader folder on the Kindle with a books folder inside it.
+
+1. Leave Ignite (go to the Kindle Home screen).
+2. Connect the Kindle with USB.
+3. Copy your books into ignite-reader/books.
+4. Eject / disconnect the Kindle, then open Ignite and choose Books.
+
+Close Ignite before connecting USB. Your books and reading positions are kept
+when you upgrade or uninstall Ignite.
+
+
 Backup
 ------
 Open Backup Ignite Data from the Kindle Library periodically.
@@ -57,7 +71,7 @@ Uninstall
 ---------
 Open Uninstall Ignite.
 
-Your notebooks are preserved.
+Your notebooks, books and reading positions are preserved.
 
 
 If something goes wrong

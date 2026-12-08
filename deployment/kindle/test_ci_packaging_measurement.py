@@ -51,7 +51,7 @@ from production_trust_boundary import (  # noqa: E402
     refuse_fixture_use_of_production_pin,
 )
 from release_component_profiles import COMPONENT_ROLES, generate_profiles  # noqa: E402
-from test_validate_stage import make_payload  # noqa: E402
+from test_validate_stage import make_payload, write_fixture_notices  # noqa: E402
 from verify_sfx_payload_equivalence import verify_equivalence  # noqa: E402
 
 VERSION = "3.3.1"
@@ -442,7 +442,7 @@ def test_component_role_duplicated(tmp_path: Path) -> None:
 
 def test_component_count_inconsistent(tmp_path: Path) -> None:
     _scriptlet, _meas, _profile, raw = _measurement_bundle(tmp_path)
-    bad = raw.replace(b"component_role_count=22\n", b"component_role_count=21\n", 1)
+    bad = raw.replace(b"component_role_count=24\n", b"component_role_count=23\n", 1)
     with pytest.raises(MeasurementError, match="component_role_count"):
         parse_ci_packaging_measurement(bad)
 
@@ -554,7 +554,7 @@ def test_evidence_from_validated_measurements(tmp_path: Path) -> None:
         expected_scriptlet_bytes=scriptlet.stat().st_size,
     )
     assert validated.version == VERSION
-    assert len(validated.components) == 22
+    assert len(validated.components) == 24
     # prepare-evidence entry point
     again = prepare_evidence_from_handoff(
         scriptlet=scriptlet,
@@ -701,6 +701,7 @@ def test_package_release_emits_measurement_compatible_with_handoff(
         dropbear_dir=drop,
         out_root=out,
         pinned=pin,
+        notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
         support_zip=False,
     )
     scriptlet = Path(str(result["sfx"]))

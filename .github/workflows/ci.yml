@@ -63,10 +63,11 @@ jobs:
       - name: cargo check (Kindle target)
         run: cargo check -p scribe-app -p scribe-lifecycle -p ink-probe --locked --target armv7-unknown-linux-gnueabihf --features scribe-app/restore_from_server
 
-  # Experimental reader engine (MuPDF). Separate from the release jobs above: it builds the
-  # off-by-default `reader` feature only, and never feeds packaging. See docs/reader-engine.md.
+  # Reader engine (MuPDF) validation. Production includes the reader (kindle-package builds it
+  # with tools/docker_build_armv7hf.sh); this job keeps the engine tests, the host lifecycle
+  # check and the linked ARMv7 validation. See docs/reader-engine.md.
   reader-feature:
-    name: Reader engine (experimental, opt-in)
+    name: Reader engine (MuPDF)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -79,8 +80,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: reader-host
-      - name: Ordinary and release builds do not include MuPDF
-        run: bash tools/ci/check_reader_isolation.sh
+      - name: Production includes the reader; diagnostics stay out of packaging
+        run: bash tools/ci/check_reader_production.sh
       - name: Reader engine tests (host)
         run: cargo test -p scribe-app --lib --locked --features reader reader_engine
       - name: Reader display event ordering (host)
@@ -156,26 +157,36 @@ jobs:
       - name: Launcher unit tests
         working-directory: tools/kindle_launcher
         run: pytest -q
+      - name: Corresponding-source archive tool tests
+        run: pytest -q tools/release/test_corresponding_source.py
+      - name: Private reader packaging tests (retained until the official pipeline is proven)
+        working-directory: tools/reader-private
+        run: python3 -m unittest -v test_package_private
 
   kindle-package:
     name: Kindle installer package
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
+      # MuPDF and its third-party submodules: compiled into the production app and archived as
+      # the release's complete corresponding source.
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Assert a clean packaging workspace
         run: |
           set -euo pipefail
-          for p in target/dropbear-kindle target/armv7-unknown-linux-gnueabihf target/package/kindle; do
+          for p in target/dropbear-kindle target/armv7-unknown-linux-gnueabihf target/package/kindle \
+                   target/kindle-release target/kindle-notices target/source-release; do
             if [ -e "$p" ]; then
               echo "unexpected pre-existing $p on a clean runner" >&2
               exit 1
             fi
           done
-      - name: Build customer Scriptlet (pinned Docker, no SkipBuild)
+      - name: Build production Scriptlet with the Books reader (pinned Docker, no SkipBuild)
         env:
           IGNITE_DROPBEAR_FORCE: "1"
         run: bash scripts/kindle/package-release.sh
@@ -193,6 +204,10 @@ jobs:
             exit 1
           fi
           echo "dropbear_sha256=$have_sha bytes=$have_bytes pin=ok"
+          # Production executables: reader linked, no forbidden MuPDF components, GLIBC ceiling.
+          grep -qx PRODUCTION_ARMV7_OK target/kindle-release/evidence/production-armv7.txt
+          cat target/kindle-release/evidence/production-armv7.txt
+          python3 deployment/kindle/release_notices.py check --notices target/kindle-notices/NOTICES.txt
           mkdir -p dist/kindle-release
           cp "$src/Install Ignite v$v.sh" "$src/Install Ignite v$v.sha256" dist/kindle-release/
           (cd dist/kindle-release && sha256sum -c "Install Ignite v$v.sha256")
@@ -261,7 +276,23 @@ jobs:
             echo "workflow_run_id=${GITHUB_RUN_ID}"
             echo "github_release_asset=false"
           } > dist/kindle-packaging-measurements/artifact-association.v1
+          cp target/kindle-release/evidence/production-armv7.txt \
+             dist/kindle-packaging-measurements/production-armv7.txt
           echo "kindle_sha256=$(cut -d' ' -f1 "dist/kindle-release/Install Ignite v$v.sha256")"
+      - name: Complete corresponding source (repository and all submodules)
+        run: |
+          set -euo pipefail
+          v="$(tr -d '[:space:]' <ignite/VERSION)"
+          python3 tools/release/corresponding_source.py build --require-clean \
+            --version "$v" --out-dir dist/source-release
+          python3 tools/release/corresponding_source.py build --require-clean \
+            --version "$v" --out-dir target/source-release
+          cmp "dist/source-release/ignite-$v-source.tar.gz" "target/source-release/ignite-$v-source.tar.gz"
+          python3 tools/release/corresponding_source.py verify --require-clean --repo-root . \
+            --version "$v" --archive "dist/source-release/ignite-$v-source.tar.gz"
+          test "$(sed -n 's/^git_head=//p' <(tar -xzOf "dist/source-release/ignite-$v-source.tar.gz" "ignite-$v-source/SOURCE-PROVENANCE.txt"))" = "$GITHUB_SHA"
+          (cd dist/source-release && sha256sum -c "ignite-$v-source.tar.gz.sha256")
+          echo "source_sha256=$(cut -d' ' -f1 "dist/source-release/ignite-$v-source.tar.gz.sha256")"
       - name: Upload Kindle release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -274,6 +305,13 @@ jobs:
         with:
           name: ignite-kindle-packaging-measurements
           path: dist/kindle-packaging-measurements/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload corresponding source
+        uses: actions/upload-artifact@v4
+        with:
+          name: ignite-source-release
+          path: dist/source-release/
           retention-days: 30
           if-no-files-found: error
 

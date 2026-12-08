@@ -30,7 +30,7 @@ GitHub Release companions. They are not substitutes for the authenticated six.
 
 All six Kindle assets must correspond to one release version/tag. The signed
 manifest must describe the exact CI-built Scriptlet bytes. Evidence must match
-the packaging component contract (22 roles). The binding authenticates manifest,
+the packaging component contract (24 roles). The binding authenticates manifest,
 evidence, and Scriptlet digests under one publisher key.
 
 ## 2. Source-of-truth CI path (today)
@@ -98,8 +98,8 @@ identity, then the existing 3n ceremony and Option A local promote handoff
 numeric successful completed `ci.yml` run on `main` with event `push` or
 `workflow_dispatch`, matching `ignite/VERSION` at `head_sha`, that still
 exposes unexpired `ignite-kindle-release`,
-`ignite-kindle-packaging-measurements`, and `ignite-server-linux-release`.
-Never combine artifacts across runs.
+`ignite-kindle-packaging-measurements`, `ignite-server-linux-release` and (FT.5B.3)
+`ignite-source-release`. Never combine artifacts across runs.
 
 ```text
 # Networked host (read-only GitHub credentials; no release:write required)
@@ -165,8 +165,10 @@ What each check establishes:
 key). `publish` / `all` refuse that override; the promote-gate always reads the
 repository pin. An inherited override is stripped unless dry-run opts in.
 
-Acquisition emits `acquisition.receipt.v1` / `release-identity.v1`, ceremony
-`ci-artifacts/`, `linux/`, and `artifact-trees/` (extracted trees for digest
+Acquisition emits `acquisition.receipt.v1` / `release-identity.v1` (schema 2 since FT.5B.3: a
+fourth artifact record and the `source_archive*` fields), ceremony `ci-artifacts/`, `linux/`,
+`source/` (the complete corresponding source, verified against the CI commit with
+`tools/release/corresponding_source.py`), and `artifact-trees/` (extracted trees for digest
 revalidation — **not** GitHub zip archive digests). Bounded run search
 (`MAX_RUN_SEARCH_PAGES`) is recorded when `--run-id` is omitted.
 
@@ -199,7 +201,7 @@ python tools/release/ignite_kindle_offline_sign.py prepare \
   --receipt-out prepare.receipt.v1
 ```
 
-Validates Scriptlet identity, 22-role inventory, canonical package profile, and
+Validates Scriptlet identity, 24-role inventory, canonical package profile, and
 the required Scriptlet SHA-256 sidecar. Refuses ambiguous/duplicate CI artifacts
 (including symlink aliases). Writes a machine-readable readiness receipt. Does
 **not** sign and does **not** establish CI provenance
@@ -271,7 +273,7 @@ are assertions only; CI provenance remains the promote shell resolve/verify path
 
 ```text
 python deployment/kindle/authenticated_publication_preflight.py promote-gate \
-  --release-candidate-dir <staged nine-file candidate> \
+  --release-candidate-dir <staged eleven-file candidate> \
   --tag vX.Y.Z
 ```
 

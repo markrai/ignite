@@ -153,7 +153,7 @@ mod unix_main {
                  [--log HOST_LOG] [--child-log CHILD_LOG] \\\n\
                  --child /mnt/us/scribe-app/bin/scribe-app -- \\\n\
                  --confirm-write --data-dir /mnt/us/scribe-data\n\n\
-             Experimental host option (does not enable the reader):\n\
+             Display-state relay (production host script; required for Books):\n\
                --experimental-display-monitor\n\n\
              Executable residency (host only; default --runtime-dir /dev/shm/ignite-runtime):\n\
                --runtime-dir DIR | --no-runtime-staging\n\
@@ -679,6 +679,12 @@ mod unix_main {
             sup.running_activity = None;
             sup.events = None;
         }
+        // FT.5B.3: never start the app while USB drive mode is announced or the installed
+        // release cannot be reached (storage exported). The launch is refused, not attempted.
+        if let Some(reason) = storage_launch_refusal(&sup.child_bin) {
+            state().log(&format!("go_refused reason={reason}"));
+            return false;
+        }
         state().log(&format!(
             "child_start bin={} args={:?} payload={payload:?}",
             sup.child_bin, sup.child_args
@@ -992,6 +998,45 @@ mod unix_main {
             }
         }
         LIPC_OK
+    }
+
+    /// Why a launch must not start the app now, if it must not (FT.5B.3). Two independent signals:
+    /// the volumd notices seen by this host, and whether the installed app (on the userstore)
+    /// is reachable at all, which also covers notices that were missed or came before this host
+    /// subscribed. A staged host runs the app from RAM, so it probes the installed path.
+    fn storage_launch_refusal(child_bin: &str) -> Option<String> {
+        let storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if !storage.permits_launch() {
+            return Some(format!("storage_transition state={}", storage.label()));
+        }
+        let installed = EVIDENCE_IDENTITY
+            .get()
+            .map_or(child_bin, |(installed_child, _)| installed_child.as_str());
+        match std::fs::metadata(installed) {
+            Ok(metadata) if metadata.is_file() => None,
+            Ok(_) => Some(format!(
+                "storage_unavailable path={installed} detail=not_a_file"
+            )),
+            Err(error) => Some(format!(
+                "storage_unavailable path={installed} detail={}",
+                error.kind()
+            )),
+        }
+    }
+
+    /// Post-shutdown work re-checks the storage state before each irreversible step (FT.5B.3).
+    /// A USB connection while it runs stops it at the next step; what is on storage (the
+    /// pending-health record, the install intent) is left for the next ordinary session.
+    fn storage_permits_post_shutdown_step(step: &str) -> bool {
+        let storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if storage.permits_post_shutdown_work() {
+            return true;
+        }
+        state().log(&format!(
+            "post_shutdown_stopped step={step} reason=storage_transition state={}",
+            storage.label()
+        ));
+        false
     }
 
     fn set_volumd_property(property: &str) -> bool {
@@ -1733,6 +1778,10 @@ mod unix_main {
             state().log(&format!("qualify_reconcile_failed detail={err}"));
         }
 
+        if !storage_permits_post_shutdown_step("install_or_qualify") {
+            return;
+        }
+
         // 2) Deferred install intent takes precedence (reauth + sealed exec).
         match crate::deferred_install::load_intent(&update_dir) {
             Ok(_) => {
@@ -1742,7 +1791,10 @@ mod unix_main {
                     );
                     return;
                 }
-                match crate::deferred_install::run_deferred_install(&update_dir) {
+                match crate::deferred_install::run_deferred_install(
+                    &update_dir,
+                    &storage_permits_post_shutdown_step,
+                ) {
                     Ok(()) => {}
                     Err(err) => state().log(&format!("deferred_install_failed detail={err}")),
                 }
@@ -1774,6 +1826,9 @@ mod unix_main {
             report.exit_code()
         ));
         report.scoped_qualification_eligible()?;
+        if !storage_permits_post_shutdown_step("qualify_commit") {
+            return Err("storage transition before commit; pending-health kept".to_owned());
+        }
         crate::qualification::commit_qualification(update_dir, previous, "ignite-storage-v1")
             .map_err(|e| e.to_string())?;
         state().log("qualify_committed pending_health_retired");

@@ -63,6 +63,7 @@ from release_identity import (  # noqa: E402
     IDENTITY_BASENAME,
     KINDLE_ARTIFACT,
     LINUX_ARTIFACT,
+    SOURCE_ARTIFACT,
     MEASUREMENTS_ARTIFACT,
     RECEIPT_BASENAME,
     ArtifactRecord,
@@ -84,6 +85,7 @@ _ALLOWED_ACQUIRED_TOP = frozenset(
         IDENTITY_BASENAME,
         "ci-artifacts",
         "linux",
+        "source",
         "meta",
         "artifact-trees",
     }
@@ -134,6 +136,7 @@ class AcquiredBundle:
     identity: ReleaseIdentity
     ci_artifacts: Path
     linux_dir: Path
+    source_dir: Path
     receipt_path: Path
     identity_path: Path
 
@@ -388,7 +391,7 @@ def _select_run_id(
 
 
 def _require_artifact_set(artifacts: Sequence[Mapping[str, object]]) -> dict[str, dict]:
-    wanted = {KINDLE_ARTIFACT, MEASUREMENTS_ARTIFACT, LINUX_ARTIFACT}
+    wanted = {KINDLE_ARTIFACT, MEASUREMENTS_ARTIFACT, LINUX_ARTIFACT, SOURCE_ARTIFACT}
     found: dict[str, dict] = {}
     for art in artifacts:
         name = str(art.get("name", ""))
@@ -405,7 +408,7 @@ def _require_artifact_set(artifacts: Sequence[Mapping[str, object]]) -> dict[str
     if missing:
         raise AcquireError("missing required artifacts: " + ", ".join(missing))
     ids = {int(found[n]["id"]) for n in wanted}
-    if len(ids) != 3:
+    if len(ids) != 4:
         raise AcquireError("duplicate artifact identities across required set")
     return found
 
@@ -611,7 +614,7 @@ def acquire_release(
     repository: str = EXPECTED_REPOSITORY,
     gh: GhRunner | None = None,
 ) -> AcquiredBundle:
-    """Download and verify Kindle + measurements + Linux artifacts for one CI run."""
+    """Download and verify Kindle, measurements, Linux and source artifacts for one CI run."""
     gh = gh or _default_gh
     try:
         version = version_from_tag(tag)
@@ -660,6 +663,7 @@ def acquire_release(
         kindle_dir = staging / "kindle-raw"
         meas_dir = staging / "measurements-raw"
         linux_dir = staging / "linux"
+        source_dir = staging / "source"
         ci_artifacts = staging / "ci-artifacts"
 
         _download_named(
@@ -682,6 +686,13 @@ def acquire_release(
             run_id=run_id,
             name=LINUX_ARTIFACT,
             dest=linux_dir,
+        )
+        _download_named(
+            gh,
+            repository=repository,
+            run_id=run_id,
+            name=SOURCE_ARTIFACT,
+            dest=source_dir,
         )
 
         # Name-based download residual race: rebind IDs after download.
@@ -770,11 +781,16 @@ def acquire_release(
         if linux_sha != linux_digest:
             raise AcquireError("Linux checksum sidecar digest mismatch")
 
+        source_name, source_sha = _verify_source_dir(
+            source_dir, version=version, head_sha=head_sha
+        )
+
         # Persist extracted-tree digests for the final ci-artifacts + linux trees
         # (after merge). Raw download dirs are digested below before delete.
         kindle_tree = extracted_tree_sha256(kindle_dir)
         meas_tree = extracted_tree_sha256(meas_dir)
         linux_tree = extracted_tree_sha256(linux_dir)
+        source_tree = extracted_tree_sha256(source_dir)
 
         identity = ReleaseIdentity(
             repository=repository,
@@ -801,6 +817,11 @@ def acquire_release(
                 artifact_id=int(artifact_meta[LINUX_ARTIFACT]["id"]),
                 digest_sha256=linux_tree,
             ),
+            source_artifact=ArtifactRecord(
+                name=SOURCE_ARTIFACT,
+                artifact_id=int(artifact_meta[SOURCE_ARTIFACT]["id"]),
+                digest_sha256=source_tree,
+            ),
             scriptlet_name=discovered.scriptlet.name,
             scriptlet_bytes=scriptlet_bytes,
             scriptlet_sha256=scriptlet_sha,
@@ -811,6 +832,10 @@ def acquire_release(
             linux_bundle_bytes=linux_bundle.stat().st_size,
             linux_bundle_sha256=linux_sha,
             linux_checksum_sha256=sha256_file(linux_sum),
+            source_archive_name=source_name,
+            source_archive_bytes=(source_dir / source_name).stat().st_size,
+            source_archive_sha256=source_sha,
+            source_checksum_sha256=sha256_file(source_dir / f"{source_name}.sha256"),
             association_cross_checked=association_ok,
             selection_policy=selection_policy,
             extra=(
@@ -863,6 +888,7 @@ def acquire_release(
         meas_dir.rename(trees / "measurements")
         # linux/ stays at staging/linux for promote; also snapshot tree digest source
         shutil.copytree(linux_dir, trees / "linux")
+        shutil.copytree(source_dir, trees / "source")
 
         if output_dir.exists() or _lstat_is_symlink(output_dir):
             raise AcquireError("acquire output appeared before finalize")
@@ -877,9 +903,37 @@ def acquire_release(
         identity=identity,
         ci_artifacts=output_dir / "ci-artifacts",
         linux_dir=output_dir / "linux",
+        source_dir=output_dir / "source",
         receipt_path=output_dir / RECEIPT_BASENAME,
         identity_path=output_dir / IDENTITY_BASENAME,
     )
+
+
+def _verify_source_dir(source_dir: Path, *, version: str, head_sha: str) -> tuple[str, str]:
+    """Exactly the archive and its sidecar; complete corresponding source of ``head_sha``."""
+    name = f"ignite-{version}-source.tar.gz"
+    archive = source_dir / name
+    sidecar = source_dir / f"{name}.sha256"
+    entries = sorted(path.name for path in source_dir.iterdir())
+    if entries != sorted([name, f"{name}.sha256"]):
+        raise AcquireError(f"source release artifact file set mismatch: {entries}")
+    if _lstat_is_symlink(archive) or _lstat_is_symlink(sidecar):
+        raise AcquireError("symlink refused in source artifact")
+    digest = sha256_file(archive)
+    if _parse_sha256sum(sidecar, expected_name=name) != digest:
+        raise AcquireError("source checksum sidecar digest mismatch")
+    tools = Path(__file__).resolve().parents[2] / "tools" / "release"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    import corresponding_source
+
+    try:
+        corresponding_source.verify(
+            archive, None, version, True, expected_commit=head_sha
+        )
+    except (corresponding_source.SourceError, OSError) as exc:
+        raise AcquireError(f"corresponding source refused: {exc}") from exc
+    return name, digest
 
 
 def _refuse_unexpected_files(root: Path, *, allowed_names: set[str], label: str) -> None:
@@ -1047,14 +1101,29 @@ def load_acquired_bundle(root: Path) -> AcquiredBundle:
         if path.name not in {identity.linux_bundle_name, f"{identity.linux_bundle_name}.sha256"}:
             raise AcquireError(f"unexpected linux entry: {path.name}")
 
+    source_dir = root / "source"
+    if not source_dir.is_dir() or _lstat_is_symlink(source_dir):
+        raise AcquireError("acquired bundle missing source/")
+    source_name, source_sha = _verify_source_dir(
+        source_dir, version=identity.version, head_sha=identity.ci_head_sha
+    )
+    if source_name != identity.source_archive_name or source_sha != identity.source_archive_sha256:
+        raise AcquireError("acquired source archive drifted from receipt")
+    if (source_dir / source_name).stat().st_size != identity.source_archive_bytes:
+        raise AcquireError("source archive size drifted from receipt")
+    if sha256_file(source_dir / f"{source_name}.sha256") != identity.source_checksum_sha256:
+        raise AcquireError("source checksum file digest drifted from receipt")
+
     # Revalidate retained extracted-tree digests.
     kindle_tree = trees / "kindle"
     meas_tree = trees / "measurements"
     linux_tree = trees / "linux"
+    source_tree = trees / "source"
     for path, label in (
         (kindle_tree, "kindle"),
         (meas_tree, "measurements"),
         (linux_tree, "linux"),
+        (source_tree, "source"),
     ):
         if not path.is_dir() or _lstat_is_symlink(path):
             raise AcquireError(f"artifact-trees/{label} missing or unsafe")
@@ -1066,12 +1135,17 @@ def load_acquired_bundle(root: Path) -> AcquiredBundle:
         raise AcquireError("linux extracted-tree digest drifted from receipt")
     if extracted_tree_sha256(linux_dir) != identity.linux_artifact.digest_sha256:
         raise AcquireError("linux/ directory digest disagrees with artifact-trees/linux")
+    if extracted_tree_sha256(source_tree) != identity.source_artifact.digest_sha256:
+        raise AcquireError("source extracted-tree digest drifted from receipt")
+    if extracted_tree_sha256(source_dir) != identity.source_artifact.digest_sha256:
+        raise AcquireError("source/ directory digest disagrees with artifact-trees/source")
 
     return AcquiredBundle(
         root=root,
         identity=identity,
         ci_artifacts=ci_artifacts,
         linux_dir=linux_dir,
+        source_dir=source_dir,
         receipt_path=receipt_path,
         identity_path=identity_path,
     )

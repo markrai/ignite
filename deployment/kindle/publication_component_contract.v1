@@ -1,6 +1,6 @@
 IGNITE_PUBLICATION_COMPONENT_CONTRACT_V1
 schema=1
-role_count=22
+role_count=24
 role=scribe-app|direct-copy|0755|APP/bin/scribe-app|bin/scribe-app|required
 role=scribe-lifecycle|direct-copy|0755|APP/bin/scribe-lifecycle|bin/scribe-lifecycle|required
 role=scribe-lifecycle-host|direct-copy|0755|APP/bin/scribe-lifecycle-host.sh|host/scribe-lifecycle-host.sh|required
@@ -11,6 +11,8 @@ role=license-noto-emoji|direct-copy|0644|APP/assets/licenses/noto-emoji/OFL.txt|
 role=license-noto-emoji-description|optional|0644|APP/assets/licenses/noto-emoji/DESCRIPTION.en_us.html|assets/licenses/noto-emoji/DESCRIPTION.en_us.html|optional
 role=license-noto-emoji-upstream-info|optional|0644|APP/assets/licenses/noto-emoji/upstream_info.md|assets/licenses/noto-emoji/upstream_info.md|optional
 role=license-source-sans-3|direct-copy|0644|APP/assets/licenses/source-sans-3/OFL.txt|assets/licenses/source-sans-3/OFL.txt|required
+role=license-ignite|direct-copy|0644|APP/assets/licenses/ignite/LICENSE|assets/licenses/ignite/LICENSE|required
+role=notices-ignite|direct-copy|0644|APP/assets/licenses/ignite/NOTICES.txt|assets/licenses/ignite/NOTICES.txt|required
 role=install-runtime|direct-copy|0755|APP/tools/ignite-release/lib/install-runtime.sh|lib/install-runtime.sh|required
 role=uninstall-runtime|direct-copy|0755|APP/tools/ignite-release/lib/uninstall-runtime.sh|lib/uninstall-runtime.sh|required
 role=backup-runtime|direct-copy|0755|APP/tools/ignite-release/lib/backup-runtime.sh|lib/backup-runtime.sh|required

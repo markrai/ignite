@@ -42,6 +42,7 @@ from validate_stage import (  # noqa: E402
     validate_zip,
 )
 from verify_sfx_payload_equivalence import verify_equivalence  # noqa: E402
+from release_notices import NoticesError, check_current, header_fields  # noqa: E402
 
 VERSION_RE = r"^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$"
 
@@ -164,6 +165,7 @@ def stage_payload(
     life_bin: Path,
     dropbear_dir: Path,
     pinned: Path,
+    notices_file: Path,
 ) -> None:
     if payload.exists():
         shutil.rmtree(payload)
@@ -196,6 +198,9 @@ def stage_payload(
         repo / "ignite" / "assets" / "typography" / "OFL.txt",
         payload / "assets" / "licenses" / "source-sans-3" / "OFL.txt",
     )
+    # Ignite's AGPL text and the generated third-party notices (release_notices.py).
+    copy_text_lf(repo / "LICENSE", payload / "assets" / "licenses" / "ignite" / "LICENSE")
+    copy_binary(notices_file, payload / "assets" / "licenses" / "ignite" / "NOTICES.txt")
     ofl_desc = repo / "ignite" / "licenses" / "noto-emoji" / "DESCRIPTION.en_us.html"
     if ofl_desc.is_file():
         copy_text_lf(
@@ -295,6 +300,7 @@ def package(
     pinned: Path,
     support_zip: bool,
     *,
+    notices_file: Path,
     fixture_signing_private_key: Path | None = None,
     fixture_signing_public_key: Path | None = None,
 ) -> dict[str, str | int]:
@@ -302,6 +308,15 @@ def package(
     life_bin = release_bin_dir / "scribe-lifecycle"
     require_release_elf(app_bin)
     require_release_elf(life_bin)
+    if not notices_file.is_file():
+        die(
+            f"missing third-party notices {notices_file} "
+            "(deployment/kindle/release_notices.py generate)"
+        )
+    try:
+        header_fields(notices_file.read_bytes())
+    except NoticesError as exc:
+        die(f"{notices_file}: {exc}")
 
     staging = out_root / "staging"
     package_name = f"Ignite-Kindle-{version}"
@@ -314,7 +329,9 @@ def package(
     if staging.exists():
         shutil.rmtree(staging)
     print(f"== Stage payload {package_name}")
-    stage_payload(repo, payload, version, app_bin, life_bin, dropbear_dir, pinned)
+    stage_payload(
+        repo, payload, version, app_bin, life_bin, dropbear_dir, pinned, notices_file
+    )
 
     errors = validate_payload(payload, version)
     if errors:
@@ -500,7 +517,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--release-bin-dir",
         type=Path,
         default=None,
-        help="directory containing scribe-app and scribe-lifecycle",
+        help=(
+            "directory containing scribe-app and scribe-lifecycle "
+            "(default: target/kindle-release from tools/docker_build_armv7hf.sh)"
+        ),
+    )
+    p.add_argument(
+        "--notices",
+        type=Path,
+        default=None,
+        help="generated NOTICES.txt (default: target/kindle-notices/NOTICES.txt)",
     )
     p.add_argument("--dropbear-dir", type=Path, default=None)
     p.add_argument("--out-root", type=Path, default=None)
@@ -537,8 +563,22 @@ def main(argv: list[str] | None = None) -> int:
         release_bin_dir = (
             args.release_bin_dir.resolve()
             if args.release_bin_dir
-            else repo / "target" / "armv7-unknown-linux-gnueabihf" / "release"
+            else repo / "target" / "kindle-release"
         )
+        notices_file = (
+            args.notices.resolve()
+            if args.notices
+            else repo / "target" / "kindle-notices" / "NOTICES.txt"
+        )
+        if not notices_file.is_file():
+            die(
+                f"missing third-party notices {notices_file} "
+                "(deployment/kindle/release_notices.py generate)"
+            )
+        try:
+            check_current(repo, notices_file.read_bytes())
+        except NoticesError as exc:
+            die(f"{notices_file}: {exc}")
         dropbear_dir = (
             args.dropbear_dir.resolve()
             if args.dropbear_dir
@@ -572,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
             out_root=out_root,
             pinned=pinned,
             support_zip=not args.no_support_zip,
+            notices_file=notices_file,
             fixture_signing_private_key=fixture_priv,
             fixture_signing_public_key=fixture_pub,
         )

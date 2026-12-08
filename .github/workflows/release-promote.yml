@@ -34,6 +34,10 @@ on:
         description: SHA-256 of the verified CI-produced ignite-server-*-linux-x86_64.tar.gz
         required: true
         type: string
+      source_sha256:
+        description: SHA-256 of the verified CI-produced ignite-X.Y.Z-source.tar.gz (complete corresponding source)
+        required: true
+        type: string
       confirm:
         description: Type "publish <tag> from run <run_id>"
         required: true
@@ -62,6 +66,7 @@ jobs:
       IGNITE_PROMOTE_KINDLE_SHA256: ${{ inputs.kindle_sha256 }}
       IGNITE_PROMOTE_KINDLE_SIGNATURE: ${{ inputs.kindle_signature }}
       IGNITE_PROMOTE_LINUX_SHA256: ${{ inputs.linux_sha256 }}
+      IGNITE_PROMOTE_SOURCE_SHA256: ${{ inputs.source_sha256 }}
       IGNITE_PROMOTE_CONFIRM: ${{ inputs.confirm }}
       IGNITE_PROMOTE_WORK: ${{ github.workspace }}/promote-work
       GH_TOKEN: ${{ github.token }}

@@ -45,6 +45,8 @@ arm-linux-gnueabihf-strip dropbearmulti
 
 mkdir -p "$OUTDIR"
 cp -a dropbearmulti "$OUTDIR/dropbearmulti"
+# Upstream license text, shipped in the Kindle payload's NOTICES.txt (not part of the ELF pin).
+cp LICENSE "$OUTDIR/LICENSE"
 file "$OUTDIR/dropbearmulti"
 arm-linux-gnueabihf-readelf -h "$OUTDIR/dropbearmulti" | sed -n '1,20p'
 echo '--- interpreter ---'

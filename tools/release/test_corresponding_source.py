@@ -1,0 +1,150 @@
+"""Tests for corresponding_source.py on a small fixture repository with a nested submodule."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import corresponding_source as cs  # noqa: E402
+
+GIT_ENV = [
+    "-c", "user.name=fixture", "-c", "user.email=fixture@invalid",
+    "-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main",
+]
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *GIT_ENV, "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+def make_repo(path: Path, files: dict[str, str]) -> Path:
+    path.mkdir(parents=True)
+    git(path, "init", "-q")
+    for name, body in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(body)
+    git(path, "add", "-A")
+    git(path, "commit", "-q", "-m", "fixture")
+    return path
+
+
+@pytest.fixture()
+def repo(tmp_path: Path) -> Path:
+    inner = make_repo(tmp_path / "inner", {"COPYING": "inner license\n"})
+    lib = make_repo(tmp_path / "lib", {"lib.c": "int x;\n"})
+    git(lib, "submodule", "add", "-q", str(inner), "thirdparty/inner")
+    git(lib, "commit", "-q", "-m", "nested")
+    top = make_repo(tmp_path / "top", {"LICENSE": "agpl\n", "build.sh": "#!/bin/sh\n"})
+    (top / "build.sh").chmod(0o755)
+    git(top, "add", "build.sh")
+    git(top, "commit", "-q", "-m", "mode")
+    git(top, "submodule", "add", "-q", str(lib), "vendor/lib")
+    git(top, "commit", "-q", "-m", "submodule")
+    git(top, "submodule", "update", "--init", "--recursive", "-q")
+    return top
+
+
+def build(repo: Path, out: Path, **kw) -> Path:
+    return cs.build(repo, "1.2.3", out, kw.get("require_clean", True))
+
+
+def verify(archive: Path, repo: Path | None = None, **kw):
+    return cs.verify(
+        archive, repo, kw.get("version", "1.2.3"), kw.get("require_clean", True),
+        required=("LICENSE", "vendor/lib/lib.c", "vendor/lib/thirdparty/inner/COPYING"),
+        reader_checks=False,
+    )
+
+
+def test_archive_contains_nested_submodules_and_is_deterministic(repo: Path, tmp_path: Path):
+    first = build(repo, tmp_path / "a")
+    second = build(repo, tmp_path / "b")
+    assert first.read_bytes() == second.read_bytes()
+    report = verify(first, repo)
+    assert report["source_state"] == "clean"
+    assert report["source_submodule_count"] == "2"
+    assert report["source_matches_checkout"] == "true"
+    with tarfile.open(first) as tar:
+        names = tar.getnames()
+        assert names[:2] == [
+            "ignite-1.2.3-source/SOURCE-PROVENANCE.txt",
+            "ignite-1.2.3-source/SOURCE-MANIFEST.sha256",
+        ]
+        assert "ignite-1.2.3-source/vendor/lib/thirdparty/inner/COPYING" in names
+        assert tar.getmember("ignite-1.2.3-source/build.sh").mode == 0o755
+        assert tar.getmember("ignite-1.2.3-source/LICENSE").mode == 0o644
+
+
+def test_require_clean_refuses_a_modified_tree_and_worktree_mode_records_it(repo, tmp_path):
+    (repo / "vendor/lib/thirdparty/inner/COPYING").write_text("changed\n")
+    with pytest.raises(cs.SourceError, match="differs from its commit"):
+        build(repo, tmp_path / "a")
+    archive = build(repo, tmp_path / "b", require_clean=False)
+    assert verify(archive, require_clean=False)["source_state"] == "worktree"
+    with pytest.raises(cs.SourceError, match="modified working tree"):
+        verify(archive)
+
+
+def test_an_uninitialized_or_moved_submodule_is_refused(repo, tmp_path):
+    git(repo / "vendor/lib", "checkout", "-q", "--detach", "HEAD~1")
+    with pytest.raises(cs.SourceError, match="not its recorded"):
+        build(repo, tmp_path / "a", require_clean=False)
+
+
+def _rewrite(archive: Path, mutate) -> None:
+    with tarfile.open(archive) as tar:
+        entries = [(m, tar.extractfile(m).read() if m.isreg() else None) for m in tar]
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as out:
+        for member, data in mutate(entries):
+            out.addfile(member, io.BytesIO(data) if data is not None else None)
+    archive.write_bytes(gzip.compress(raw.getvalue(), mtime=0))
+    archive.with_name(archive.name + ".sha256").unlink()
+
+
+def test_tampered_missing_or_foreign_content_is_refused(repo, tmp_path):
+    archive = build(repo, tmp_path / "a")
+
+    def tamper(entries):
+        for member, data in entries:
+            if member.name.endswith("/LICENSE"):
+                data = b"not agpl\n"
+                member.size = len(data)
+            yield member, data
+
+    _rewrite(archive, tamper)
+    with pytest.raises(cs.SourceError, match="do not match SOURCE-MANIFEST"):
+        verify(archive)
+
+    archive = build(repo, tmp_path / "b")
+    _rewrite(archive, lambda entries: ((m, d) for m, d in entries if "thirdparty" not in m.name))
+    with pytest.raises(cs.SourceError):
+        verify(archive)
+
+    archive = build(repo, tmp_path / "c")
+    archive.with_name(archive.name + ".sha256").write_text("0" * 64 + "  x\n")
+    with pytest.raises(cs.SourceError, match="sidecar"):
+        verify(archive)
+
+    archive = build(repo, tmp_path / "d")
+    with pytest.raises(cs.SourceError, match="not version 9.9.9"):
+        verify(archive, version="9.9.9")
+
+
+def test_a_checkout_at_another_commit_does_not_match(repo, tmp_path):
+    archive = build(repo, tmp_path / "a")
+    (repo / "extra.txt").write_text("new\n")
+    git(repo, "add", "extra.txt")
+    git(repo, "commit", "-q", "-m", "later")
+    with pytest.raises(cs.SourceError, match="commit differs"):
+        verify(archive, repo)

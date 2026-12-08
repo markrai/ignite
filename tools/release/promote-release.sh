@@ -4,7 +4,7 @@
 #
 #   promote-release.sh guard     repository / event / confirm
 #   promote-release.sh resolve   designated CI workflow on main, version match
-#   promote-release.sh fetch     download Kindle + Linux artifacts from that run
+#   promote-release.sh fetch     download Kindle, Linux and source artifacts from that run
 #   promote-release.sh verify    CI files + release-v1 + authenticated six-asset gate
 #   promote-release.sh dry-run   guard → resolve → fetch → verify (no GitHub mutation)
 #   promote-release.sh publish   re-verify, then create the GitHub Release
@@ -16,9 +16,10 @@
 #   ignite-kindle-vX.Y.Z.publication-binding
 #   ignite-kindle-vX.Y.Z.publication-binding.sig
 #
-# verify() stages the complete nine-file candidate into $DIST, authenticates the
-# six Kindle assets from that staged candidate (repository pin only), and writes
-# a SHA-256 inventory. publish rechecks the inventory immediately before
+# verify() stages the complete eleven-file candidate into $DIST (FT.5B.3 adds the
+# complete corresponding source: ignite-X.Y.Z-source.tar.gz and its .sha256, built by
+# CI from the same commit with every submodule), authenticates the six Kindle assets
+# from that staged candidate (repository pin only), and writes a SHA-256 inventory. publish rechecks the inventory immediately before
 # gh release create. Staging+inventory is not race-free against a hostile
 # concurrent writer between the final recheck and upload.
 #
@@ -28,7 +29,7 @@
 #
 # Environment (tokens never on argv): IGNITE_PROMOTE_TAG, IGNITE_PROMOTE_RUN_ID,
 # IGNITE_PROMOTE_COMMIT, IGNITE_PROMOTE_CONFIRM, IGNITE_PROMOTE_KINDLE_SHA256,
-# IGNITE_PROMOTE_LINUX_SHA256, IGNITE_PROMOTE_KINDLE_SIGNATURE,
+# IGNITE_PROMOTE_LINUX_SHA256, IGNITE_PROMOTE_SOURCE_SHA256, IGNITE_PROMOTE_KINDLE_SIGNATURE,
 # IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR, IGNITE_PROMOTE_WORK, GH_TOKEN,
 # GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF.
 # IGNITE_PROMOTE_PUBLIC_KEY_FILE is dry-run rehearsal only (forbidden for
@@ -43,6 +44,7 @@ CI_WORKFLOW_FILE=ci.yml
 MAIN_BRANCH=main
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SIGN_TOOL="$ROOT/tools/release/kindle_release_sign.py"
+SOURCE_TOOL="$ROOT/tools/release/corresponding_source.py"
 # Default: repository pin only. Alternate-key override is permitted solely for
 # the nonpublishing dry-run rehearsal below — never for publish/all.
 PUBLIC_KEY_FILE="$ROOT/tools/release/kindle-release-public-key.hex"
@@ -111,6 +113,7 @@ COMMIT="${IGNITE_PROMOTE_COMMIT:-}"
 CONFIRM="${IGNITE_PROMOTE_CONFIRM:-}"
 KINDLE_SHA="${IGNITE_PROMOTE_KINDLE_SHA256:-}"
 LINUX_SHA="${IGNITE_PROMOTE_LINUX_SHA256:-}"
+SOURCE_SHA="${IGNITE_PROMOTE_SOURCE_SHA256:-}"
 KINDLE_SIGNATURE="${IGNITE_PROMOTE_KINDLE_SIGNATURE:-}"
 AUTH_ASSETS_DIR="${IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR:-}"
 WORK="${IGNITE_PROMOTE_WORK:-}"
@@ -121,6 +124,7 @@ VERSION="$(python3 "$SIGN_TOOL" version --tag "$TAG")" \
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "commit must be a 40-character lowercase SHA-1"
 [[ "$KINDLE_SHA" =~ ^[0-9a-f]{64}$ ]] || die "kindle sha256 missing or malformed"
 [[ "$LINUX_SHA" =~ ^[0-9a-f]{64}$ ]] || die "linux sha256 missing or malformed"
+[[ "$SOURCE_SHA" =~ ^[0-9a-f]{64}$ ]] || die "source sha256 missing or malformed"
 [[ "$KINDLE_SIGNATURE" =~ ^[0-9a-f]{128}$ ]] || die "kindle signature missing or malformed"
 [ -n "$WORK" ] || die "IGNITE_PROMOTE_WORK is required"
 
@@ -128,6 +132,8 @@ SFX="Install Ignite v$VERSION.sh"
 SFX_SUM="Install Ignite v$VERSION.sha256"
 LINUX="ignite-server-$VERSION-linux-$ARCH.tar.gz"
 LINUX_SUM="$LINUX.sha256"
+SOURCE="ignite-$VERSION-source.tar.gz"
+SOURCE_SUM="$SOURCE.sha256"
 DIST="$WORK/dist"
 MANIFEST="ignite-kindle-v$VERSION.manifest"
 MANIFEST_SIG="$MANIFEST.sig"
@@ -148,7 +154,8 @@ _expected_dist_list() {
     "$SFX" "$SFX_SUM" \
     "$MANIFEST" "$MANIFEST_SIG" \
     "$BINDING" "$BINDING_SIG" "$EVIDENCE" \
-    "$LINUX" "$LINUX_SUM" | LC_ALL=C sort
+    "$LINUX" "$LINUX_SUM" \
+    "$SOURCE" "$SOURCE_SUM" | LC_ALL=C sort
 }
 
 _refuse_symlinks_in_dist() {
@@ -279,17 +286,22 @@ resolve() {
     || die "run $RUN_ID has no current ignite-kindle-release artifact (missing or expired)"
   echo "$names" | grep -qx $'ignite-server-linux-release\tfalse' \
     || die "run $RUN_ID has no current ignite-server-linux-release artifact (missing or expired)"
+  echo "$names" | grep -qx $'ignite-source-release\tfalse' \
+    || die "run $RUN_ID has no current ignite-source-release artifact (missing or expired)"
   echo "resolve: run $RUN_ID success head_sha=$sha event=$event branch=$branch"
 }
 
 fetch() {
   [ ! -e "$WORK/kindle" ] || die "work kindle directory already exists: $WORK/kindle"
   [ ! -e "$WORK/linux" ] || die "work linux directory already exists: $WORK/linux"
-  mkdir -p "$WORK/kindle" "$WORK/linux" "$DIST"
+  [ ! -e "$WORK/source" ] || die "work source directory already exists: $WORK/source"
+  mkdir -p "$WORK/kindle" "$WORK/linux" "$WORK/source" "$DIST"
   gh run download "$RUN_ID" -R "$REPO" -n ignite-kindle-release -D "$WORK/kindle" \
     || die "cannot download ignite-kindle-release from run $RUN_ID"
   gh run download "$RUN_ID" -R "$REPO" -n ignite-server-linux-release -D "$WORK/linux" \
     || die "cannot download ignite-server-linux-release from run $RUN_ID"
+  gh run download "$RUN_ID" -R "$REPO" -n ignite-source-release -D "$WORK/source" \
+    || die "cannot download ignite-source-release from run $RUN_ID"
   echo "fetch: artifacts from run $RUN_ID"
 }
 
@@ -301,20 +313,26 @@ verify() {
   # Fail-closed without relying on errexit: Bash suppresses set -e inside
   # functions invoked from conditionals, $(...), or pipelines. Every
   # security-relevant step must use explicit || die / nonzero exit.
-  local kfiles lfiles have_k have_l source_hashes
+  local kfiles lfiles sfiles have_k have_l have_s source_hashes
   kfiles="$(_list_files "$WORK/kindle")" \
     || die "cannot list Kindle artifact files"
   lfiles="$(_list_files "$WORK/linux")" \
     || die "cannot list Linux artifact files"
+  sfiles="$(_list_files "$WORK/source")" \
+    || die "cannot list source artifact files"
   [ "$kfiles" = "$(printf '%s\n' "$SFX" "$SFX_SUM")" ] \
     || die "Kindle artifact file set mismatch: $kfiles"
   [ "$lfiles" = "$(printf '%s\n' "$LINUX" "$LINUX_SUM")" ] \
     || die "Linux artifact file set mismatch: $lfiles"
+  [ "$sfiles" = "$(printf '%s\n' "$SOURCE" "$SOURCE_SUM")" ] \
+    || die "source artifact file set mismatch: $sfiles"
 
   (cd "$WORK/kindle" && sha256sum -c "$SFX_SUM") \
     || die "Kindle Scriptlet checksum sidecar validation failed"
   (cd "$WORK/linux" && sha256sum -c "$LINUX_SUM") \
     || die "Linux archive checksum sidecar validation failed"
+  (cd "$WORK/source" && sha256sum -c "$SOURCE_SUM") \
+    || die "source archive checksum sidecar validation failed"
 
   have_k="$(sha256sum "$WORK/kindle/$SFX" | awk '{print $1}')" \
     || die "cannot hash Kindle installer"
@@ -322,14 +340,25 @@ verify() {
     || die "cannot hash Linux archive"
   [ -n "$have_k" ] || die "Kindle installer sha256 empty"
   [ -n "$have_l" ] || die "Linux archive sha256 empty"
+  have_s="$(sha256sum "$WORK/source/$SOURCE" | awk '{print $1}')" \
+    || die "cannot hash source archive"
+  [ -n "$have_s" ] || die "source archive sha256 empty"
   [ "$have_k" = "$KINDLE_SHA" ] \
     || die "Kindle installer sha256 $have_k != recorded $KINDLE_SHA (refusing to publish untested bytes)"
   [ "$have_l" = "$LINUX_SHA" ] \
     || die "Linux bundle sha256 $have_l != recorded $LINUX_SHA (refusing to publish untested bytes)"
+  [ "$have_s" = "$SOURCE_SHA" ] \
+    || die "source archive sha256 $have_s != recorded $SOURCE_SHA (refusing to publish unverified bytes)"
   source_hashes="$(sha256sum \
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
-    "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM")" \
+    "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
+    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM")" \
     || die "cannot fingerprint source CI artifacts"
+
+  # Complete corresponding source of this exact commit: clean tree, all submodules, MuPDF.
+  python3 "$SOURCE_TOOL" verify --archive "$WORK/source/$SOURCE" --version "$VERSION" \
+    --require-clean --expected-commit "$COMMIT" \
+    || die "corresponding source archive failed verification"
 
   python3 "$ROOT/deployment/kindle/validate_stage.py" \
     --sfx "$WORK/kindle/$SFX" --version "$VERSION" \
@@ -372,7 +401,8 @@ verify() {
 
   [ "$source_hashes" = "$(sha256sum \
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
-    "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM")" ] \
+    "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
+    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM")" ] \
     || die "source CI artifacts changed during verification"
 
   # Stage the complete publication candidate first, then authenticate those bytes.
@@ -385,10 +415,11 @@ verify() {
     "$AUTH_ASSETS_DIR/$BINDING" \
     "$AUTH_ASSETS_DIR/$BINDING_SIG" \
     "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
+    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM" \
     "$DIST/" \
-    || die "cannot stage nine-file release candidate"
+    || die "cannot stage eleven-file release candidate"
   [ "$(ls -1 "$DIST" | LC_ALL=C sort)" = "$(_expected_dist_list)" ] \
-    || die "staging dist does not contain the authenticated Kindle bundle plus Linux pair"
+    || die "staging dist does not contain the authenticated Kindle bundle plus Linux and source pairs"
 
   # Deterministic harness mutation after staging / before authentication.
   _apply_test_hook "$TEST_HOOK_STAGED"
@@ -489,6 +520,10 @@ Ignite $VERSION
 Authenticated updater metadata: \`$MANIFEST\`, \`$MANIFEST_SIG\`,
 \`$EVIDENCE\`, \`$BINDING\`, and \`$BINDING_SIG\`.
 Copy the installer into the Kindle Documents folder over USB. See [deployment/kindle/README.txt](https://github.com/markrai/ignite/blob/main/deployment/kindle/README.txt).
+
+**Complete corresponding source** (AGPL-3.0; includes MuPDF and every submodule at the recorded
+revisions, build scripts and patches): \`$SOURCE\` and \`$SOURCE_SUM\`. GitHub's automatic
+"Source code" archives omit submodules and are not the complete corresponding source.
 
 **Optional Ignite Server (Linux x86_64):** \`$LINUX\` and \`$LINUX_SUM\`.
 Self-hosting: [docs/self-hosting.md](https://github.com/markrai/ignite/blob/main/docs/self-hosting.md). Update an installed server with: \`sudo ignite-update\`.

@@ -58,6 +58,12 @@ STABLE_APP=$APP_ROOT/bin/scribe-app
 STABLE_LIFE=$APP_ROOT/bin/scribe-lifecycle
 STABLE_HOST=$APP_ROOT/bin/scribe-lifecycle-host.sh
 STABLE_STORAGE_CONTRACT=$APP_ROOT/bin/storage-contract.v1
+# Ignite LICENSE and third-party NOTICES.txt (FT.5B.3). Not part of the retained rollback
+# snapshot: like the recovery files they are shared, and a rollback keeps the newest copy.
+LICENSE_DIR=$APP_ROOT/assets/licenses/ignite
+# Books library (reader root built into scribe-app). The installer only ever creates the empty
+# books folder; it never modifies or removes anything under the reader root.
+READER_ROOT="${IGNITE_READER_ROOT:-$US_ROOT/ignite-reader}"
 SCRIPTLET=$DOCS/Scribe.sh
 # Canonical appreg identity (sourced helpers also set HANDLER / LEGACY_HANDLER).
 HANDLER=com.markrai.ignite
@@ -117,6 +123,7 @@ cleanup_staged_new() {
     "$APP_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html.new" \
     "$APP_ROOT/assets/licenses/noto-emoji/upstream_info.md.new" \
     "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt.new" \
+    "$LICENSE_DIR/LICENSE.new" "$LICENSE_DIR/NOTICES.txt.new" \
     "$DOCS/Uninstall Ignite.sh.new" "$DOCS/Backup Ignite Data.sh.new" \
     "$DOCS/Diagnose Ignite.sh.new"
   rm -f "$TOOLS_LIB/"*.new 2>/dev/null || true
@@ -1079,6 +1086,34 @@ activate_mv_optional() {
   activate_mv "$name" "$src" "$dest"
 }
 
+# Books library folder, after the durable commit (an interrupted install retries it next time).
+# Created on clean installs and upgrades when absent. An existing reader root and everything in
+# it (books, reading positions, preferences, reading activity, covers) is never changed. Never
+# fatal: without the folder the app starts without Books.
+ensure_reader_library() {
+  for _reader_path in "$READER_ROOT" "$READER_ROOT/books"; do
+    if [ -L "$_reader_path" ]; then
+      log "reader_library: $_reader_path is a symbolic link; left unchanged"
+      return 0
+    fi
+    if [ -e "$_reader_path" ] && [ ! -d "$_reader_path" ]; then
+      log "reader_library: $_reader_path is not a folder; left unchanged (Books unavailable)"
+      return 0
+    fi
+  done
+  if [ -d "$READER_ROOT/books" ]; then
+    log "reader_library: kept existing $READER_ROOT/books"
+    return 0
+  fi
+  if mkdir -p "$READER_ROOT/books" 2>/dev/null; then
+    sync
+    log "reader_library: created $READER_ROOT/books"
+  else
+    log "reader_library: could not create $READER_ROOT/books (Books unavailable until it exists)"
+  fi
+  return 0
+}
+
 # --- package tree validation ---
 [ -d "$PACKAGE_ROOT" ] || die "package directory not found: $PACKAGE_ROOT"
 [ -f "$PACKAGE_ROOT/bin/scribe-app" ] || die "missing $PACKAGE_ROOT/bin/scribe-app"
@@ -1091,6 +1126,8 @@ activate_mv_optional() {
 [ -f "$PACKAGE_ROOT/assets/scribe-icon.png" ] || die "missing assets/scribe-icon.png"
 [ -f "$PACKAGE_ROOT/assets/licenses/noto-emoji/OFL.txt" ] || die "missing Noto Emoji OFL"
 [ -f "$PACKAGE_ROOT/assets/licenses/source-sans-3/OFL.txt" ] || die "missing Source Sans 3 OFL"
+[ -s "$PACKAGE_ROOT/assets/licenses/ignite/LICENSE" ] || die "missing Ignite LICENSE"
+[ -s "$PACKAGE_ROOT/assets/licenses/ignite/NOTICES.txt" ] || die "missing third-party NOTICES.txt"
 [ -f "$PACKAGE_ROOT/Diagnose-Ignite.sh" ] || die "missing Diagnose-Ignite.sh"
 [ -f "$PACKAGE_ROOT/recovery/bin/dropbearmulti" ] || die "missing recovery/bin/dropbearmulti"
 [ -f "$PACKAGE_ROOT/recovery/manifest/elf.sha256" ] || die "missing recovery/manifest/elf.sha256"
@@ -1119,6 +1156,12 @@ printf '%s\n' "$_host_active" | grep -q -- '--device-dir' \
   || die "packaged host missing --device-dir"
 printf '%s\n' "$_host_active" | grep -q -- '/mnt/us/scribe-app/state/device' \
   || die "packaged host missing device-dir path"
+# Production reader policy (FT.5B.3): Books needs the host's display-state relay and the app's
+# reader library.
+printf '%s\n' "$_host_active" | grep -q -- '--experimental-display-monitor' \
+  || die "packaged host missing --experimental-display-monitor"
+printf '%s\n' "$_host_active" | grep -q -- '--reader-display-library' \
+  || die "packaged host missing --reader-display-library"
 
 if [ "${IGNITE_SKIP_SU_CHECK:-}" != "1" ]; then
   [ -x "$SU_BIN" ] || die "preparation: missing the root helper at $SU_BIN. This Kindle is not prepared for third-party apps. Ignite cannot jailbreak or prepare it."
@@ -1193,6 +1236,7 @@ mkdir -p "$APP_ROOT/bin" \
   "$APP_ROOT/assets" \
   "$APP_ROOT/assets/licenses/noto-emoji" \
   "$APP_ROOT/assets/licenses/source-sans-3" \
+  "$LICENSE_DIR" \
   "$APP_ROOT/logs" \
   "$APP_ROOT/run" \
   "$TOOLS_LIB" \
@@ -1230,6 +1274,8 @@ cp -f "$PACKAGE_ROOT/assets/licenses/noto-emoji/OFL.txt" \
   "$APP_ROOT/assets/licenses/noto-emoji/OFL.txt.new"
 cp -f "$PACKAGE_ROOT/assets/licenses/source-sans-3/OFL.txt" \
   "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt.new"
+cp -f "$PACKAGE_ROOT/assets/licenses/ignite/LICENSE" "$LICENSE_DIR/LICENSE.new"
+cp -f "$PACKAGE_ROOT/assets/licenses/ignite/NOTICES.txt" "$LICENSE_DIR/NOTICES.txt.new"
 if [ -f "$PACKAGE_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html" ]; then
   cp -f "$PACKAGE_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html" \
     "$APP_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html.new"
@@ -1252,6 +1298,7 @@ chmod 0755 "$DOCS/"*.new 2>/dev/null || true
 chmod 0644 "$APP_ROOT/assets/scribe-icon.png.new"
 chmod 0644 "$APP_ROOT/assets/licenses/noto-emoji/OFL.txt.new"
 chmod 0644 "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt.new"
+chmod 0644 "$LICENSE_DIR/LICENSE.new" "$LICENSE_DIR/NOTICES.txt.new"
 sed -i 's/\r$//' "$STABLE_HOST.new" "$SCRIPTLET.new" "$TOOLS_LIB/"*.new "$DOCS/"*.new 2>/dev/null || true
 
 _staged_host=$(grep -v '^[[:space:]]*#' "$STABLE_HOST.new" || true)
@@ -1269,7 +1316,7 @@ fi
 
 # --- commit (rename into place), journaled ---
 # Activation boundary names (IGNITE_FAIL_AT): scribe-app, scribe-lifecycle, host,
-# icon, scriptlet, ofl, source-sans-ofl, description, upstream_info,
+# icon, scriptlet, ofl, source-sans-ofl, license-ignite, notices-ignite, description, upstream_info,
 # helper-install-runtime, helper-uninstall-runtime, helper-backup-runtime,
 # helper-register-helpers, helper-install-recovery, uninstall-docs, backup-docs,
 # diagnose-docs
@@ -1306,6 +1353,8 @@ activate_mv ofl "$APP_ROOT/assets/licenses/noto-emoji/OFL.txt.new" \
   "$APP_ROOT/assets/licenses/noto-emoji/OFL.txt"
 activate_mv source-sans-ofl "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt.new" \
   "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt"
+activate_mv license-ignite "$LICENSE_DIR/LICENSE.new" "$LICENSE_DIR/LICENSE"
+activate_mv notices-ignite "$LICENSE_DIR/NOTICES.txt.new" "$LICENSE_DIR/NOTICES.txt"
 activate_mv_optional description \
   "$APP_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html.new" \
   "$APP_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html"
@@ -1355,6 +1404,10 @@ grep -v '^[[:space:]]*#' "$STABLE_HOST" | grep -q -- '--sync-dir' || verify_fail
 grep -v '^[[:space:]]*#' "$STABLE_HOST" | grep -q -- '/mnt/us/scribe-app/state/sync' || verify_fail "installed host missing sync-dir path"
 grep -v '^[[:space:]]*#' "$STABLE_HOST" | grep -q -- '--device-dir' || verify_fail "installed host missing --device-dir"
 grep -v '^[[:space:]]*#' "$STABLE_HOST" | grep -q -- '/mnt/us/scribe-app/state/device' || verify_fail "installed host missing device-dir path"
+grep -v '^[[:space:]]*#' "$STABLE_HOST" | grep -q -- '--experimental-display-monitor' || verify_fail "installed host missing --experimental-display-monitor"
+grep -v '^[[:space:]]*#' "$STABLE_HOST" | grep -q -- '--reader-display-library' || verify_fail "installed host missing --reader-display-library"
+[ -s "$LICENSE_DIR/LICENSE" ] || verify_fail "Ignite LICENSE missing"
+[ -s "$LICENSE_DIR/NOTICES.txt" ] || verify_fail "third-party NOTICES.txt missing"
 [ -f "$SCRIPTLET" ] || verify_fail "discovery Scriptlet missing at $SCRIPTLET"
 [ -f "$TOOLS_LIB/uninstall-runtime.sh" ] || verify_fail "uninstall helper missing"
 [ -f "$TOOLS_LIB/backup-runtime.sh" ] || verify_fail "backup helper missing"
@@ -1405,7 +1458,10 @@ rm -f "$UPDATE_DIR/install-intent.v1" \
   "$APP_ROOT/run"/ignite-authorized-install-*.sh \
   "$APP_ROOT/run"/ignite-authorized-install-*.receipt 2>/dev/null || true
 
+ensure_reader_library
+
 log "install_ok profile=full-feature package=$PACKAGE_ROOT recovery=installed spawned=no"
 log "notebook data path untouched: $DATA_DIR"
+log "books and reading data kept: $READER_ROOT"
 log "Open Ignite from the Kindle Library to launch."
 exit 0

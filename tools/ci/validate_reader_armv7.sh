@@ -6,12 +6,9 @@ TARGET=armv7-unknown-linux-gnueabihf
 ORDINARY_TARGET_DIR="${IGNITE_READER_ORDINARY_TARGET_DIR:-/tmp/ignite-reader-ordinary-target}"
 BASELINE_TARGET_DIR="${IGNITE_READER_BASELINE_TARGET_DIR:-/tmp/ignite-reader-baseline-target}"
 READER_TARGET_DIR="${IGNITE_READER_TARGET_DIR:-/tmp/ignite-reader-armv7-target}"
-DEBIAN_SNAPSHOT=20260824T000000Z
-DEBIAN_SNAPSHOT_SOURCES=/tmp/ignite-reader-debian-snapshot.list
-DEBIAN_SNAPSHOT_LISTS=/tmp/ignite-reader-debian-snapshot-lists
-MUPDF_DIR=vendor/mupdf-sys/mupdf
-MUPDF_NATIVE_REVISION=da5f5eb890d7b3fb76903160b5f7f48ba1301492
-MUPDF_VERSION=1.28.6
+# MuPDF revision, Debian snapshot and cross toolchain: shared with the production build.
+# shellcheck source=tools/ci/mupdf_build_env.sh
+. "$ROOT/tools/ci/mupdf_build_env.sh"
 cd "$ROOT"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -19,64 +16,12 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-git config --global --add safe.directory "$ROOT"
-while IFS= read -r repository; do
-  git config --global --add safe.directory "$ROOT/$repository"
-done < <(find "$MUPDF_DIR" -name .git -type f -printf '%h\n')
+mupdf_verify_sources "$ROOT"
 
-if [ ! -d "$MUPDF_DIR/.git" ] && [ ! -f "$MUPDF_DIR/.git" ]; then
-  echo "MuPDF native submodule is not initialized; run git submodule update --init --recursive" >&2
-  exit 1
-fi
-ACTUAL_MUPDF_REVISION="$(git -C "$MUPDF_DIR" rev-parse HEAD)"
-if [ "$ACTUAL_MUPDF_REVISION" != "$MUPDF_NATIVE_REVISION" ]; then
-  echo "MuPDF native revision mismatch: expected $MUPDF_NATIVE_REVISION, got $ACTUAL_MUPDF_REVISION" >&2
-  exit 1
-fi
-MUPDF_SUBMODULE_STATUS="$(git submodule status --recursive "$MUPDF_DIR")"
-if grep -E '^[+-U]' <<<"$MUPDF_SUBMODULE_STATUS"; then
-  echo "MuPDF native submodule tree is incomplete or does not match its recorded revisions" >&2
-  exit 1
-fi
-if ! grep -Fxq "#define FZ_VERSION \"$MUPDF_VERSION\"" \
-  "$MUPDF_DIR/include/mupdf/fitz/version.h"; then
-  echo "MuPDF version header does not report $MUPDF_VERSION" >&2
-  exit 1
-fi
-printf 'mupdf_native_revision=%s\nmupdf_version=%s\n' \
-  "$ACTUAL_MUPDF_REVISION" "$MUPDF_VERSION"
-printf '%s\n' "$MUPDF_SUBMODULE_STATUS"
-
-printf '%s\n' \
-  "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT bullseye main" \
-  "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT bullseye-security main" \
-  "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT bullseye-updates main" \
-  >"$DEBIAN_SNAPSHOT_SOURCES"
-mkdir -p "$DEBIAN_SNAPSHOT_LISTS/partial"
-APT_SNAPSHOT_OPTIONS=(
-  -o "Dir::Etc::sourcelist=$DEBIAN_SNAPSHOT_SOURCES"
-  -o "Dir::Etc::sourceparts=-"
-  -o "Dir::State::lists=$DEBIAN_SNAPSHOT_LISTS"
-)
-echo "== Debian snapshot provisioning ($DEBIAN_SNAPSHOT)"
-if ! apt-get "${APT_SNAPSHOT_OPTIONS[@]}" update -qq; then
-  echo "verified Debian snapshot $DEBIAN_SNAPSHOT is unavailable" >&2
-  exit 1
-fi
-if ! DEBIAN_FRONTEND=noninteractive apt-get "${APT_SNAPSHOT_OPTIONS[@]}" install -y -qq \
-  clang file g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf libclang-dev make python3 time; then
-  echo "could not provision ARMv7 validation tools from Debian snapshot $DEBIAN_SNAPSHOT" >&2
-  exit 1
-fi
+mupdf_provision_toolchain
 rustup target add "$TARGET"
 
-RUSTC_VERSION="$(rustc --version)"
-CARGO_VERSION="$(cargo --version)"
-ARM_GCC_VERSION="$(arm-linux-gnueabihf-gcc --version | sed -n '1p')"
-ARM_LD_VERSION="$(arm-linux-gnueabihf-ld --version | sed -n '1p')"
-CLANG_VERSION="$(clang --version | sed -n '1p')"
-printf 'rustc=%s\ncargo=%s\narm_gcc=%s\narm_ld=%s\nclang=%s\n' \
-  "$RUSTC_VERSION" "$CARGO_VERSION" "$ARM_GCC_VERSION" "$ARM_LD_VERSION" "$CLANG_VERSION"
+mupdf_print_toolchain
 
 export CARGO_TERM_COLOR=never
 if [ "${IGNITE_READER_RUN_HOST_TESTS:-0}" = 1 ]; then
@@ -120,18 +65,7 @@ if [ "${IGNITE_READER_RUN_HOST_TESTS:-0}" = 1 ]; then
   echo "reader_host_tests=passed"
 fi
 
-export CROSS_COMPILE=arm-linux-gnueabihf-
-export CC=arm-linux-gnueabihf-gcc
-export CXX=arm-linux-gnueabihf-g++
-export LD=arm-linux-gnueabihf-ld
-export AR=arm-linux-gnueabihf-ar
-export RANLIB=arm-linux-gnueabihf-ranlib
-export CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
-export CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++
-export AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar
-export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
-export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C link-arg=-static-libstdc++"
-export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="--target=arm-linux-gnueabihf --sysroot=/usr/arm-linux-gnueabihf"
+mupdf_export_arm_env
 
 echo "== Ordinary ARMv7 scribe-app link without reader"
 CARGO_TARGET_DIR="$ORDINARY_TARGET_DIR" cargo build \

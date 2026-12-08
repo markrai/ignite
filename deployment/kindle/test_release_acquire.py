@@ -50,6 +50,7 @@ from release_identity import (  # noqa: E402
     KINDLE_ARTIFACT,
     LINUX_ARTIFACT,
     MEASUREMENTS_ARTIFACT,
+    SOURCE_ARTIFACT,
     parse_acquisition_receipt,
 )
 from release_orchestrate import (  # noqa: E402
@@ -259,6 +260,26 @@ class MockGh:
         return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=msg)
 
 
+def _write_source_artifact(dest: Path, commit: str) -> Path:
+    """Synthetic complete corresponding source for ``commit`` (required members only)."""
+    import corresponding_source as cs
+    from release_notices import MUPDF_COMPONENTS
+
+    paths = set(cs.REQUIRED_MEMBERS)
+    paths.update(f"{cs.MUPDF_PATH}/{rel}" for _c, _l, files in MUPDF_COMPONENTS for rel in files)
+    members = [
+        cs.Member(
+            path,
+            "file",
+            0o644,
+            b'#define FZ_VERSION "1.28.6"\n' if path == cs.MUPDF_VERSION_HEADER else path.encode() + b"\n",
+        )
+        for path in sorted(paths)
+    ]
+    info = {"git_head": commit, "commit_time": "0", "source_state": "clean"}
+    return cs.write_archive(dest, VERSION, members, info, [(cs.MUPDF_PATH, "d" * 40)])
+
+
 def _seed_mock_state(tmp: Path, *, include_older: bool = False) -> Path:
     state = tmp / "gh-state"
     state.mkdir()
@@ -280,6 +301,7 @@ def _seed_mock_state(tmp: Path, *, include_older: bool = False) -> Path:
     (arts / LINUX_ARTIFACT).mkdir(parents=True)
     for path in linux.iterdir():
         shutil.copy2(path, arts / LINUX_ARTIFACT / path.name)
+    _write_source_artifact(arts / SOURCE_ARTIFACT, SOURCE_REV)
 
     run = {
         "id": RUN_ID,
@@ -304,6 +326,7 @@ def _seed_mock_state(tmp: Path, *, include_older: bool = False) -> Path:
                 "size_in_bytes": 10,
             },
             {"id": 103, "name": LINUX_ARTIFACT, "expired": False, "size_in_bytes": 10},
+            {"id": 104, "name": SOURCE_ARTIFACT, "expired": False, "size_in_bytes": 10},
         ]
     }
     (state / "artifacts.json").write_text(json.dumps(artifacts), encoding="utf-8")
@@ -326,7 +349,8 @@ def _seed_mock_state(tmp: Path, *, include_older: bool = False) -> Path:
     (state / "version.txt").write_text(f"{VERSION}\n", encoding="ascii")
     (state / "artifacts.tsv").write_text(
         "ignite-kindle-release\tfalse\n"
-        "ignite-server-linux-release\tfalse\n",
+        "ignite-server-linux-release\tfalse\n"
+        "ignite-source-release\tfalse\n",
         encoding="ascii",
     )
     return state
@@ -670,6 +694,36 @@ def test_load_refuses_mutated_linux(tmp_path: Path) -> None:
     linux.write_bytes(linux.read_bytes() + b"\x00")
     with pytest.raises(AcquireError, match="Linux"):
         load_acquired_bundle(bundle.root)
+
+
+def test_acquire_records_and_reverifies_the_corresponding_source(tmp_path: Path) -> None:
+    state = _seed_mock_state(tmp_path)
+    bundle = acquire_release(
+        tag=TAG, output_dir=tmp_path / "acquired", run_id=RUN_ID, gh=MockGh(state)
+    )
+    identity = bundle.identity
+    archive = bundle.source_dir / f"ignite-{VERSION}-source.tar.gz"
+    assert identity.source_archive_sha256 == _sha(archive.read_bytes())
+    assert f"artifact={SOURCE_ARTIFACT}|" in bundle.receipt_path.read_text(encoding="ascii")
+    archive.write_bytes(archive.read_bytes() + b"\x00")
+    with pytest.raises(AcquireError, match="source"):
+        load_acquired_bundle(bundle.root)
+
+
+def test_acquire_refuses_source_of_another_commit(tmp_path: Path) -> None:
+    state = _seed_mock_state(tmp_path)
+    _write_source_artifact(state / "arts" / SOURCE_ARTIFACT, "f" * 40)
+    with pytest.raises(AcquireError, match="corresponding source refused"):
+        acquire_release(tag=TAG, output_dir=tmp_path / "out", run_id=RUN_ID, gh=MockGh(state))
+
+
+def test_acquire_refuses_a_run_without_the_source_artifact(tmp_path: Path) -> None:
+    state = _seed_mock_state(tmp_path)
+    arts = json.loads((state / "artifacts.json").read_text(encoding="utf-8"))
+    arts["artifacts"] = [a for a in arts["artifacts"] if a["name"] != SOURCE_ARTIFACT]
+    (state / "artifacts.json").write_text(json.dumps(arts), encoding="utf-8")
+    with pytest.raises(AcquireError, match="ignite-source-release"):
+        acquire_release(tag=TAG, output_dir=tmp_path / "out", run_id=RUN_ID, gh=MockGh(state))
 
 
 def test_load_refuses_mutated_checksum_sidecar(tmp_path: Path) -> None:

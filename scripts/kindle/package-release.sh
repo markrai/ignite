@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Official Linux / CI Kindle packaging wrapper.
-# Always rebuilds ARMv7hf customer binaries with the digest-pinned rust image,
+# Always rebuilds the ARMv7hf production binaries (Books reader included; MuPDF submodules
+# required: git submodule update --init --recursive) with the digest-pinned rust image,
 # builds Dropbear via tools/dropbear/docker_build.sh (PINNED.txt enforced),
 # then calls the shared Python packager. There is no SkipBuild on this path.
 set -euo pipefail
@@ -58,6 +59,13 @@ require_host_writable_dir "$ROOT/target" "after the ARM Docker build"
 echo "== Dropbear ARMv7hf client"
 bash "$ROOT/tools/dropbear/docker_build.sh"
 
+echo "== Third-party notices (linked crates, MuPDF, Dropbear)"
+python3 "$ROOT/deployment/kindle/release_notices.py" generate --repo-root "$ROOT" \
+  --dropbear-dir "$ROOT/target/dropbear-kindle" \
+  --out "$ROOT/target/kindle-notices/NOTICES.txt"
+
 echo "== Shared Python packager"
+# Reads target/kindle-release (production executables) and target/kindle-notices/NOTICES.txt.
 # CI uploads only the customer Scriptlet + checksum; still emit support ZIP locally.
-python3 "$ROOT/deployment/kindle/package_release.py" --repo-root "$ROOT"
+# Extra arguments go to the packager (e.g. --version X.Y.Z-label for a labelled candidate).
+python3 "$ROOT/deployment/kindle/package_release.py" --repo-root "$ROOT" "$@"

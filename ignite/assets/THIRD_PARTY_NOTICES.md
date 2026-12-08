@@ -73,11 +73,12 @@ remains disabled in product code (`LIVE_NON_LOOPBACK_POST_ENABLED = false`).
 
 ---
 
-## MuPDF reader engine (only in reader-enabled builds)
+## MuPDF reader engine (official Kindle builds)
 
-The Books reader (EPUB, PDF, CBZ) links MuPDF statically into `scribe-app` when it is built with
-the `reader` feature. Builds without that feature contain none of the components in this section
-(`tools/ci/check_reader_isolation.sh`).
+The Books reader (EPUB, PDF, CBZ) links MuPDF statically into `scribe-app`. The official Kindle
+build (`tools/docker_build_armv7hf.sh`) enables the `reader` feature; developer and host builds
+without that feature contain none of the components in this section
+(`tools/ci/check_reader_production.sh`).
 
 | | |
 |---|---|
@@ -110,10 +111,16 @@ MuPDF's other optional components (Brotli, MuJS, extract, Tesseract, Leptonica, 
 cmark-gfm, curl, freeglut, CJK/Noto/emoji/SIL fonts) are disabled in the build and not
 distributed.
 
-**Corresponding source.** A reader-enabled release must be accompanied by its complete
-corresponding source, including the MuPDF submodule and its recursive third-party submodules at
-the recorded revisions. GitHub's automatic source archives omit submodules; see
-`docs/release-packaging.md`.
+**Corresponding source.** Every release is accompanied by its complete corresponding source,
+`ignite-<version>-source.tar.gz` (built and verified by `tools/release/corresponding_source.py`):
+the repository and every submodule, including MuPDF and its recursive third-party submodules at
+the recorded revisions, the build scripts and the build-time patches. GitHub's automatic source
+archives omit submodules and are not the corresponding source; see `docs/release-packaging.md`.
+
+**On the Kindle.** The installer places Ignite's `LICENSE` and `NOTICES.txt` in
+`/mnt/us/scribe-app/assets/licenses/ignite/`. `NOTICES.txt` is generated for each release by
+`deployment/kindle/release_notices.py`: Ignite's NOTICE, this file, and the full license texts of
+every component listed here and of every Rust crate linked into the shipped executables.
 
 ---
 
@@ -128,8 +135,10 @@ cargo install cargo-license   # optional
 cargo license -d
 ```
 
-CI does not currently fail on dependency license changes; review `Cargo.lock`
-updates before release.
+The Kindle payload's `NOTICES.txt` carries the license files of every crate in the linked
+(normal, non-proc-macro) dependency closure of `scribe-app` and `scribe-lifecycle`; packaging fails
+if a linked crate ships no license file. CI does not judge license compatibility; review
+`Cargo.lock` updates before release.
 
 ---
 

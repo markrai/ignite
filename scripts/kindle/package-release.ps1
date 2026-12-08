@@ -121,6 +121,15 @@ if ($LASTEXITCODE -ne 0) {
     throw "Dropbear docker_build.sh failed with exit $LASTEXITCODE"
 }
 
+Write-Step "Third-party notices (linked crates, MuPDF, Dropbear)"
+$Notices = Join-Path $RepoRoot "deployment\kindle\release_notices.py"
+& $PythonExe $Notices generate --repo-root $RepoRoot `
+    --dropbear-dir (Join-Path $RepoRoot "target\dropbear-kindle") `
+    --out (Join-Path $RepoRoot "target\kindle-notices\NOTICES.txt")
+if ($LASTEXITCODE -ne 0) {
+    throw "release_notices.py failed with exit $LASTEXITCODE"
+}
+
 Write-Step "Shared Python packager"
 $pyArgs = @($Packager, "--repo-root", $RepoRoot)
 if ($Version) {

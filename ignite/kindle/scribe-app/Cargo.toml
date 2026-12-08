@@ -35,9 +35,10 @@ kindle_supervisor_harness = []
 # (tools/docker_build_armv7hf.sh). Builds without it hide the action; startup recovery of an
 # interrupted adoption is always built in.
 restore_from_server = []
-# Experimental book reader engine (MuPDF: PDF, EPUB, CBZ). Off by default: ordinary, release and
-# Scriptlet builds neither compile nor link MuPDF or its bundled C libraries. Build plumbing and
-# validation only for now (`reader_engine`), with no UI. See docs/reader-engine.md.
+# Books reader (MuPDF: PDF, EPUB, CBZ). The official Kindle build enables it
+# (tools/docker_build_armv7hf.sh, checked by tools/ci/check_reader_production.sh). Off by default so
+# developer and host builds need neither the MuPDF submodule nor its C toolchain.
+# See docs/reader-engine.md.
 reader = ["dep:mupdf"]
 
 [dependencies]

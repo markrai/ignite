@@ -29,6 +29,8 @@ REQUIRED_ACTIVATION_BOUNDARIES = [
     "icon",
     "scriptlet",
     "ofl",
+    "license-ignite",
+    "notices-ignite",
     "helper-install-runtime",
     "helper-uninstall-runtime",
     "helper-backup-runtime",
@@ -2158,3 +2160,149 @@ def test_qualify_journal_contradiction_refuses_without_deleting_evidence(tmp_pat
     assert _pending_path(kindle).read_bytes() == pending
     assert _inventory_path(kindle).read_bytes() == inventory
     assert _qualify_journal_path(kindle).is_file()
+
+
+# --- FT.5B.3: Books library folder, reader data and licence files ---------------------------
+
+
+def _seed_reader_data(kindle: Path) -> dict[Path, bytes]:
+    """Books, a reading position, preferences and a cover cache entry, as the app writes them."""
+    root = kindle / "ignite-reader"
+    files = {
+        root / "books" / "novel.epub": b"PK\x03\x04 epub bytes",
+        root / "books" / "comic.cbz": b"PK\x03\x04 cbz bytes",
+        root / "positions" / "slot-a": b"position-a\n",
+        root / "preferences.v1": b"prefs\n",
+        root / "previews" / "cover.bin": b"cover\n",
+    }
+    for path, data in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return files
+
+
+def _assert_reader_data(files: dict[Path, bytes]) -> None:
+    for path, data in files.items():
+        assert path.read_bytes() == data, path
+
+
+def test_clean_install_creates_the_books_folder_and_licence_files(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path / "src")
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    result = _run_install(payload, kindle)
+    assert result.returncode == 0, result.stdout + result.stderr
+    books = kindle / "ignite-reader" / "books"
+    assert books.is_dir() and not any(books.iterdir())
+    assert f"reader_library: created {_to_posix_path(books)}" in result.stdout + result.stderr
+    licences = kindle / "scribe-app" / "assets" / "licenses" / "ignite"
+    assert (licences / "LICENSE").read_bytes() == (payload / "assets/licenses/ignite/LICENSE").read_bytes()
+    assert (licences / "NOTICES.txt").read_bytes() == (
+        payload / "assets/licenses/ignite/NOTICES.txt"
+    ).read_bytes()
+    assert not (kindle / "scribe-data").exists(), "notebook root is still never created"
+
+
+def test_upgrade_keeps_existing_books_and_reading_data_unchanged(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path / "src")
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    first = _run_install(payload, kindle)
+    assert first.returncode == 0, first.stdout + first.stderr
+    files = _seed_reader_data(kindle)
+    (payload / "bin" / "scribe-app").write_bytes((payload / "bin" / "scribe-app").read_bytes() + b"B")
+    second = _run_install(payload, kindle)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "reader_library: kept existing" in second.stdout + second.stderr
+    _assert_reader_data(files)
+
+
+@pytest.mark.parametrize("boundary", ["license-ignite", "notices-ignite", "diagnose-docs"])
+def test_rollback_keeps_reader_data(tmp_path: Path, boundary: str) -> None:
+    payload = make_payload(tmp_path / "src")
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    first = _run_install(payload, kindle)
+    assert first.returncode == 0, first.stdout + first.stderr
+    files = _seed_reader_data(kindle)
+    (payload / "bin" / "scribe-app").write_bytes((payload / "bin" / "scribe-app").read_bytes() + b"B")
+    failed = _run_install(payload, kindle, {"IGNITE_FAIL_AT": boundary})
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert "rollback incomplete" not in failed.stdout + failed.stderr
+    _assert_reader_data(files)
+
+
+def test_a_reader_root_that_is_not_a_folder_is_left_alone(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path / "src")
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    (kindle / "ignite-reader").write_bytes(b"user file\n")
+    result = _run_install(payload, kindle)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (kindle / "ignite-reader").read_bytes() == b"user file\n"
+    assert "is not a folder; left unchanged" in result.stdout + result.stderr
+
+
+def test_a_symlinked_reader_root_is_never_followed(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path / "src")
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (kindle / "ignite-reader").symlink_to(elsewhere)
+    result = _run_install(payload, kindle)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (elsewhere / "books").exists()
+    assert "symbolic link; left unchanged" in result.stdout + result.stderr
+
+
+def test_uninstall_keeps_books_and_reading_data_and_removes_licence_files(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path / "src")
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    first = _run_install(payload, kindle)
+    assert first.returncode == 0, first.stdout + first.stderr
+    files = _seed_reader_data(kindle)
+    removed = _run_uninstall_runtime(
+        kindle,
+        {
+            "IGNITE_READER_ROOT": _to_posix_path(kindle / "ignite-reader"),
+            "IGNITE_APPREG": _to_posix_path(kindle / "no-appreg.db"),
+        },
+    )
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    _assert_reader_data(files)
+    assert not (kindle / "scribe-app" / "assets" / "licenses" / "ignite").exists()
+    assert "books and reading data preserved" in removed.stdout
+
+
+def test_a_package_without_the_reader_host_options_or_notices_is_refused(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path / "src")
+    host = payload / "host" / "scribe-lifecycle-host.sh"
+    host.write_text(
+        host.read_text(encoding="utf-8").replace(" --reader-display-library", ""),
+        encoding="utf-8",
+        newline="\n",
+    )
+    kindle = tmp_path / "kindle"
+    (kindle / "documents").mkdir(parents=True)
+    refused = _run_install(payload, kindle)
+    assert refused.returncode != 0
+    assert "packaged host missing --reader-display-library" in refused.stderr
+    assert not (kindle / "scribe-app" / "bin" / "scribe-app").exists()
+
+    payload = make_payload(tmp_path / "src2")
+    (payload / "assets" / "licenses" / "ignite" / "NOTICES.txt").unlink()
+    refused = _run_install(payload, kindle)
+    assert refused.returncode != 0
+    assert "missing third-party NOTICES.txt" in refused.stderr
+
+
+def test_production_host_script_enables_books() -> None:
+    ext = (_HERE / "scribe-lifecycle-host.sh").read_text(encoding="utf-8")
+    active = [line for line in ext.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    host_part = "\n".join(active).split(" -- \\\n", 1)[0]
+    child_part = "\n".join(active).split(" -- \\\n", 1)[1]
+    assert "--experimental-display-monitor" in host_part
+    assert "--reader-display-library" in child_part
+    assert "--reader-root" not in ext and "--reader-display-root" not in ext
