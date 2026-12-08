@@ -421,8 +421,8 @@ verify() {
     --output-dir "$AUTH_DIR" \
     || die "Kindle release metadata signature verification failed"
 
-  # Rebuild evidence + binding from this run's Scriptlet and measurement (bound to the
-  # recorded commit and run), then attach the operator's binding signature.
+  # Rebuild evidence + binding from this run's Scriptlet and measurement, cross-checking
+  # commit/run separately from the operator's content-only binding signature.
   local assemble_source=()
   if [ -n "$BINDING_SIGNATURE" ]; then
     assemble_source=(--binding-signature-hex "$BINDING_SIGNATURE")

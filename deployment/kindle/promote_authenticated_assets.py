@@ -20,7 +20,10 @@ Two sources, one result:
 Either way the measurement must name the promoted commit and CI run, and nothing here
 decides authenticity: ``authenticated_publication_preflight.py promote-gate`` verifies
 both signatures against the repository production pin afterwards. A missing, malformed,
-stale, mismatched or tampered signature refuses there or here. No private key is read.
+content-mismatched or tampered signature refuses there or here. The signatures bind
+Kindle content, not the measurement's commit or workflow run ID. Identical content
+can have identical signatures across runs; CI identity is checked separately against
+the selected run by promotion. No private key is read.
 """
 
 from __future__ import annotations

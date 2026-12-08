@@ -160,7 +160,12 @@ Publication is [`.github/workflows/release-promote.yml`](../.github/workflows/re
    and publishes eleven assets in one operation only after reconstructing and authenticating the
    manifest, binding and evidence under the repository pin and re-verifying the corresponding
    source against the recorded commit. A missing, malformed, tampered, swapped or stale signature
-   (one made for another candidate) refuses.
+   (one made for different Kindle content) refuses. The existing Kindle signatures
+   authenticate installer bytes, version/tag, component profile and publication evidence;
+   they do not sign the CI commit, run ID, Linux archive or source archive. The authenticated
+   GitHub CI lookup, explicit dispatch inputs, measurement/association checks and recorded
+   hashes separately establish the selected run and its artifacts. Identical Kindle content
+   may reuse the same signatures across runs. No stronger cryptographic CI identity claim is made.
 7. Stable tags then run GHCR against the **published** Linux tarball (existing
    GHCR guards). `ghcr-publish.sh` still downloads only the Linux pair.
 
