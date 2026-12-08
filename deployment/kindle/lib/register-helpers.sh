@@ -23,6 +23,42 @@ if [ -z "$SQLITE3" ]; then
   fi
 fi
 
+# U1B.1: a running Ignite may execute from its staged tmpfs generation instead of APP_ROOT/bin.
+IGNITE_RUNTIME_DIR="${IGNITE_RUNTIME_DIR:-/dev/shm/ignite-runtime}"
+IGNITE_RAM_LOG_DIR="${IGNITE_RAM_LOG_DIR:-/dev/shm/ignite-logs}"
+
+# True when $1 (a resolved /proc/<pid>/exe) is an Ignite executable: installed or staged.
+ignite_exe_is_ignite() {
+  _app_root=${IGNITE_APP_ROOT:-/mnt/us/scribe-app}
+  case "$1" in
+    "$_app_root/bin/scribe-app"|"$_app_root/bin/scribe-lifecycle"|"/mnt/us/scribe-app") return 0 ;;
+    "$IGNITE_RUNTIME_DIR"/gen-*/scribe-app|"$IGNITE_RUNTIME_DIR"/gen-*/scribe-lifecycle) return 0 ;;
+    # An orphaned child whose collected generation was unlinked reads back with " (deleted)".
+    "$IGNITE_RUNTIME_DIR"/gen-*/scribe-app" (deleted)"|"$IGNITE_RUNTIME_DIR"/gen-*/scribe-lifecycle" (deleted)") return 0 ;;
+  esac
+  return 1
+}
+
+# Uninstall only (Ignite verified not running): keep unpersisted RAM diagnostics, then remove
+# staged executables and RAM logs. Never follows symlinks; tmpfs content would vanish at reboot.
+ignite_remove_runtime_residue() {
+  _logs_dir=${IGNITE_APP_ROOT:-/mnt/us/scribe-app}/logs
+  if [ -d "$IGNITE_RAM_LOG_DIR" ] && [ ! -L "$IGNITE_RAM_LOG_DIR" ]; then
+    mkdir -p "$_logs_dir" 2>/dev/null || true
+    for _name in lifecycle-host.log scribe-app.child.log; do
+      for _ram in "$IGNITE_RAM_LOG_DIR/$_name.flushing" "$IGNITE_RAM_LOG_DIR/$_name"; do
+        if [ -f "$_ram" ] && [ ! -L "$_ram" ]; then
+          cat "$_ram" >>"$_logs_dir/$_name" 2>/dev/null || true
+        fi
+      done
+    done
+    rm -rf "$IGNITE_RAM_LOG_DIR"
+  fi
+  if [ -d "$IGNITE_RUNTIME_DIR" ] && [ ! -L "$IGNITE_RUNTIME_DIR" ]; then
+    rm -rf "$IGNITE_RUNTIME_DIR"
+  fi
+}
+
 ignite_sql() {
   "$SQLITE3" "$APPREG" "$@"
   return $?
