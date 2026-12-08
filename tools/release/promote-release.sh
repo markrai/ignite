@@ -158,6 +158,8 @@ AUTH_DIR="$WORK/authenticated-metadata"
 MEAS="ignite-kindle-ci-packaging-measurement.v1"
 MEAS_PROFILE="ignite-kindle-component-profile-package.v1"
 MEAS_EQUIV="sfx-payload-equivalence.v1"
+MEAS_ASSOC="artifact-association.v1"
+MEAS_ARM="production-armv7.txt"
 ASSEMBLE_TOOL="$ROOT/deployment/kindle/promote_authenticated_assets.py"
 CEREMONY_INPUTS="$WORK/ceremony-inputs"
 PROMOTE_AUTH_DIR="$WORK/promote-authenticated-assets"
@@ -353,7 +355,7 @@ verify() {
     || die "source artifact file set mismatch: $sfiles"
   mfiles="$(_list_files "$WORK/measurements")" \
     || die "cannot list packaging measurement files"
-  [ "$mfiles" = "$(printf '%s\n' "$MEAS" "$MEAS_PROFILE" "$MEAS_EQUIV" | LC_ALL=C sort)" ] \
+  [ "$mfiles" = "$(printf '%s\n' "$MEAS" "$MEAS_PROFILE" "$MEAS_EQUIV" "$MEAS_ASSOC" "$MEAS_ARM" | LC_ALL=C sort)" ] \
     || die "packaging measurement artifact file set mismatch: $mfiles"
 
   (cd "$WORK/kindle" && sha256sum -c "$SFX_SUM") \
@@ -382,7 +384,8 @@ verify() {
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
     "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
     "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM" \
-    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE")" \
+    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE" \
+    "$WORK/measurements/$MEAS_EQUIV" "$WORK/measurements/$MEAS_ASSOC" "$WORK/measurements/$MEAS_ARM")" \
     || die "cannot fingerprint source CI artifacts"
 
   # Complete corresponding source of this exact commit: clean tree, all submodules, MuPDF.
@@ -437,11 +440,24 @@ verify() {
     --commit "$COMMIT" --run-id "$RUN_ID" --out-dir "$PROMOTE_AUTH_DIR" "${assemble_source[@]}" \
     || die "authenticated Kindle assets do not match this CI candidate"
 
+  local measurement_sha
+  measurement_sha="$(sha256sum "$WORK/measurements/$MEAS" | cut -d' ' -f1)" \
+    || die "cannot hash packaging measurement"
+  printf '%s\n' IGNITE_CI_KINDLE_ARTIFACT_ASSOCIATION_V1 schema=1 \
+    customer_artifact=ignite-kindle-release measurement_artifact=ignite-kindle-packaging-measurements \
+    "scriptlet=$SFX" "scriptlet_sha256=$have_k" "measurement_sha256=$measurement_sha" \
+    "version=$VERSION" "source_revision=$COMMIT" "workflow_run_id=$RUN_ID" github_release_asset=false \
+    | cmp -s - "$WORK/measurements/$MEAS_ASSOC" \
+    || die "packaging artifact association does not match the selected CI candidate"
+  grep -qx PRODUCTION_ARMV7_OK "$WORK/measurements/$MEAS_ARM" \
+    || die "production ARM verification evidence missing success marker"
+
   [ "$source_hashes" = "$(sha256sum \
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
     "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
     "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM" \
-    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE")" ] \
+    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE" \
+    "$WORK/measurements/$MEAS_EQUIV" "$WORK/measurements/$MEAS_ASSOC" "$WORK/measurements/$MEAS_ARM")" ] \
     || die "source CI artifacts changed during verification"
 
   # Stage the complete publication candidate first, then authenticate those bytes.

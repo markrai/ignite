@@ -97,6 +97,7 @@ _ALLOWED_CI_NAMES = frozenset(
         PACKAGE_PROFILE_BASENAME,
         ASSOCIATION_BASENAME,
         "sfx-payload-equivalence.v1",
+        "production-armv7.txt",
     }
 )
 
@@ -1069,6 +1070,7 @@ def load_acquired_bundle(root: Path) -> AcquiredBundle:
         PACKAGE_PROFILE_BASENAME,
         ASSOCIATION_BASENAME,
         "sfx-payload-equivalence.v1",
+        "production-armv7.txt",
     }
     for path in ci_artifacts.rglob("*"):
         if path.is_dir():

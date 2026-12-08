@@ -131,15 +131,19 @@ def _build_kindle_pair(tmp: Path) -> tuple[Path, Path, Path, Path]:
     association.write_bytes(
         (
             "IGNITE_CI_KINDLE_ARTIFACT_ASSOCIATION_V1\n"
+            "schema=1\n"
             f"customer_artifact={KINDLE_ARTIFACT}\n"
             f"measurement_artifact={MEASUREMENTS_ARTIFACT}\n"
-            "github_release_asset=false\n"
+            f"scriptlet={scriptlet.name}\n"
+            f"scriptlet_sha256={digest}\n"
+            f"measurement_sha256={_sha((meas_dir / MEASUREMENT_BASENAME).read_bytes())}\n"
             f"version={VERSION}\n"
             f"source_revision={SOURCE_REV}\n"
             f"workflow_run_id={RUN_ID}\n"
-            f"measurement_sha256={_sha((meas_dir / MEASUREMENT_BASENAME).read_bytes())}\n"
+            "github_release_asset=false\n"
         ).encode("ascii")
     )
+    (meas_dir / "production-armv7.txt").write_text("PRODUCTION_ARMV7_OK\n", encoding="ascii")
     return (
         scriptlet,
         checksum,
@@ -298,6 +302,7 @@ def _seed_mock_state(tmp: Path, *, include_older: bool = False) -> Path:
     eq = measurement.parent / "sfx-payload-equivalence.v1"
     if eq.is_file():
         shutil.copy2(eq, arts / MEASUREMENTS_ARTIFACT / eq.name)
+    shutil.copy2(measurement.parent / "production-armv7.txt", arts / MEASUREMENTS_ARTIFACT / "production-armv7.txt")
     (arts / LINUX_ARTIFACT).mkdir(parents=True)
     for path in linux.iterdir():
         shutil.copy2(path, arts / LINUX_ARTIFACT / path.name)

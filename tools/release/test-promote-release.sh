@@ -142,6 +142,17 @@ write_packaging_measurements(
 )
 digest = hashlib.sha256(sfx.read_bytes()).hexdigest()
 (customer / f"Install Ignite v{version}.sha256").write_text(f"{digest}  {sfx.name}\n")
+measurements = out / "ignite-kindle-packaging-measurements"
+(measurements / "artifact-association.v1").write_text("\n".join([
+    "IGNITE_CI_KINDLE_ARTIFACT_ASSOCIATION_V1", "schema=1",
+    "customer_artifact=ignite-kindle-release",
+    "measurement_artifact=ignite-kindle-packaging-measurements",
+    f"scriptlet={sfx.name}", f"scriptlet_sha256={digest}",
+    f"measurement_sha256={hashlib.sha256(measurement).hexdigest()}",
+    f"version={version}", f"source_revision={commit}", f"workflow_run_id={run_id}",
+    "github_release_asset=false", "",
+]), encoding="ascii")
+(measurements / "production-armv7.txt").write_text("PRODUCTION_ARMV7_OK\n", encoding="ascii")
 PY
 }
 sign_candidate() {
@@ -493,6 +504,15 @@ refused v-meas-run "does not name the promoted CI run"
 reset; run f-ok fetch; ok f-ok
 rm -f "$T/work/measurements/ignite-kindle-ci-packaging-measurement.v1"
 run v-no-meas verify; refused v-no-meas "packaging measurement artifact file set mismatch"
+reset; run f-ok fetch; ok f-ok
+printf 'tampered\n' >>"$T/work/measurements/artifact-association.v1"
+run v-bad-assoc verify; refused v-bad-assoc "artifact association does not match"
+reset; run f-ok fetch; ok f-ok
+printf 'failed\n' >"$T/work/measurements/production-armv7.txt"
+run v-bad-arm verify; refused v-bad-arm "ARM verification evidence missing success marker"
+reset; run f-ok fetch; ok f-ok
+printf 'unexpected\n' >"$T/work/measurements/unexpected.txt"
+run v-extra-meas verify; refused v-extra-meas "packaging measurement artifact file set mismatch"
 # Local Option A directory: accepted only when byte-identical to the rebuilt evidence.
 reset; run f-ok fetch; ok f-ok
 run v-dir-ok verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE= IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$AUTH_OFFLINE"

@@ -184,6 +184,8 @@ PROMOTE_MEASUREMENT_FILES = (
     "ignite-kindle-ci-packaging-measurement.v1",
     "ignite-kindle-component-profile-package.v1",
     "sfx-payload-equivalence.v1",
+    "artifact-association.v1",
+    "production-armv7.txt",
 )
 
 
@@ -209,7 +211,7 @@ def seed_promote_work_from_acquired(*, acquired, work_dir: Path) -> None:
       $WORK/linux/<linux bundle> + .sha256
       $WORK/source/<source archive> + .sha256   (FT.5B.3)
       $WORK/measurements/<CI packaging measurement, package profile,
-                          equivalence report>   (FT.5B.3a: promotion rebuilds the
+                          equivalence report, association, ARM verification> (promotion rebuilds the
                           publication evidence and binding from these)
 
     Does not rebuild artifacts. Refuses to overwrite an existing seeded tree with
