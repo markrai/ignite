@@ -148,3 +148,86 @@ def test_a_checkout_at_another_commit_does_not_match(repo, tmp_path):
     git(repo, "commit", "-q", "-m", "later")
     with pytest.raises(cs.SourceError, match="commit differs"):
         verify(archive, repo)
+
+
+# --- FT.5B.3a: the production build's MuPDF check works from an extracted archive -------------
+
+_ROOT = Path(__file__).resolve().parents[2]
+_ENV_SH = _ROOT / "tools" / "ci" / "mupdf_build_env.sh"
+
+
+def _env_value(name: str) -> str:
+    for line in _ENV_SH.read_text().splitlines():
+        if line.startswith(f"{name}="):
+            return line.split("=", 1)[1]
+    raise AssertionError(name)
+
+
+def _extracted_archive(tmp_path: Path, *, revision: str | None = None) -> Path:
+    mupdf = _env_value("MUPDF_DIR")
+    version = _env_value("MUPDF_VERSION")
+    members = [
+        cs.Member("tools/ci/mupdf_build_env.sh", "file", 0o644, _ENV_SH.read_bytes()),
+        cs.Member(f"{mupdf}/include/mupdf/fitz/version.h", "file", 0o644,
+                  f'#define FZ_VERSION "{version}"\n'.encode()),
+        cs.Member(f"{mupdf}/Makefile", "file", 0o644, b"all:\n"),
+        cs.Member(f"{mupdf}/scripts/run.sh", "file", 0o755, b"#!/bin/sh\n"),
+        cs.Member(f"{mupdf}/thirdparty/lib/a b.c", "file", 0o644, b"int a;\n"),
+        cs.Member(f"{mupdf}/thirdparty/link", "symlink", 0o777, b"lib/a b.c"),
+    ]
+    out = tmp_path / "dist"
+    info = {"git_head": "1" * 40, "commit_time": "0", "source_state": "clean"}
+    archive = cs.write_archive(
+        out, "1.2.3", members, info,
+        [(mupdf, revision or _env_value("MUPDF_NATIVE_REVISION")), (f"{mupdf}/thirdparty/lib", "2" * 40)],
+    )
+    dest = tmp_path / "extract"
+    dest.mkdir()
+    with tarfile.open(archive) as tar:
+        tar.extractall(dest, filter="tar")
+    return dest / "ignite-1.2.3-source"
+
+
+def _check(root: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-c", '. tools/ci/mupdf_build_env.sh && mupdf_verify_sources "$PWD"'],
+        cwd=root, capture_output=True, text=True,
+    )
+
+
+def _mutate(root: Path, name: str) -> None:
+    mupdf = root / _env_value("MUPDF_DIR")
+    if name == "tampered":
+        (mupdf / "Makefile").write_bytes(b"all: evil\n")
+    elif name == "extra":
+        (mupdf / "extra.c").write_bytes(b"")
+    elif name == "missing":
+        (mupdf / "thirdparty/lib/a b.c").unlink()
+    elif name == "mode":
+        (mupdf / "scripts/run.sh").chmod(0o644)
+    elif name == "relinked":
+        (mupdf / "thirdparty/link").unlink()
+        (mupdf / "thirdparty/link").symlink_to("../Makefile")
+    elif name == "manifest":
+        manifest = root / "SOURCE-MANIFEST.sha256"
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+
+
+def test_archive_mode_source_check(tmp_path: Path) -> None:
+    ok = _check(_extracted_archive(tmp_path / "intact"))
+    assert ok.returncode == 0, ok.stderr
+    assert "mupdf_source=corresponding-source-archive" in ok.stdout
+
+
+@pytest.mark.parametrize("name", ["tampered", "extra", "missing", "mode", "relinked", "manifest"])
+def test_archive_mode_refuses_modified_mupdf(tmp_path: Path, name: str) -> None:
+    root = _extracted_archive(tmp_path)
+    _mutate(root, name)
+    assert _check(root).returncode != 0
+
+
+def test_archive_mode_refuses_another_mupdf_revision(tmp_path: Path) -> None:
+    root = _extracted_archive(tmp_path, revision="3" * 40)
+    refused = _check(root)
+    assert refused.returncode != 0
+    assert "does not record MuPDF revision" in refused.stderr

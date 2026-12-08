@@ -16,8 +16,10 @@ OTA (the Kindle accepts an update only with authenticated release metadata):
   3. the signing and verification pipeline works on this exact installer: a disposable key signs
      it, the verifier accepts that signature under the disposable pin, and refuses a tampered
      installer and a wrong key (fixture rehearsal; never production authority);
-  4. the offline evidence/binding handoff into the promotion workflow is wired
-     (``IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR`` in release-promote.yml);
+  4. the offline signing handoff into the promotion workflow is wired (FT.5B.3a): the workflow
+     takes the two offline signatures as hex inputs (``kindle_signature``,
+     ``kindle_binding_signature``) and promote-release.sh rebuilds evidence and binding from the
+     CI run's own measurement (``promote_authenticated_assets.py``), with no file channel;
   5. possession of the production private key: only the maintainer can show it, offline, with
      ``kindle_release_sign.py sign`` (which authenticates its output against the repository pin).
      This tool reports it as unverified and never treats that as a pass.
@@ -206,12 +208,24 @@ def ota(installer: Path | None, tag: str | None) -> tuple[list[str], list[str], 
                 )
 
     workflow = PROMOTE_WORKFLOW.read_text(encoding="utf-8")
-    if "IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR:" in workflow:
-        passed.append("release-promote.yml receives the offline authenticated assets")
+    promote = (ROOT / "tools" / "release" / "promote-release.sh").read_text(encoding="utf-8")
+    handoff = (
+        "IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE: ${{ inputs.kindle_binding_signature }}" in workflow
+        and "IGNITE_PROMOTE_KINDLE_SIGNATURE: ${{ inputs.kindle_signature }}" in workflow
+        and "IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR" not in workflow
+        and "promote_authenticated_assets.py" in promote
+        and "ignite-kindle-packaging-measurements" in promote
+        and (DEPLOY / "promote_authenticated_assets.py").is_file()
+    )
+    if handoff:
+        passed.append(
+            "release-promote.yml takes both offline signatures as inputs; promotion rebuilds "
+            "evidence and binding from the CI run's measurement (no file handoff)"
+        )
     else:
         blockers.append(
-            "release-promote.yml has no approved handoff for the offline publication evidence and "
-            "binding (IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR); promotion refuses without them"
+            "release-promote.yml has no complete offline signing handoff (binding signature input "
+            "plus evidence/binding rebuilt from the CI measurement); promotion refuses without it"
         )
     unverified.append(
         "possession of the production private key (maintainer, offline: kindle_release_sign.py "

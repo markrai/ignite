@@ -11,6 +11,12 @@
 .PARAMETER Version
   Optional artifact version override (default: ignite/VERSION file).
 
+.PARAMETER OutRoot
+  Optional package output directory (default: target\package\kindle). It must not
+  exist or must be empty; existing package artifacts are never overwritten. The
+  packager checks it before the Docker build and builds in a private sibling
+  directory that is moved into place only after every validation passes.
+
 .PARAMETER SkipBuild
   Use existing ARMv7hf release binaries. Not provenance-safe. Forbidden for
   official / CI releases (Linux wrapper has no equivalent flag).
@@ -18,6 +24,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = "",
+    [string]$OutRoot = "",
     [switch]$SkipBuild
 )
 
@@ -68,6 +75,21 @@ $PythonExe = $python.Source
 $Packager = Join-Path $RepoRoot "deployment\kindle\package_release.py"
 if (-not (Test-Path -LiteralPath $Packager)) {
     throw "missing $Packager"
+}
+
+$pyArgs = @($Packager, "--repo-root", $RepoRoot)
+if ($Version) {
+    $pyArgs += @("--version", $Version)
+}
+if ($OutRoot) {
+    $pyArgs += @("--out-root", $OutRoot)
+}
+
+# Refuse a reused package directory before the Docker build and before anything is written.
+Write-Step "Check package output directory"
+& $PythonExe @pyArgs --check-out-root-only
+if ($LASTEXITCODE -ne 0) {
+    throw "package output directory refused (exit $LASTEXITCODE); nothing was built or modified"
 }
 
 if (-not $SkipBuild) {
@@ -131,10 +153,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Step "Shared Python packager"
-$pyArgs = @($Packager, "--repo-root", $RepoRoot)
-if ($Version) {
-    $pyArgs += @("--version", $Version)
-}
 & $PythonExe @pyArgs
 if ($LASTEXITCODE -ne 0) {
     throw "package_release.py failed with exit $LASTEXITCODE"

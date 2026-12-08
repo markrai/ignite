@@ -186,8 +186,10 @@ python deployment/kindle/offline_packaging_handoff.py rehearse-fixture \
 
 1. Production key ceremony and pin transcription.
 2. Private-key custody / operator identities.
-3. How signed evidence/binding reach `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR`.
-4. Wiring any external upload/download into `release-promote.yml`.
+3. ~~How signed evidence/binding reach `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR`~~ — decided
+   in FT.5B.3a: promotion downloads this measurement artifact from the promoted run,
+   rebuilds evidence + binding from it and takes only the binding signature as input.
+4. ~~Wiring any external upload/download into `release-promote.yml`~~ — not needed; none added.
 
 Until those are approved, production promote remains blocked (`UNPROVISIONED`
 and/or missing handoff configuration). Fixture rehearsal never sets

@@ -48,6 +48,11 @@ RUST_IMAGE="$(sed -n 's/^rust_armv7hf=//p' "$IMAGES" | tr -d '\r')"
 [ -n "$RUST_IMAGE" ] || die "rust_armv7hf pin missing"
 [[ "$RUST_IMAGE" == *@sha256:* ]] || die "rust image must be digest-pinned (got $RUST_IMAGE)"
 
+# Refuse a reused package directory before the long ARM build and before anything is
+# written: existing package artifacts are never overwritten (pass a new --out-root).
+python3 "$ROOT/deployment/kindle/package_release.py" --repo-root "$ROOT" --check-out-root-only "$@" \
+  || die "output directory refused (see above); nothing was built or modified"
+
 # Host user must own target/ before the first root Docker invocation.
 ensure_host_owned_dir "$ROOT/target"
 

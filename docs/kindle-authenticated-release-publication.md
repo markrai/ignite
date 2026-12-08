@@ -318,14 +318,26 @@ Do **not** treat the following as decided by this slice:
    bundle as an associated CI artifact. Whether operators must also retain the
    full staged payload tree beyond that bundle remains a custody preference, not
    a blocker for measurement verification of digests/modes.
-5. **How offline evidence/binding files reach promote** — secure transfer path
-   into `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR` without placing private keys in
-   GitHub Actions secrets. The GitHub workflow still lacks this approved handoff;
-   3l deliberately does not wire an unapproved upload/download into promote.
+5. **How offline evidence/binding files reach promote** — *decided in FT.5B.3a: no files
+   reach the workflow.* Evidence and binding are deterministic functions of the CI
+   Scriptlet, its packaging measurement and the tag, so the promote job rebuilds them from
+   the run being promoted (`deployment/kindle/promote_authenticated_assets.py`, reusing the
+   ceremony's `prepare_ceremony`) after requiring the measurement to name the recorded
+   commit and run. The operator supplies only the two offline signatures as hex inputs
+   (`kindle_signature`, the existing release-v1 signature, and `kindle_binding_signature`),
+   which the ceremony's `sign` prints as `promote_input_kindle_signature=` and
+   `promote_input_kindle_binding_signature=`. The promote-gate then verifies manifest,
+   binding and evidence under the repository pin. No upload/download channel, secret or
+   second signing system is added. The local Option A path may still name the ceremony's
+   `promote-authenticated-assets/` via `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR` (never
+   together with the binding-signature input); its evidence and binding must be
+   byte-identical to the rebuilt ones, so stale or foreign bundles refuse.
 6. **Failure recovery** — revoke/re-pin procedure if a signature or pin is
    compromised; policy for yanking a bad GitHub Release tag.
 
-Until those decisions are explicit, production publication stays blocked.
+Item 5 is decided (above). The pin is provisioned (0.9.15); the maintainer's offline proof of
+key possession is in [`release-packaging.md`](release-packaging.md#verify-production-key-possession-offline).
+Until the remaining decisions are explicit, production publication stays blocked.
 
 ### Fixture emitters are not the production ceremony
 

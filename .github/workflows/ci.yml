@@ -292,6 +292,12 @@ jobs:
             --version "$v" --archive "dist/source-release/ignite-$v-source.tar.gz"
           test "$(sed -n 's/^git_head=//p' <(tar -xzOf "dist/source-release/ignite-$v-source.tar.gz" "ignite-$v-source/SOURCE-PROVENANCE.txt"))" = "$GITHUB_SHA"
           (cd dist/source-release && sha256sum -c "ignite-$v-source.tar.gz.sha256")
+          # The extracted archive (no .git) must pass the production build's MuPDF source check.
+          rm -rf "$RUNNER_TEMP/source-extract" && mkdir -p "$RUNNER_TEMP/source-extract"
+          tar -xzf "dist/source-release/ignite-$v-source.tar.gz" -C "$RUNNER_TEMP/source-extract"
+          (cd "$RUNNER_TEMP/source-extract/ignite-$v-source" \
+            && bash -c '. tools/ci/mupdf_build_env.sh && mupdf_verify_sources "$PWD"')
+          rm -rf "$RUNNER_TEMP/source-extract"
           echo "source_sha256=$(cut -d' ' -f1 "dist/source-release/ignite-$v-source.tar.gz.sha256")"
       - name: Upload Kindle release artifact
         uses: actions/upload-artifact@v4

@@ -33,6 +33,14 @@ block "$WF" 'kindle_signature:' | grep -q 'required: true' \
   || fail "offline Kindle signature must be a required dispatch input"
 grep -q 'IGNITE_PROMOTE_KINDLE_SIGNATURE:.*inputs.kindle_signature' "$WF" \
   || fail "signature input must reach promotion through the environment"
+block "$WF" 'kindle_binding_signature:' | grep -q 'required: true' \
+  || fail "offline binding signature must be a required dispatch input"
+grep -q 'IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE:.*inputs.kindle_binding_signature' "$WF" \
+  || fail "binding signature input must reach promotion through the environment"
+grep -q 'IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR' "$WF" \
+  && fail "the workflow must not accept an operator file directory (signatures only)"
+grep -Eq 'upload-artifact|download-artifact' "$WF" \
+  && fail "the promote workflow must not add an upload/download channel for signing evidence"
 grep -qi 'hardware' "$WF" && fail "hardware testing must not be described as a publication gate"
 grep -q 'name: Promote authenticated CI artifacts' "$WF" \
   || fail "promotion job must describe authenticated CI artifacts"
@@ -50,6 +58,8 @@ grep -qE '^  ghcr:' "$CI" && fail "ci.yml must not call GHCR (promotion owns GHC
 grep -qE '^  kindle-package:' "$CI" || fail "ci.yml missing kindle-package job"
 grep -q 'name: ignite-kindle-release' "$CI" || fail "ci.yml must upload ignite-kindle-release"
 grep -q 'name: ignite-source-release' "$CI" || fail "ci.yml must upload the corresponding source"
+grep -q 'name: ignite-kindle-packaging-measurements' "$CI" \
+  || fail "ci.yml must upload the packaging measurements promotion rebuilds evidence from"
 grep -q 'submodules: recursive' <(block "$CI" '^  kindle-package:') \
   || fail "kindle-package must check out every submodule (MuPDF)"
 grep -q 'IGNITE_PROMOTE_SOURCE_SHA256:.*inputs.source_sha256' "$WF" \
@@ -91,7 +101,62 @@ cp "$TEST_PUBLIC_PIN" "$TEST_REPOSITORY/tools/release/kindle-release-public-key.
 # shipping-path public-key or PREFLIGHT override. Fixture emitter stays test-only.
 cp -a "$ROOT/deployment/kindle" "$TEST_REPOSITORY/deployment/"
 AUTH_OFFLINE="$T/authenticated-offline"
-FIXTURE_EMIT="$ROOT/deployment/kindle/test_emit_fixture_offline_metadata.py"
+CANDIDATE="$T/candidate"
+
+# One real CI-shaped Kindle candidate (Scriptlet + checksum + packaging measurements naming
+# $COMMIT and run $RUN), signed once by the offline ceremony with the disposable key.
+# Promotion rebuilds evidence/binding from these bytes; the ceremony's two signatures are
+# the workflow inputs. reset() copies the cached candidate for every case.
+build_candidate() {
+  local commit="$1" run_id="$2" out="$3" marker="${4:-}"
+  "$PYTHON_REAL" - "$ROOT" "$out" "$V" "$commit" "$run_id" "$marker" <<'PY'
+import hashlib, sys
+from pathlib import Path
+root, out, version, commit, run_id, marker = Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:]
+kindle = root / "deployment" / "kindle"
+for extra in (kindle, kindle / "sfx"):
+    sys.path.insert(0, str(extra))
+from build_sfx import build_sfx, default_template
+from ci_packaging_measurement import build_ci_packaging_measurement, write_packaging_measurements
+from release_component_profiles import generate_profiles
+from test_validate_stage import make_payload
+from verify_sfx_payload_equivalence import verify_equivalence
+payload = make_payload(out / "payload-src", version)
+if marker:  # a different build: different app bytes, so a different Scriptlet
+    app = payload / "bin" / "scribe-app"
+    app.write_bytes(app.read_bytes() + marker.encode())
+customer = out / "ignite-kindle-release"
+customer.mkdir(parents=True)
+sfx = customer / f"Install Ignite v{version}.sh"
+sfx.write_bytes(build_sfx(payload, version, default_template()))
+profile = generate_profiles(payload, version)["package"]
+ok, report = verify_equivalence(sfx_path=sfx, payload_path=payload, version=version, package_profile=profile)
+assert ok, report
+measurement = build_ci_packaging_measurement(
+    version=version, scriptlet=sfx, payload=payload, package_profile=profile,
+    source_revision=commit, workflow_run_id=run_id,
+)
+write_packaging_measurements(
+    out_dir=out / "ignite-kindle-packaging-measurements", measurement=measurement,
+    package_profile=profile, equivalence_report=report,
+)
+digest = hashlib.sha256(sfx.read_bytes()).hexdigest()
+(customer / f"Install Ignite v{version}.sha256").write_text(f"{digest}  {sfx.name}\n")
+PY
+}
+sign_candidate() {
+  local out="$1"
+  "$PYTHON_REAL" "$ROOT/tools/release/ignite_kindle_offline_sign.py" sign --tag "$TAG" \
+    --ci-artifacts "$out" --private-key "$TEST_PRIVATE_KEY" --public-key "$TEST_PUBLIC_PIN" \
+    --output "$out-signed" --expected-source-revision "$2"
+}
+build_candidate "$COMMIT" "$RUN" "$CANDIDATE" || fail "could not build the CI-shaped candidate"
+sign_candidate "$CANDIDATE" "$COMMIT" >"$T/ceremony.out" \
+  || fail "the offline ceremony could not sign the candidate with the disposable key"
+CANDIDATE_KINDLE_SIGNATURE="$(sed -n 's/^promote_input_kindle_signature=//p' "$T/ceremony.out")"
+CANDIDATE_BINDING_SIGNATURE="$(sed -n 's/^promote_input_kindle_binding_signature=//p' "$T/ceremony.out")"
+[[ "$CANDIDATE_KINDLE_SIGNATURE" =~ ^[0-9a-f]{128}$ ]] || fail "ceremony must print the release signature input"
+[[ "$CANDIDATE_BINDING_SIGNATURE" =~ ^[0-9a-f]{128}$ ]] || fail "ceremony must print the binding signature input"
 
 cat >"$MOCK/gh" <<'SH'
 #!/usr/bin/env bash
@@ -209,37 +274,21 @@ reset() {
     "$T/tag.http" "$T/tag.network" "$T/tag.after.tsv" "$T/tag.no-create" \
     "$T/tagobj" "$T/tagobj.err" "$T/compare.err" "$T/version.err" "$T/reg-status" \
     "$T/workflow.err"
-  mkdir -p "$T/arts/ignite-kindle-release" "$T/arts/ignite-server-linux-release" \
-    "$T/arts/ignite-source-release" "$T/work"
+  mkdir -p "$T/arts/ignite-server-linux-release" "$T/arts/ignite-source-release" "$T/work"
+  cp -a "$CANDIDATE/ignite-kindle-release" "$CANDIDATE/ignite-kindle-packaging-measurements" "$T/arts/"
   printf '161335\n' >"$T/workflow.id"
   printf 'success\tcompleted\t%s\tpush\tmain\t.github/workflows/ci.yml\t161335\n' "$COMMIT" >"$T/run.tsv"
   printf '0\n' >"$T/compare.ahead"
   printf '%s\n' "$V" >"$T/version.txt"
-  printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\tfalse\n' >"$T/artifacts.tsv"
-  printf 'stub installer\n' >"$T/arts/ignite-kindle-release/Install Ignite v$V.sh"
-  (cd "$T/arts/ignite-kindle-release" && sha256sum "Install Ignite v$V.sh" >"Install Ignite v$V.sha256")
+  printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\tfalse\nignite-kindle-packaging-measurements\tfalse\n' >"$T/artifacts.tsv"
   make_linux
   make_source
   KINDLE_SHA="$(sha256sum "$T/arts/ignite-kindle-release/Install Ignite v$V.sh" | awk '{print $1}')"
   LINUX_SHA="$(sha256sum "$T/arts/ignite-server-linux-release/ignite-server-$V-linux-x86_64.tar.gz" | awk '{print $1}')"
-  sign_output="$("$PYTHON_REAL" "$ROOT/tools/release/kindle_release_sign.py" sign \
-    --installer "$T/arts/ignite-kindle-release/Install Ignite v$V.sh" \
-    --tag "$TAG" --expected-sha256 "$KINDLE_SHA" \
-    --private-key "$TEST_PRIVATE_KEY" --public-key "$TEST_PUBLIC_PIN" \
-    --output-dir "$T/signing")" || fail "could not create disposable promotion signature"
-  KINDLE_SIGNATURE="$(printf '%s\n' "$sign_output" | sed -n 's/^signature_hex=//p')"
-  [[ "$KINDLE_SIGNATURE" =~ ^[0-9a-f]{128}$ ]] || fail "disposable signature is malformed"
-  rm -rf "$AUTH_OFFLINE" "$T/offline-work"
-  mkdir -p "$AUTH_OFFLINE" "$T/offline-work"
-  "$PYTHON_REAL" "$FIXTURE_EMIT" \
-    --installer "$T/arts/ignite-kindle-release/Install Ignite v$V.sh" \
-    --tag "$TAG" \
-    --private-key "$TEST_PRIVATE_KEY" \
-    --public-key "$TEST_PUBLIC_PIN" \
-    --output-dir "$AUTH_OFFLINE" \
-    --work-dir "$T/offline-work" \
-    >/dev/null \
-    || fail "could not emit fixture-only offline authenticated metadata"
+  KINDLE_SIGNATURE="$CANDIDATE_KINDLE_SIGNATURE"
+  BINDING_SIGNATURE="$CANDIDATE_BINDING_SIGNATURE"
+  rm -rf "$AUTH_OFFLINE"
+  cp -a "$CANDIDATE-signed/promote-authenticated-assets" "$AUTH_OFFLINE"
 }
 
 run() {
@@ -261,7 +310,8 @@ run() {
     IGNITE_PROMOTE_KINDLE_SIGNATURE="$KINDLE_SIGNATURE"
     IGNITE_PROMOTE_LINUX_SHA256="$LINUX_SHA"
     IGNITE_PROMOTE_SOURCE_SHA256="$SOURCE_SHA"
-    IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$AUTH_OFFLINE"
+    IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE="$BINDING_SIGNATURE"
+    IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR=
     IGNITE_PROMOTE_WORK="$T/work"
   )
   set +e
@@ -337,12 +387,18 @@ printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\n' >"$T
 run r-no-source resolve; refused r-no-source "ignite-source-release"
 printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\ttrue\n' >"$T/artifacts.tsv"
 run r-exp-source resolve; refused r-exp-source "ignite-source-release artifact (missing or expired)"
-pass "resolve: designated CI on main, file@ref paths, version match, current Kindle, Linux and source artifacts only"
+printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\tfalse\n' >"$T/artifacts.tsv"
+run r-no-meas resolve; refused r-no-meas "ignite-kindle-packaging-measurements artifact (missing or expired)"
+printf 'ignite-kindle-release\tfalse\nignite-server-linux-release\tfalse\nignite-source-release\tfalse\nignite-kindle-packaging-measurements\ttrue\n' >"$T/artifacts.tsv"
+run r-exp-meas resolve; refused r-exp-meas "ignite-kindle-packaging-measurements artifact (missing or expired)"
+pass "resolve: designated CI on main, file@ref paths, version match, current Kindle, measurement, Linux and source artifacts only"
 
 reset
 run f-ok fetch; ok f-ok
 run f-again fetch; refused f-again "already exists"
-pass "fetch: downloads the Kindle, Linux and source artifacts once"
+[ -f "$T/work/measurements/ignite-kindle-ci-packaging-measurement.v1" ] \
+  || fail "fetch must download the packaging measurements"
+pass "fetch: downloads the Kindle, measurement, Linux and source artifacts once"
 
 reset
 run f-ok fetch; ok f-ok
@@ -396,13 +452,60 @@ case "${KINDLE_SIGNATURE: -1}" in
 esac
 run v-bad-auth verify IGNITE_PROMOTE_KINDLE_SIGNATURE="$BAD_SIGNATURE"; \
   refused v-bad-auth "signature verification failed"
+# FT.5B.3a signing evidence: the workflow supplies only the binding signature; evidence and
+# binding are rebuilt from this run's own Scriptlet + measurement. Missing, malformed,
+# tampered, stale (another candidate's) or mismatched signing evidence refuses.
 reset; run f-ok fetch; ok f-ok
-run v-no-authdir verify IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR=; \
-  refused v-no-authdir "IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR is required"
+run v-no-binding-sig verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE=; \
+  refused v-no-binding-sig "IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE"
+run g-bad-binding-sig guard IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE=abcd; \
+  refused g-bad-binding-sig "binding signature malformed"
+run g-both-sources guard IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$AUTH_OFFLINE"; \
+  refused g-both-sources "not both"
+reset; run f-ok fetch; ok f-ok
+case "${BINDING_SIGNATURE: -1}" in
+  0) BAD_BINDING="${BINDING_SIGNATURE:0:127}1" ;;
+  *) BAD_BINDING="${BINDING_SIGNATURE:0:127}0" ;;
+esac
+run v-tampered-binding-sig verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE="$BAD_BINDING"
+refused v-tampered-binding-sig "preflight refused"
+run v-swapped-sigs verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE="$KINDLE_SIGNATURE"
+refused v-swapped-sigs "preflight refused"
+# Stale: valid signatures for a different candidate (other commit) of the same version.
+STALE="$T/stale-candidate"
+build_candidate "$(printf 'd%.0s' {1..40})" "$RUN" "$STALE" STALE-BUILD || fail "could not build stale candidate"
+sign_candidate "$STALE" "$(printf 'd%.0s' {1..40})" >"$T/stale.out" || fail "could not sign stale candidate"
+STALE_BINDING="$(sed -n 's/^promote_input_kindle_binding_signature=//p' "$T/stale.out")"
+STALE_RELEASE="$(sed -n 's/^promote_input_kindle_signature=//p' "$T/stale.out")"
+reset; run f-ok fetch; ok f-ok
+run v-stale-binding verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE="$STALE_BINDING"
+refused v-stale-binding "preflight refused"
+run v-stale-release verify IGNITE_PROMOTE_KINDLE_SIGNATURE="$STALE_RELEASE"
+refused v-stale-release "signature verification failed"
+# Measurement must name the promoted commit and run (stale candidate measured at another commit).
+reset
+cp "$STALE/ignite-kindle-packaging-measurements/"* "$T/arts/ignite-kindle-packaging-measurements/"
+run f-ok fetch; ok f-ok
+run v-meas-commit verify; refused v-meas-commit "does not name the promoted commit"
+reset; run f-ok fetch; ok f-ok
+run v-meas-run verify IGNITE_PROMOTE_RUN_ID=424243 IGNITE_PROMOTE_CONFIRM="publish $TAG from run 424243"
+refused v-meas-run "does not name the promoted CI run"
+reset; run f-ok fetch; ok f-ok
+rm -f "$T/work/measurements/ignite-kindle-ci-packaging-measurement.v1"
+run v-no-meas verify; refused v-no-meas "packaging measurement artifact file set mismatch"
+# Local Option A directory: accepted only when byte-identical to the rebuilt evidence.
+reset; run f-ok fetch; ok f-ok
+run v-dir-ok verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE= IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$AUTH_OFFLINE"
+ok v-dir-ok
 reset; run f-ok fetch; ok f-ok
 rm -f "$AUTH_OFFLINE/ignite-kindle-v$V.publication-evidence"
-run v-no-evidence verify; refused v-no-evidence "missing offline authenticated asset"
-[ ! -f "$T/publish.log" ] || fail "incomplete authenticated bundle reached publication"
+run v-no-evidence verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE= IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$AUTH_OFFLINE"
+refused v-no-evidence "missing offline authenticated asset"
+reset; run f-ok fetch; ok f-ok
+run v-dir-stale verify IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE= \
+  IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR="$STALE-signed/promote-authenticated-assets"
+refused v-dir-stale "does not match this CI candidate"
+[ ! -f "$T/publish.log" ] || fail "missing, stale or tampered signing evidence reached publication"
 reset; run f-ok fetch; ok f-ok
 printf 'evidence\n' >"$T/work/.promote-test-mutate-staged"
 run v-mut-evidence verify; refused v-mut-evidence "preflight refused"

@@ -13,9 +13,11 @@ _REPO = _HERE.parents[1]
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import package_release  # noqa: E402
 from package_release import (  # noqa: E402
     PackageError,
     enforce_dropbear_pin,
+    main,
     package,
     sha256_file,
 )
@@ -149,3 +151,168 @@ def test_make_payload_fixture_still_used_by_validator(tmp_path: Path) -> None:
     # Shared inventory stays compatible with existing validate_stage fixtures.
     pkg = make_payload(tmp_path)
     assert (pkg / "bin" / "scribe-app").is_file()
+
+
+# --- FT.5B.3a: package output safety -------------------------------------------------
+# A packaging run must never modify an existing package directory: refused and failed
+# runs leave every earlier artifact byte-identical and leave no partial output behind.
+
+
+def _snapshot(root: Path) -> dict[str, tuple[str, str]]:
+    """Map every entry under root to (kind, content digest or link target)."""
+    snap: dict[str, tuple[str, str]] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            snap[rel] = ("link", str(path.readlink()))
+        elif path.is_dir():
+            snap[rel] = ("dir", "")
+        else:
+            snap[rel] = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+    return snap
+
+
+def _previous_release(root: Path) -> Path:
+    """An earlier release output tree like the 0.9.25 one the FT.5B.3 run disturbed."""
+    root.mkdir(parents=True)
+    (root / "Install Ignite v0.9.25.sh").write_bytes(b"#!/bin/sh\nprevious installer\n")
+    (root / "Install Ignite v0.9.25.sha256").write_text("ab  Install Ignite v0.9.25.sh\n")
+    payload = root / "staging" / "Ignite-Kindle-0.9.25" / "ignite"
+    payload.mkdir(parents=True)
+    (payload / "VERSION").write_text("0.9.25\n")
+    profiles = root / "component-profiles"
+    profiles.mkdir()
+    (profiles / "ignite-kindle-component-profile-package.v1").write_bytes(b"old profile\n")
+    (profiles / "sfx-payload-equivalence.v1").write_bytes(b"old equivalence\n")
+    meas = root / "packaging-measurements"
+    meas.mkdir()
+    (meas / "ignite-kindle-ci-packaging-measurement.v1").write_bytes(b"old measurement\n")
+    return root
+
+
+def _inputs(tmp: Path) -> dict[str, object]:
+    bins = tmp / "bins"
+    bins.mkdir()
+    _write_arm32le_elf(bins / "scribe-app", size=4096)
+    _write_arm32le_elf(bins / "scribe-lifecycle", size=4096)
+    drop = _dropbear_dir(tmp)
+    return {
+        "repo": _REPO,
+        "version": "0.9.8",
+        "release_bin_dir": bins,
+        "dropbear_dir": drop,
+        "pinned": _pinned(tmp / "PINNED.txt", drop / "dropbearmulti"),
+        "notices_file": write_fixture_notices(tmp / "NOTICES.txt"),
+        "support_zip": True,
+    }
+
+
+def _no_partials(parent: Path) -> None:
+    leftovers = [p.name for p in parent.iterdir() if ".partial-" in p.name]
+    assert leftovers == [], leftovers
+
+
+def test_package_refuses_existing_package_directory_unchanged(tmp_path: Path) -> None:
+    old = _previous_release(tmp_path / "package" / "kindle")
+    before = _snapshot(old)
+    with pytest.raises(PackageError, match="refusing to reuse non-empty output directory"):
+        package(out_root=old, **_inputs(tmp_path))
+    assert _snapshot(old) == before
+    assert sorted(p.name for p in old.parent.iterdir()) == ["kindle"]
+
+
+@pytest.mark.parametrize("stage", ["sfx", "equivalence", "measurement", "support_zip"])
+def test_failed_packaging_leaves_no_output_and_preserves_neighbours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    parent = tmp_path / "package"
+    old = _previous_release(parent / "kindle")
+    before = _snapshot(old)
+    if stage == "sfx":
+        monkeypatch.setattr(package_release, "validate_sfx", lambda *_a: ["injected"])
+    elif stage == "equivalence":
+        monkeypatch.setattr(
+            package_release, "verify_equivalence", lambda **_k: (False, b"injected\n")
+        )
+    elif stage == "measurement":
+        import ci_packaging_measurement
+
+        def boom(**_k: object) -> None:
+            raise ci_packaging_measurement.MeasurementError("injected")
+
+        monkeypatch.setattr(ci_packaging_measurement, "write_packaging_measurements", boom)
+    else:
+        def boom_zip(*_a: object) -> None:
+            raise PackageError("injected support ZIP failure")
+
+        monkeypatch.setattr(package_release, "write_support_zip", boom_zip)
+    new = parent / "kindle-new"
+    with pytest.raises(PackageError, match="injected"):
+        package(out_root=new, **_inputs(tmp_path))
+    assert not new.exists()
+    _no_partials(parent)
+    assert _snapshot(old) == before
+
+
+def test_failed_packaging_into_empty_directory_leaves_it_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(package_release, "validate_sfx", lambda *_a: ["injected"])
+    with pytest.raises(PackageError, match="injected"):
+        package(out_root=out, **_inputs(tmp_path))
+    assert out.is_dir() and list(out.iterdir()) == []
+    _no_partials(tmp_path)
+
+
+def test_package_refuses_symlink_and_file_destinations(tmp_path: Path) -> None:
+    inputs = _inputs(tmp_path)
+    old = _previous_release(tmp_path / "old")
+    before = _snapshot(old)
+    link = tmp_path / "link"
+    link.symlink_to(old, target_is_directory=True)
+    with pytest.raises(PackageError, match="symbolic link"):
+        package(out_root=link, **inputs)
+    afile = tmp_path / "afile"
+    afile.write_bytes(b"keep")
+    with pytest.raises(PackageError, match="not a directory"):
+        package(out_root=afile, **inputs)
+    assert afile.read_bytes() == b"keep"
+    assert _snapshot(old) == before
+    _no_partials(tmp_path)
+
+
+def test_package_promotes_complete_output_independent_of_location(tmp_path: Path) -> None:
+    inputs = _inputs(tmp_path)
+    empty = tmp_path / "a"
+    empty.mkdir()
+    first = package(out_root=empty, **inputs)
+    second = package(out_root=tmp_path / "nested" / "b", **inputs)
+    assert first["sfx_sha256"] == second["sfx_sha256"]
+    assert first["component_profile_package_sha256"] == second["component_profile_package_sha256"]
+    for result, root in ((first, empty), (second, tmp_path / "nested" / "b")):
+        for key in ("sfx", "sfx_checksum", "support_zip", "packaging_measurement"):
+            assert Path(str(result[key])).is_file()
+            assert Path(str(result[key])).is_relative_to(root)
+        assert (root / "staging" / "Ignite-Kindle-0.9.8").is_dir()
+    _no_partials(tmp_path)
+    _no_partials(tmp_path / "nested")
+    # A rerun into the now-populated directory is refused and changes nothing.
+    before = _snapshot(empty)
+    with pytest.raises(PackageError, match="refusing to reuse"):
+        package(out_root=empty, **inputs)
+    assert _snapshot(empty) == before
+
+
+def test_cli_preflight_refuses_reuse_before_anything_else(tmp_path: Path) -> None:
+    old = _previous_release(tmp_path / "kindle")
+    before = _snapshot(old)
+    assert main(["--repo-root", str(_REPO), "--check-out-root-only", "--out-root", str(old)]) == 1
+    # A full run with missing inputs is refused on the destination first, too.
+    assert main(["--repo-root", str(_REPO), "--out-root", str(old),
+                 "--release-bin-dir", str(tmp_path / "missing")]) == 1
+    assert _snapshot(old) == before
+    fresh = tmp_path / "fresh"
+    assert main(["--repo-root", str(_REPO), "--check-out-root-only", "--out-root", str(fresh)]) == 0
+    assert not fresh.exists()

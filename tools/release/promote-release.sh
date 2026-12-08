@@ -4,17 +4,25 @@
 #
 #   promote-release.sh guard     repository / event / confirm
 #   promote-release.sh resolve   designated CI workflow on main, version match
-#   promote-release.sh fetch     download Kindle, Linux and source artifacts from that run
+#   promote-release.sh fetch     download Kindle, packaging-measurement, Linux and source
+#                                artifacts from that run
 #   promote-release.sh verify    CI files + release-v1 + authenticated six-asset gate
 #   promote-release.sh dry-run   guard → resolve → fetch → verify (no GitHub mutation)
 #   promote-release.sh publish   re-verify, then create the GitHub Release
 #   promote-release.sh all       guard → resolve → fetch → verify → publish
 #
-# Authenticated Kindle publication (Slice 3k) additionally requires offline
-# ceremony outputs under IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR:
+# Authenticated Kindle publication (Slice 3k) additionally requires the offline
+# ceremony's publication evidence, binding and binding signature:
 #   ignite-kindle-vX.Y.Z.publication-evidence
 #   ignite-kindle-vX.Y.Z.publication-binding
 #   ignite-kindle-vX.Y.Z.publication-binding.sig
+# FT.5B.3a: evidence and binding are rebuilt here from the promoted CI run's own
+# Scriptlet and packaging measurement (deployment/kindle/promote_authenticated_assets.py).
+# release-promote.yml supplies only the operator's two offline signatures as hex inputs
+# (IGNITE_PROMOTE_KINDLE_SIGNATURE, IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE); no files are
+# uploaded to the workflow. The local Option A path may instead name the ceremony's
+# promote-authenticated-assets/ directory (IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR); its
+# evidence and binding must equal the rebuilt bytes. Exactly one of the two is accepted.
 #
 # verify() stages the complete eleven-file candidate into $DIST (FT.5B.3 adds the
 # complete corresponding source: ignite-X.Y.Z-source.tar.gz and its .sha256, built by
@@ -30,7 +38,7 @@
 # Environment (tokens never on argv): IGNITE_PROMOTE_TAG, IGNITE_PROMOTE_RUN_ID,
 # IGNITE_PROMOTE_COMMIT, IGNITE_PROMOTE_CONFIRM, IGNITE_PROMOTE_KINDLE_SHA256,
 # IGNITE_PROMOTE_LINUX_SHA256, IGNITE_PROMOTE_SOURCE_SHA256, IGNITE_PROMOTE_KINDLE_SIGNATURE,
-# IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR, IGNITE_PROMOTE_WORK, GH_TOKEN,
+# IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE or IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR, IGNITE_PROMOTE_WORK, GH_TOKEN,
 # GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF.
 # IGNITE_PROMOTE_PUBLIC_KEY_FILE is dry-run rehearsal only (forbidden for
 # publish/all). It never substitutes for the promote-gate repository pin.
@@ -116,6 +124,7 @@ LINUX_SHA="${IGNITE_PROMOTE_LINUX_SHA256:-}"
 SOURCE_SHA="${IGNITE_PROMOTE_SOURCE_SHA256:-}"
 KINDLE_SIGNATURE="${IGNITE_PROMOTE_KINDLE_SIGNATURE:-}"
 AUTH_ASSETS_DIR="${IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR:-}"
+BINDING_SIGNATURE="${IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE:-}"
 WORK="${IGNITE_PROMOTE_WORK:-}"
 
 VERSION="$(python3 "$SIGN_TOOL" version --tag "$TAG")" \
@@ -126,6 +135,11 @@ VERSION="$(python3 "$SIGN_TOOL" version --tag "$TAG")" \
 [[ "$LINUX_SHA" =~ ^[0-9a-f]{64}$ ]] || die "linux sha256 missing or malformed"
 [[ "$SOURCE_SHA" =~ ^[0-9a-f]{64}$ ]] || die "source sha256 missing or malformed"
 [[ "$KINDLE_SIGNATURE" =~ ^[0-9a-f]{128}$ ]] || die "kindle signature missing or malformed"
+if [ -n "$BINDING_SIGNATURE" ]; then
+  [[ "$BINDING_SIGNATURE" =~ ^[0-9a-f]{128}$ ]] || die "kindle binding signature malformed"
+  [ -z "$AUTH_ASSETS_DIR" ] \
+    || die "give either IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE or IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR, not both"
+fi
 [ -n "$WORK" ] || die "IGNITE_PROMOTE_WORK is required"
 
 SFX="Install Ignite v$VERSION.sh"
@@ -141,6 +155,12 @@ EVIDENCE="ignite-kindle-v$VERSION.publication-evidence"
 BINDING="ignite-kindle-v$VERSION.publication-binding"
 BINDING_SIG="$BINDING.sig"
 AUTH_DIR="$WORK/authenticated-metadata"
+MEAS="ignite-kindle-ci-packaging-measurement.v1"
+MEAS_PROFILE="ignite-kindle-component-profile-package.v1"
+MEAS_EQUIV="sfx-payload-equivalence.v1"
+ASSEMBLE_TOOL="$ROOT/deployment/kindle/promote_authenticated_assets.py"
+CEREMONY_INPUTS="$WORK/ceremony-inputs"
+PROMOTE_AUTH_DIR="$WORK/promote-authenticated-assets"
 PREFLIGHT="$ROOT/deployment/kindle/authenticated_publication_preflight.py"
 INVENTORY="$WORK/release-candidate.sha256"
 # Test-harness only: if present, names a deterministic mutation applied after
@@ -288,6 +308,8 @@ resolve() {
     || die "run $RUN_ID has no current ignite-server-linux-release artifact (missing or expired)"
   echo "$names" | grep -qx $'ignite-source-release\tfalse' \
     || die "run $RUN_ID has no current ignite-source-release artifact (missing or expired)"
+  echo "$names" | grep -qx $'ignite-kindle-packaging-measurements\tfalse' \
+    || die "run $RUN_ID has no current ignite-kindle-packaging-measurements artifact (missing or expired)"
   echo "resolve: run $RUN_ID success head_sha=$sha event=$event branch=$branch"
 }
 
@@ -295,13 +317,16 @@ fetch() {
   [ ! -e "$WORK/kindle" ] || die "work kindle directory already exists: $WORK/kindle"
   [ ! -e "$WORK/linux" ] || die "work linux directory already exists: $WORK/linux"
   [ ! -e "$WORK/source" ] || die "work source directory already exists: $WORK/source"
-  mkdir -p "$WORK/kindle" "$WORK/linux" "$WORK/source" "$DIST"
+  [ ! -e "$WORK/measurements" ] || die "work measurements directory already exists: $WORK/measurements"
+  mkdir -p "$WORK/kindle" "$WORK/linux" "$WORK/source" "$WORK/measurements" "$DIST"
   gh run download "$RUN_ID" -R "$REPO" -n ignite-kindle-release -D "$WORK/kindle" \
     || die "cannot download ignite-kindle-release from run $RUN_ID"
   gh run download "$RUN_ID" -R "$REPO" -n ignite-server-linux-release -D "$WORK/linux" \
     || die "cannot download ignite-server-linux-release from run $RUN_ID"
   gh run download "$RUN_ID" -R "$REPO" -n ignite-source-release -D "$WORK/source" \
     || die "cannot download ignite-source-release from run $RUN_ID"
+  gh run download "$RUN_ID" -R "$REPO" -n ignite-kindle-packaging-measurements -D "$WORK/measurements" \
+    || die "cannot download ignite-kindle-packaging-measurements from run $RUN_ID"
   echo "fetch: artifacts from run $RUN_ID"
 }
 
@@ -313,7 +338,7 @@ verify() {
   # Fail-closed without relying on errexit: Bash suppresses set -e inside
   # functions invoked from conditionals, $(...), or pipelines. Every
   # security-relevant step must use explicit || die / nonzero exit.
-  local kfiles lfiles sfiles have_k have_l have_s source_hashes
+  local kfiles lfiles sfiles mfiles have_k have_l have_s source_hashes
   kfiles="$(_list_files "$WORK/kindle")" \
     || die "cannot list Kindle artifact files"
   lfiles="$(_list_files "$WORK/linux")" \
@@ -326,6 +351,10 @@ verify() {
     || die "Linux artifact file set mismatch: $lfiles"
   [ "$sfiles" = "$(printf '%s\n' "$SOURCE" "$SOURCE_SUM")" ] \
     || die "source artifact file set mismatch: $sfiles"
+  mfiles="$(_list_files "$WORK/measurements")" \
+    || die "cannot list packaging measurement files"
+  [ "$mfiles" = "$(printf '%s\n' "$MEAS" "$MEAS_PROFILE" "$MEAS_EQUIV" | LC_ALL=C sort)" ] \
+    || die "packaging measurement artifact file set mismatch: $mfiles"
 
   (cd "$WORK/kindle" && sha256sum -c "$SFX_SUM") \
     || die "Kindle Scriptlet checksum sidecar validation failed"
@@ -352,7 +381,8 @@ verify() {
   source_hashes="$(sha256sum \
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
     "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
-    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM")" \
+    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM" \
+    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE")" \
     || die "cannot fingerprint source CI artifacts"
 
   # Complete corresponding source of this exact commit: clean tree, all submodules, MuPDF.
@@ -388,21 +418,30 @@ verify() {
     --output-dir "$AUTH_DIR" \
     || die "Kindle release metadata signature verification failed"
 
-  [ -n "$AUTH_ASSETS_DIR" ] \
-    || die "IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR is required for authenticated Kindle publication"
-  [ -d "$AUTH_ASSETS_DIR" ] \
-    || die "authenticated assets directory missing: $AUTH_ASSETS_DIR"
-  for req in "$EVIDENCE" "$BINDING" "$BINDING_SIG"; do
-    [ -f "$AUTH_ASSETS_DIR/$req" ] \
-      || die "missing offline authenticated asset: $req"
-    [ ! -L "$AUTH_ASSETS_DIR/$req" ] \
-      || die "symlink refused for offline authenticated asset: $req"
-  done
+  # Rebuild evidence + binding from this run's Scriptlet and measurement (bound to the
+  # recorded commit and run), then attach the operator's binding signature.
+  local assemble_source=()
+  if [ -n "$BINDING_SIGNATURE" ]; then
+    assemble_source=(--binding-signature-hex "$BINDING_SIGNATURE")
+  elif [ -n "$AUTH_ASSETS_DIR" ]; then
+    assemble_source=(--operator-dir "$AUTH_ASSETS_DIR")
+  else
+    die "IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE (or, for local Option A, IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR) is required for authenticated Kindle publication"
+  fi
+  rm -rf "$CEREMONY_INPUTS" "$PROMOTE_AUTH_DIR"
+  mkdir -p "$CEREMONY_INPUTS" || die "cannot create ceremony inputs directory"
+  cp -a "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
+    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE" "$CEREMONY_INPUTS/" \
+    || die "cannot stage ceremony inputs"
+  python3 "$ASSEMBLE_TOOL" --tag "$TAG" --ci-artifacts "$CEREMONY_INPUTS" \
+    --commit "$COMMIT" --run-id "$RUN_ID" --out-dir "$PROMOTE_AUTH_DIR" "${assemble_source[@]}" \
+    || die "authenticated Kindle assets do not match this CI candidate"
 
   [ "$source_hashes" = "$(sha256sum \
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
     "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
-    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM")" ] \
+    "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM" \
+    "$WORK/measurements/$MEAS" "$WORK/measurements/$MEAS_PROFILE")" ] \
     || die "source CI artifacts changed during verification"
 
   # Stage the complete publication candidate first, then authenticate those bytes.
@@ -411,9 +450,9 @@ verify() {
   cp -a \
     "$WORK/kindle/$SFX" "$WORK/kindle/$SFX_SUM" \
     "$AUTH_DIR/$MANIFEST" "$AUTH_DIR/$MANIFEST_SIG" \
-    "$AUTH_ASSETS_DIR/$EVIDENCE" \
-    "$AUTH_ASSETS_DIR/$BINDING" \
-    "$AUTH_ASSETS_DIR/$BINDING_SIG" \
+    "$PROMOTE_AUTH_DIR/$EVIDENCE" \
+    "$PROMOTE_AUTH_DIR/$BINDING" \
+    "$PROMOTE_AUTH_DIR/$BINDING_SIG" \
     "$WORK/linux/$LINUX" "$WORK/linux/$LINUX_SUM" \
     "$WORK/source/$SOURCE" "$WORK/source/$SOURCE_SUM" \
     "$DIST/" \

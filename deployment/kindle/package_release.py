@@ -19,6 +19,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -291,7 +292,88 @@ def write_support_zip(
         die("support ZIP validation failed:\n" + "\n".join(errors))
 
 
+def check_out_root(out_root: Path) -> None:
+    """Refuse an output destination that already holds anything.
+
+    Runs before any destructive or modifying step. A package directory is never
+    reused: earlier release artifacts (installers, checksums, staged payloads,
+    component profiles, measurements) stay byte-identical whether this run is
+    refused or fails later. Choose a new --out-root, or move the old one aside.
+    """
+    if out_root.is_symlink():
+        die(f"refusing output directory {out_root}: it is a symbolic link")
+    if out_root.exists():
+        if not out_root.is_dir():
+            die(f"refusing output directory {out_root}: it exists and is not a directory")
+        if any(out_root.iterdir()):
+            die(
+                f"refusing to reuse non-empty output directory {out_root}: existing "
+                "package artifacts are never overwritten. Pass a new --out-root "
+                "(or -OutRoot on Windows), or move the old directory aside first."
+            )
+
+
+def _promote(work: Path, out_root: Path) -> None:
+    """Move the fully validated work directory into place (same filesystem rename)."""
+    check_out_root(out_root)
+    if out_root.exists():
+        out_root.rmdir()  # empty, checked above
+    os.rename(work, out_root)
+
+
 def package(
+    repo: Path,
+    version: str,
+    release_bin_dir: Path,
+    dropbear_dir: Path,
+    out_root: Path,
+    pinned: Path,
+    support_zip: bool,
+    *,
+    notices_file: Path,
+    fixture_signing_private_key: Path | None = None,
+    fixture_signing_public_key: Path | None = None,
+) -> dict[str, str | int]:
+    """Build into a private sibling directory; promote to out_root only on success.
+
+    Nothing under an existing out_root is modified: a non-empty destination is
+    refused before any work, and a failed run removes only its own work directory.
+    """
+    out_root = Path(out_root)
+    check_out_root(out_root)
+    out_root.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(
+        tempfile.mkdtemp(prefix=f".{out_root.name}.partial-", dir=out_root.parent)
+    )
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(work, 0o777 & ~umask)
+    try:
+        result = _package_into(
+            repo,
+            version,
+            release_bin_dir,
+            dropbear_dir,
+            work,
+            pinned,
+            support_zip,
+            notices_file=notices_file,
+            fixture_signing_private_key=fixture_signing_private_key,
+            fixture_signing_public_key=fixture_signing_public_key,
+        )
+        _promote(work, out_root)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    prefix = str(work)
+    for key, value in list(result.items()):
+        if isinstance(value, str) and (value == prefix or value.startswith(prefix + os.sep)):
+            result[key] = str(out_root) + value[len(prefix):]
+    _print_summary(result, support_zip)
+    return result
+
+
+def _package_into(
     repo: Path,
     version: str,
     release_bin_dir: Path,
@@ -326,8 +408,6 @@ def package(
     sfx_sha_path = out_root / f"Install Ignite v{version}.sha256"
 
     print(f"== Ignite Kindle package version={version} profile=full-feature")
-    if staging.exists():
-        shutil.rmtree(staging)
     print(f"== Stage payload {package_name}")
     stage_payload(
         repo, payload, version, app_bin, life_bin, dropbear_dir, pinned, notices_file
@@ -439,29 +519,6 @@ def package(
         result["support_sha256"] = zip_hash
         result["support_bytes"] = zip_path.stat().st_size
 
-    print("")
-    print("======== Ignite Kindle release ========")
-    print(f"version:              {version}")
-    print(
-        "profile:              full-feature (sync-dir + device-dir enabled; optional to use)"
-    )
-    print(f"CUSTOMER ARTIFACT:    {sfx_path}")
-    print(f"customer_size_bytes:  {result['sfx_bytes']}")
-    print(f"customer_sha256:      {sfx_hash}")
-    print(f"customer_checksum:    {sfx_sha_path}")
-    print(
-        f"component_profiles:   {result['component_profile_dir']} (build evidence only)"
-    )
-    print(f"package_profile_sha256: {result['component_profile_package_sha256']}")
-    print(
-        f"packaging_measurement: {result['packaging_measurement']} (CI build evidence)"
-    )
-    print(f"packaging_measurement_sha256: {result['packaging_measurement_sha256']}")
-    if support_zip:
-        print(f"support ZIP (optional, not for end users): {result['support_zip']}")
-        print(f"support_size_bytes:   {result['support_bytes']}")
-        print(f"support_sha256:       {result['support_sha256']}")
-
     # Explicit fixture-only authenticated assets. Never the default packaging path.
     # Requires both disposable key paths; refuses the production pin.
     if (
@@ -496,12 +553,44 @@ def package(
         result["fixture_publication_evidence_sha256"] = hashlib.sha256(
             assets.publication_evidence
         ).hexdigest()
-        print(
-            f"fixture_authenticated_assets: {fixture_dir} (disposable key; not for promotion)"
-        )
 
-    print("=======================================")
     return result
+
+
+def _print_summary(result: dict[str, str | int], support_zip: bool) -> None:
+    sfx_hash = result["sfx_sha256"]
+    sfx_path = result["sfx"]
+    sfx_sha_path = result["sfx_checksum"]
+    version = result["version"]
+    print("")
+    print("======== Ignite Kindle release ========")
+    print(f"version:              {version}")
+    print(
+        "profile:              full-feature (sync-dir + device-dir enabled; optional to use)"
+    )
+    print(f"CUSTOMER ARTIFACT:    {sfx_path}")
+    print(f"customer_size_bytes:  {result['sfx_bytes']}")
+    print(f"customer_sha256:      {sfx_hash}")
+    print(f"customer_checksum:    {sfx_sha_path}")
+    print(
+        f"component_profiles:   {result['component_profile_dir']} (build evidence only)"
+    )
+    print(f"package_profile_sha256: {result['component_profile_package_sha256']}")
+    print(
+        f"packaging_measurement: {result['packaging_measurement']} (CI build evidence)"
+    )
+    print(f"packaging_measurement_sha256: {result['packaging_measurement_sha256']}")
+    if support_zip:
+        print(f"support ZIP (optional, not for end users): {result['support_zip']}")
+        print(f"support_size_bytes:   {result['support_bytes']}")
+        print(f"support_sha256:       {result['support_sha256']}")
+
+    if "fixture_authenticated_assets_dir" in result:
+        print(
+            f"fixture_authenticated_assets: {result['fixture_authenticated_assets_dir']} "
+            "(disposable key; not for promotion)"
+        )
+    print("=======================================")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -529,7 +618,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="generated NOTICES.txt (default: target/kindle-notices/NOTICES.txt)",
     )
     p.add_argument("--dropbear-dir", type=Path, default=None)
-    p.add_argument("--out-root", type=Path, default=None)
+    p.add_argument(
+        "--out-root",
+        type=Path,
+        default=None,
+        help=(
+            "package output directory (default: target/package/kindle); must not "
+            "exist or must be empty: existing package artifacts are never reused"
+        ),
+    )
+    p.add_argument(
+        "--check-out-root-only",
+        action="store_true",
+        help=(
+            "only validate the version and output directory, then exit; wrappers run "
+            "this before the ARM build so a reused destination is refused early"
+        ),
+    )
     p.add_argument("--pinned-file", type=Path, default=None)
     p.add_argument(
         "--no-support-zip", action="store_true", help="omit developer/support ZIP"
@@ -560,6 +665,16 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.repo_root.resolve()
     try:
         version = read_version(repo, args.version)
+        # abspath, not resolve(): a symlinked destination must be seen and refused.
+        out_root = (
+            Path(os.path.abspath(args.out_root))
+            if args.out_root
+            else repo / "target" / "package" / "kindle"
+        )
+        check_out_root(out_root)
+        if args.check_out_root_only:
+            print(f"out_root_ok: {out_root} (version {version})")
+            return 0
         release_bin_dir = (
             args.release_bin_dir.resolve()
             if args.release_bin_dir
@@ -583,11 +698,6 @@ def main(argv: list[str] | None = None) -> int:
             args.dropbear_dir.resolve()
             if args.dropbear_dir
             else repo / "target" / "dropbear-kindle"
-        )
-        out_root = (
-            args.out_root.resolve()
-            if args.out_root
-            else repo / "target" / "package" / "kindle"
         )
         pinned = (
             args.pinned_file.resolve()

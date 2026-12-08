@@ -32,6 +32,14 @@ if ($src -notmatch 'docker_build\.sh') {
 if ($src -notmatch 'Get-PinnedImage') {
   throw "package-release.ps1 must read digest-pinned images"
 }
+if ($src -notmatch '(?m)\[string\]\s*\$OutRoot') {
+  throw "package-release.ps1 must expose -OutRoot"
+}
+$pre = $src.IndexOf('--check-out-root-only')
+$dock = $src.IndexOf('docker_build_armv7hf.sh')
+if ($pre -lt 0 -or $dock -lt 0 -or $pre -gt $dock) {
+  throw "package-release.ps1 must check the output directory before the Docker build"
+}
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ignite-ps1-pkg-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -62,7 +70,11 @@ $ExtraBash
   @(
     "@echo off"
     "echo $Name %*>> `"$LogPath`""
-    if ($Name -eq "bash") {
+    if ($Name -eq "python" -or $Name -eq "py") {
+      "echo %*| findstr /C:`"--check-out-root-only`" >nul && exit /b %IGNITE_FAKE_PREFLIGHT_RC%"
+      "exit 0"
+    }
+    elseif ($Name -eq "bash") {
       "echo %*| findstr /C:`"docker_build.sh`" >nul && exit 0"
       "bash.exe %*"
     }
@@ -73,8 +85,14 @@ $ExtraBash
 }
 
 New-LogShim "docker" $dockerLog 'exit ${IGNITE_FAKE_DOCKER_RC:-0}'
-New-LogShim "python" $pythonLog "exit 0"
-New-LogShim "py" $pythonLog "exit 0"
+$pythonBody = @"
+case " `$* " in
+  *--check-out-root-only*) exit `${IGNITE_FAKE_PREFLIGHT_RC:-0} ;;
+esac
+exit 0
+"@
+New-LogShim "python" $pythonLog $pythonBody
+New-LogShim "py" $pythonLog $pythonBody
 New-LogShim "bash" $bashLog @"
 case " `$* " in
   *docker_build.sh*) exit 0 ;;
@@ -92,6 +110,7 @@ function Invoke-Wrapper {
   param([hashtable]$Named = @{})
   Reset-Logs
   $env:IGNITE_FAKE_DOCKER_RC = "0"
+  if (-not $env:IGNITE_FAKE_PREFLIGHT_RC) { $env:IGNITE_FAKE_PREFLIGHT_RC = "0" }
   $oldPath = $env:PATH
   $env:PATH = "$fakeBin$([IO.Path]::PathSeparator)$oldPath"
   try {
@@ -120,6 +139,33 @@ if (-not ($b -match "docker_build.sh")) {
 if (-not ($p -match "package_release.py")) {
   throw "package-release.ps1 must run package_release.py"
 }
+if (-not ($p -match "--check-out-root-only")) {
+  throw "package-release.ps1 must preflight the output directory"
+}
+
+# A refused output directory stops the wrapper before Docker, Dropbear or packaging.
+$env:IGNITE_FAKE_PREFLIGHT_RC = "1"
+$refused = $false
+try {
+  $null = Invoke-Wrapper -Named @{ OutRoot = (Join-Path $tmp "existing") }
+}
+catch {
+  $refused = $true
+  if ("$_" -notmatch "output directory refused") {
+    throw "expected an output-directory refusal, got: $_"
+  }
+}
+finally {
+  $env:IGNITE_FAKE_PREFLIGHT_RC = "0"
+}
+if (-not $refused) { throw "package-release.ps1 must stop when the output directory is refused" }
+if (Test-Path -LiteralPath $dockerLog) { throw "docker ran after the output directory was refused" }
+if (Test-Path -LiteralPath $bashLog) { throw "Dropbear build ran after the output directory was refused" }
+$p = Get-Content -LiteralPath $pythonLog -Raw
+if (@($p -split "`n" | Where-Object { $_ -match "package_release.py" }).Count -ne 1) {
+  throw "only the preflight may run after a refusal (log: $p)"
+}
+if (-not ($p -match "--out-root")) { throw "-OutRoot must reach the packager" }
 
 $rc = Invoke-Wrapper -Named @{ SkipBuild = $true }
 if ($rc -ne 0) { throw "package-release.ps1 -SkipBuild exited $rc" }

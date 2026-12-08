@@ -350,7 +350,8 @@ def _seed_mock_state(tmp: Path, *, include_older: bool = False) -> Path:
     (state / "artifacts.tsv").write_text(
         "ignite-kindle-release\tfalse\n"
         "ignite-server-linux-release\tfalse\n"
-        "ignite-source-release\tfalse\n",
+        "ignite-source-release\tfalse\n"
+        "ignite-kindle-packaging-measurements\tfalse\n",
         encoding="ascii",
     )
     return state
