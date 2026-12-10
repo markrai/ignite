@@ -12,6 +12,8 @@ mod stdio;
 pub mod app_ui;
 mod background_identity_tests;
 pub mod cadence;
+#[cfg(feature = "experimental_roku_cast")]
+pub mod cast;
 pub mod chrome;
 pub mod content;
 pub mod discovery;

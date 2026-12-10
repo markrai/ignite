@@ -1,8 +1,10 @@
 ' Ignite TV scene: shows what the receiver task publishes and returns remote keys to it.
 '
 ' LEFT, RIGHT, REWIND and FAST FORWARD go to the Kindle, which decides what they mean (reading
-' direction included) and answers with the new page. OK shows or hides the overlay. BACK leaves
-' the app normally. Nothing on the TV changes the document.
+' direction included) and answers with the new page. With a nav1 sender (FT.4D.2a) UP, DOWN, OK
+' and BACK go to the Kindle too, which navigates Ignite itself; the overlay then moves to the
+' OPTIONS (*) key, and HOME (always the Roku's) leaves the app. Otherwise OK shows or hides the
+' overlay and BACK leaves the app normally. Nothing on the TV changes the document.
 
 sub init()
     m.page = m.top.FindNode("page")
@@ -16,7 +18,7 @@ sub init()
     m.overlayHint = m.top.FindNode("overlayHint")
     m.keepAwake = m.top.FindNode("keepAwake")
     m.receiver = m.top.FindNode("receiver")
-    m.status = {state: "starting", name: "", address: "", id: "", code: "", sender: "", message: ""}
+    m.status = {state: "starting", name: "", address: "", id: "", code: "", sender: "", message: "", nav1: false}
     m.current = invalid
     m.pending = invalid
     m.shownSeq = 0
@@ -95,7 +97,13 @@ sub render()
     if m.current <> invalid
         m.overlayTitle.text = m.current.title
         m.overlayPage.text = "Page " + Str(m.current.page + 1).Trim() + " of " + Str(m.current.total).Trim()
-        if m.current.direction = "rtl"
+        if remoteNavigation()
+            if m.current.direction = "rtl"
+                m.overlayHint.text = "Right to left   LEFT next   RIGHT previous   BACK on Kindle   * hide   HOME exit"
+            else
+                m.overlayHint.text = "RIGHT next   LEFT previous   BACK on Kindle   * hide   HOME exit"
+            end if
+        else if m.current.direction = "rtl"
             m.overlayHint.text = "Right to left   LEFT next   RIGHT previous   OK hide   BACK exit"
         else
             m.overlayHint.text = "RIGHT next   LEFT previous   OK hide   BACK exit"
@@ -107,19 +115,45 @@ sub setKeepAwake(active as Boolean)
     if m.keepAwake.disableScreenSaver <> active then m.keepAwake.disableScreenSaver = active
 end sub
 
+' True while a nav1 sender is connected: UP, DOWN, OK and BACK belong to the Kindle.
+function remoteNavigation() as Boolean
+    return m.status.state = "active" and m.status.nav1 = true
+end function
+
+sub sendKey(key as String)
+    m.keySerial = m.keySerial + 1
+    m.receiver.keyPress = key + ":" + Str(m.keySerial).Trim() + ":" + Str(m.shownSeq).Trim()
+end sub
+
 function onKeyEvent(key as String, press as Boolean) as Boolean
-    if key = "back" then return false
-    if not press then return true
-    if key = "OK"
+    action = keyAction(key, press, remoteNavigation(), m.status.state = "active")
+    if action = "pass" then return false
+    if Left(action, 5) = "send:"
+        sendKey(Mid(action, 6))
+    else if action = "overlay"
         if m.current <> invalid then m.overlay.visible = not m.overlay.visible
-        return true
-    end if
-    if key = "left" or key = "right" or key = "rewind" or key = "fastforward"
-        if m.status.state = "active"
-            m.keySerial = m.keySerial + 1
-            m.receiver.keyPress = key + ":" + Str(m.keySerial).Trim() + ":" + Str(m.shownSeq).Trim()
-        end if
-        return true
     end if
     return true
+end function
+
+' What a remote key does: "pass" (Roku OS handles it), "consume", "overlay" or "send:<key>" (to
+' the Kindle). Pure, so tools/brightscript/scene_test.brs can check it off the device. Page keys
+' go to any active sender; with a nav1 sender UP, DOWN, OK and BACK go too and OPTIONS toggles the
+' overlay. Without one, BACK leaves the app as before and OK toggles the overlay. HOME never
+' reaches the channel.
+function keyAction(key as String, press as Boolean, nav as Boolean, active as Boolean) as String
+    if key = "back" and not nav then return "pass"
+    if not press then return "consume"
+    if key = "left" or key = "right" or key = "rewind" or key = "fastforward"
+        if active then return "send:" + key
+        return "consume"
+    end if
+    if nav
+        if key = "up" or key = "down" or key = "back" then return "send:" + key
+        if key = "OK" then return "send:ok"
+        if key = "options" then return "overlay"
+        return "consume"
+    end if
+    if key = "OK" then return "overlay"
+    return "consume"
 end function

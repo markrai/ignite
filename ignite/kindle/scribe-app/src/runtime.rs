@@ -408,6 +408,7 @@ impl KindleTransport {
         &mut self,
         action: SideButtonAction,
         update: &crate::software_update::SoftwareUpdateState,
+        experiments: prefs::Experiments,
         dialog: Option<&DialogSpec>,
     ) -> Result<(), String> {
         self.chrome_on_panel = false;
@@ -416,6 +417,7 @@ impl KindleTransport {
             &self.geometry,
             action,
             update,
+            experiments,
         )?;
         if let Some(spec) = dialog {
             render_dialog(self.fb.as_slice_mut(), &self.geometry, spec)?;
@@ -2476,6 +2478,9 @@ struct UiExec<'a> {
     overlay: &'a mut TouchOverlayDirty,
     cached_move_ids: &'a mut Option<HashSet<String>>,
     last_move_undo: &'a mut Option<MoveCommit>,
+    /// FT.4D.2b: experimental Ignite TV casting (application-scoped).
+    #[cfg(feature = "experimental_roku_cast")]
+    cast: &'a mut crate::cast::service::CastService,
 }
 
 /// One "Import all" run: the eligible sources still to import plus running totals.
@@ -3361,6 +3366,7 @@ fn present_ui(
             ctrl.transport_mut().render_preferences(
                 x.ui.side_button,
                 &x.ui.software_update,
+                x.ui.experiments,
                 dialog.as_ref(),
             )
         }
@@ -3970,6 +3976,22 @@ fn execute_ui_command(
                 x.ui.show_error("The side button setting couldn't be saved.");
             } else {
                 println!("side_button={:?}", update.action);
+            }
+            present_ui(x, ctrl, None)
+        }
+        #[cfg(feature = "experimental_roku_cast")]
+        UiCommand::SetExperiments(next) => {
+            // Turning the experiment on only allows casting; nothing connects until the user
+            // starts a session from CAST in the reader. Turning it off stops any discovery and
+            // session at once (bounded).
+            let (active, error) = prefs::apply_experiments(x.ui.experiments, x.prefs_path, next);
+            x.ui.experiments = active;
+            x.cast.set_experiments(active);
+            if let Some(e) = error {
+                eprintln!("preferences_save_failed detail={e}");
+                x.ui.show_error("The experiment setting couldn't be saved.");
+            } else {
+                println!("experiments roku_cast={}", active.roku_cast);
             }
             present_ui(x, ctrl, None)
         }
@@ -4793,6 +4815,10 @@ pub fn run_page_session(
     }
     let prefs_path = prefs::preferences_path(cfg.sync_dir.as_deref(), cfg.device_dir.as_deref());
     ui.side_button = prefs::load_side_button(&prefs_path);
+    #[cfg(feature = "experimental_roku_cast")]
+    {
+        ui.experiments = prefs::load_experiments(&prefs_path);
+    }
     if product_sync {
         ui.enable_sync();
     }
@@ -4871,6 +4897,14 @@ pub fn run_page_session(
     let mut paper_gate_generation: u64 = 0;
     let mut update_check: Option<UpdateCheckJob> = None;
     let mut download_job: Option<UpdateDownloadJob> = None;
+    // FT.4D.2b: experimental Ignite TV casting, application-scoped so a session outlives each
+    // book. Idle until the user opens CAST in the reader; nothing connects at launch. Pairing
+    // keys live beside preferences.json (replica-local, never in the library).
+    #[cfg(feature = "experimental_roku_cast")]
+    let mut cast_service = crate::cast::service::CastService::new(
+        prefs_path.parent().unwrap_or(Path::new(".")),
+        ui.experiments,
+    );
     let mut input_lag = crate::input_lag::InputLag::default();
     let mut last_stylus_us = 0u64;
     let mut sync_capture_max_us = 0u64;
@@ -4889,6 +4923,8 @@ pub fn run_page_session(
                 authority_source: reader_authority_source,
                 calibration: &cal,
                 stop: &stop,
+                #[cfg(feature = "experimental_roku_cast")]
+                cast: Some(&mut cast_service),
             },
         );
         let result = result.and_then(|authority| {
@@ -5071,6 +5107,8 @@ pub fn run_page_session(
                     overlay: &mut overlay,
                     cached_move_ids: &mut cached_move_ids,
                     last_move_undo: &mut last_move_undo,
+                    #[cfg(feature = "experimental_roku_cast")]
+                    cast: &mut cast_service,
                 }
             };
         }
@@ -5146,6 +5184,8 @@ pub fn run_page_session(
                                 authority_source: reader_authority_source,
                                 calibration: &cal,
                                 stop: &stop,
+                                #[cfg(feature = "experimental_roku_cast")]
+                                cast: Some(&mut cast_service),
                             },
                         );
                         let result = result.and_then(|authority| {
@@ -6455,6 +6495,9 @@ pub fn run_page_session(
             }
         }
     };
+    // Exit: end any casting session (bounded); the receiver clears the page when it closes.
+    #[cfg(feature = "experimental_roku_cast")]
+    cast_service.shutdown();
 
     let session_duration = session_start.elapsed();
     let final_active = ctrl.session.page_id().to_string();

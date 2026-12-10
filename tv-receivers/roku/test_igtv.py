@@ -17,6 +17,7 @@ import zlib
 from pathlib import Path
 
 import igtv
+import reference_receiver
 import synthetic_sender
 
 R = bytes(range(0, 16)).hex()
@@ -296,6 +297,114 @@ class SessionTests(unittest.TestCase):
             synthetic_sender.run(session, pages, out=log.append, stop=stop)
         except (OSError, igtv.ProtocolError) as error:
             log.append(str(error))
+
+
+class NavigationCapabilityTests(unittest.TestCase):
+    """FT.4D.2a: `nav1` is negotiated; neither side assumes it."""
+
+    def setUp(self):
+        self.store = Store()
+        self.addCleanup(self.store.directory.cleanup)
+
+    def test_caps_field_is_optional_and_validated(self):
+        self.assertEqual(igtv.caps_field({}), [])
+        self.assertEqual(igtv.caps_field({"caps": ["nav1", "later"]}), ["nav1", "later"])
+        for bad in ("nav1", [1], [""], ["x" * 17], ["é"], ["a"] * 9):
+            with self.assertRaises(igtv.ProtocolError):
+                igtv.caps_field({"caps": bad})
+        self.assertEqual(igtv.keys_for(False), igtv.KEYS)
+        self.assertEqual(igtv.keys_for(True), igtv.KEYS + ("up", "down", "ok", "back"))
+
+    def run_reference(self, *, offer, keys, sender_caps):
+        """One session against reference_receiver.serve; returns (sender session, receiver log)."""
+        log = []
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        def serve():
+            sock, _ = listener.accept()
+            with sock:
+                sock.settimeout(5)
+                original = reference_receiver.say
+                reference_receiver.say = log.append
+                try:
+                    reference_receiver.serve(sock, "123456", offer, keys)
+                except (OSError, igtv.ProtocolError, ConnectionError) as error:
+                    log.append(f"ended {error}")
+                finally:
+                    reference_receiver.say = original
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(listener.close)
+        session = igtv.connect("127.0.0.1", self.store.store, "Test Kindle", lambda name: "123456",
+                               port=port, caps=sender_caps)
+        self.addCleanup(session.sock.close)
+        return session, log, thread
+
+    def exchange(self, session, count):
+        session.send(igtv.PAGE, {"kind": "demo", "title": "t", "page": 0, "total": 1, "direction": "ltr",
+                                 "format": "png", "width": 1, "height": 1},
+                     igtv.png_gray(1, 1, [b"\x00"]))
+        received = []
+        session.sock.settimeout(2)
+        try:
+            while len(received) < count:
+                kind, header, _ = session.receive()
+                if kind == igtv.KEY:
+                    received.append(header["key"])
+        except socket.timeout:
+            pass
+        return received
+
+    def test_both_sides_must_name_nav1(self):
+        keys = ["left", "up", "ok", "back", "fastforward"]
+        for offer, sender_caps, expect_nav1 in [
+            (True, (igtv.CAP_NAV1,), True),
+            (True, (), False),
+            (False, (igtv.CAP_NAV1,), False),
+        ]:
+            with self.subTest(offer=offer, sender_caps=sender_caps):
+                session, log, thread = self.run_reference(offer=offer, keys=keys, sender_caps=sender_caps)
+                self.assertEqual(session.nav1, expect_nav1)
+                expected = keys if expect_nav1 else ["left", "fastforward"]
+                self.assertEqual(self.exchange(session, len(expected)), expected)
+                session.send(igtv.BYE, {"reason": "done"})
+                thread.join(5)
+                withheld = [line.split()[1] for line in log if line.startswith("withheld")]
+                self.assertEqual(withheld, [] if expect_nav1 else ["up", "ok", "back"])
+                self.assertIn("bye", log)
+
+    def test_roku_receiver_offers_and_gates_nav1(self):
+        """Static wiring checks of the BrightScript: it offers nav1 and routes caps and keys through
+        the pure functions that tools/brightscript/check_brightscript.py runs in an interpreter."""
+        here = Path(__file__).resolve().parent
+        task = (here / "components" / "ReceiverTask.brs").read_text()
+        scene = (here / "components" / "IgniteTvScene.brs").read_text()
+        self.assertIn('caps: ["nav1"]', task)
+        self.assertIn('nav1 = namesNav1(header.Lookup("caps"))', task)
+        self.assertIn("conn.nav1 = nav1", task)
+        self.assertIn('return nav1 and (key = "up" or key = "down" or key = "ok" or key = "back")', task)
+        self.assertIn("if not forwardableKey(key, conn.nav1) then return", task)
+        self.assertIn('if key = "back" and not nav then return "pass"', scene)
+        self.assertIn('action = keyAction(key, press, remoteNavigation(), m.status.state = "active")', scene)
+        self.assertIn('if action = "pass" then return false', scene)
+        self.assertIn('return m.status.state = "active" and m.status.nav1 = true', scene)
+        self.assertNotIn('"home"', scene.lower().replace("home is never seen here", ""))
+
+    def test_synthetic_sender_accepts_nav1_keys_only_when_negotiated(self):
+        session, log, thread = self.run_reference(offer=True, keys=["ok", "right"],
+                                                  sender_caps=(igtv.CAP_NAV1,))
+        out = []
+        pages = synthetic_sender.Pages(3, "ltr")
+        stop_after = lambda: len([line for line in out if not line.startswith("shown")]) >= 2
+        synthetic_sender.run(session, pages, out=out.append, stop=stop_after)
+        self.assertIn("ok: no action for synthetic pages", out)
+        self.assertIn("right: page 2/3", out)
+        session.send(igtv.BYE, {"reason": "done"})
+        thread.join(5)
 
 
 if __name__ == "__main__":

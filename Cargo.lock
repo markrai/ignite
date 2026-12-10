@@ -1077,6 +1077,7 @@ dependencies = [
  "control-protocol",
  "ctrlc",
  "ed25519-dalek",
+ "flate2",
  "fontdue",
  "kindle-platform",
  "libc",

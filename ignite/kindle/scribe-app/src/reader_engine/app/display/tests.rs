@@ -1155,3 +1155,239 @@ fn links_of_the_displayed_page_are_offered_where_the_page_is_drawn() {
     screen.leave().unwrap();
     close(&mut screen);
 }
+
+/// FT.4D.2b: a Roku key and a Kindle tap reach the same reader target, turn the same page
+/// through the same `ReaderScreen` (and so save the same position) for EPUB, PDF and CBZ, and
+/// right-to-left (manga) books mirror LEFT/RIGHT while REWIND/FAST FORWARD keep reading order.
+/// The presented page encodes for the TV through the existing publication path.
+#[cfg(feature = "experimental_roku_cast")]
+#[test]
+fn remote_keys_and_local_taps_share_one_navigation_path_in_every_format() {
+    use crate::cast::image::{encode_page, Gray};
+    use crate::cast::protocol::MAX_BODY;
+    use crate::cast::remote::{action_for, resolve, Direction, Navigation, RemoteKey, Surface};
+    use crate::reader_engine::app::preferences::ReadingPreferences;
+    use crate::reader_engine::app::reader_ui::{
+        ReaderUi, ReadingStatus, Target, UiEvent, ViewStatus,
+    };
+    use crate::reader_engine::fixed::ReadingDirection;
+    use crate::reader_engine::tests::pdf_from;
+    use crate::ui_gfx::UiPoint;
+
+    let mut paragraphs = String::new();
+    for index in 0..60 {
+        paragraphs.push_str(&format!(
+            "<p>Passage {index}: a quiet valley with streams.</p>"
+        ));
+    }
+    let html = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body>{paragraphs}</body></html>"#
+    );
+    let epub = stored_zip(&[
+        ("mimetype", b"application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        ),
+        (
+            "c.opf",
+            br#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">cast</dc:identifier><dc:title>Cast</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+        ),
+        ("c.xhtml", html.as_bytes()),
+    ]);
+    let page = |n: usize| {
+        let content = format!("0 g {} 10 20 20 re f", 10 + n * 30);
+        [
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 160] /Contents {} 0 R >>",
+                6 + n
+            ),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ]
+    };
+    let [p0, c0] = page(0);
+    let [p1, c1] = page(1);
+    let [p2, c2] = page(2);
+    let pdf = pdf_from(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+        p0,
+        p1,
+        p2,
+        c0,
+        c1,
+        c2,
+    ]);
+    let cbz = stored_zip(&[
+        ("001.pgm", b"P5\n2 2\n255\n\x00\xff\x80\x40"),
+        ("002.pgm", b"P5\n2 2\n255\n\xff\xff\xff\xff"),
+        ("003.pgm", b"P5\n2 2\n255\n\x00\x00\x00\x00"),
+    ]);
+    let files = TempDocumentDir::new("reader-cast-nav");
+    let root = files.0.join("reader");
+    fs::create_dir_all(root.join("books")).unwrap();
+    let books = [
+        ("book.epub", epub, ReadingDirection::LeftToRight, false),
+        ("book.pdf", pdf, ReadingDirection::LeftToRight, true),
+        ("book.cbz", cbz, ReadingDirection::LeftToRight, true),
+        // Distinct bytes: positions are keyed by content identity, not by file name.
+        (
+            "manga.cbz",
+            stored_zip(&[
+                ("a.pgm", b"P5\n2 2\n255\n\x10\x20\x30\x40"),
+                ("b.pgm", b"P5\n2 2\n255\n\x50\x60\x70\x80"),
+                ("c.pgm", b"P5\n2 2\n255\n\x90\xa0\xb0\xc0"),
+            ]),
+            ReadingDirection::RightToLeft,
+            true,
+        ),
+    ];
+    for (name, bytes, _, _) in &books {
+        fs::write(root.join("books").join(name), bytes).unwrap();
+    }
+    // Identities (and so reading records) settle once the files' stamps are old enough.
+    std::thread::sleep(Duration::from_millis(3_200));
+
+    let geo = geometry();
+    for (name, _, direction, fixed) in books {
+        let paths = ReaderPaths::new(&root, &[]).unwrap();
+        let mut mode = ReaderMode::start(paths, SavePolicy::default()).unwrap();
+        let view = Viewport::new(&geo).unwrap();
+        let (width, height) = view.render_box();
+        let layout = PageLayout {
+            width: width as f32,
+            height: height as f32,
+            em: 12.0,
+            style: crate::reader_engine::typography::TextStyle::BOOK,
+        };
+        mode.enter(Path::new(name), layout).unwrap();
+        let mut screen = ReaderScreen::new(mode, view);
+        if fixed {
+            // As the reader loop does for fixed layouts: the frame is set before the first page.
+            screen.reframe(
+                view,
+                Frame {
+                    direction,
+                    ..screen.frame()
+                },
+            );
+        }
+        let mut published = Vec::new();
+        let mut present = |screen: &mut ReaderScreen| -> (u32, u32) {
+            let mut shown = None;
+            spin(|| {
+                screen
+                    .tick_with(Duration::ZERO, |pixels, info| {
+                        // What publish_page hands the TV: the rendered page, encoded on the worker.
+                        let stride = pixels.pixels.len() / pixels.height as usize;
+                        let gray = Gray {
+                            width: pixels.width,
+                            height: pixels.height,
+                            stride,
+                            pixels: &pixels.pixels,
+                        };
+                        let (_, _, png) = encode_page(&gray, 1920, 1080, MAX_BODY).unwrap();
+                        assert!(png.starts_with(b"\x89PNG"));
+                        published.push(pixels.page);
+                        shown = Some((pixels.page, info.total));
+                        Presentation::Presented
+                    })
+                    .unwrap();
+                shown.is_some()
+            });
+            shown.unwrap()
+        };
+        let (first, total) = present(&mut screen);
+        assert_eq!(first, 0, "{name}");
+        assert!(total >= 3, "{name}: {total} pages");
+
+        let rtl = direction.is_rtl();
+        let remote_direction = if rtl {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        };
+        let surface = Surface::Reader {
+            direction: remote_direction,
+            controls_open: false,
+        };
+        let mut ui = ReaderUi::new(geo, ReadingPreferences::default());
+        let status = |page: u32| ReadingStatus {
+            page,
+            total,
+            title: name,
+            contents: &[],
+            return_to: None,
+            view: fixed.then_some(ViewStatus {
+                frame: Frame {
+                    direction,
+                    ..Frame::FIT
+                },
+                invert: None,
+            }),
+            links: &[],
+        };
+        let remote = |key| match resolve(action_for(key, remote_direction), surface) {
+            Ok(Navigation::Reader(target)) => target,
+            other => panic!("{name}: {key:?} -> {other:?}"),
+        };
+        let right_edge = UiPoint::new(geo.xres - 2, geo.yres / 2);
+        let left_edge = UiPoint::new(1, geo.yres / 2);
+        // The same physical side means the same thing on the Kindle and on the remote.
+        assert_eq!(
+            ui.hit(right_edge, &status(0)),
+            Some(remote(RemoteKey::Right)),
+            "{name}"
+        );
+        assert_eq!(
+            ui.hit(left_edge, &status(0)),
+            Some(remote(RemoteKey::Left)),
+            "{name}"
+        );
+        let forward = if rtl {
+            RemoteKey::Left
+        } else {
+            RemoteKey::Right
+        };
+        assert_eq!(remote(forward), Target::TurnNext, "{name}");
+        assert_eq!(remote(RemoteKey::FastForward), Target::TurnNext, "{name}");
+        assert_eq!(remote(RemoteKey::Rewind), Target::TurnPrevious, "{name}");
+
+        let back_point = if rtl { right_edge } else { left_edge };
+        let back = ui.hit(back_point, &status(1)).unwrap();
+        let mut turn = |screen: &mut ReaderScreen, target: Target, page: u32| {
+            let UiEvent::Turn(action) = ui.activate(target, UiPoint::new(0, 0), &status(page))
+            else {
+                panic!("{name}: {target:?} is not a turn");
+            };
+            screen.action(action).unwrap();
+        };
+        // Remote forward, then a local tap back, then remote forward twice: one shared state.
+        turn(&mut screen, remote(forward), 0);
+        assert_eq!(present(&mut screen).0, 1, "{name}: remote turn");
+        turn(&mut screen, back, 1);
+        assert_eq!(present(&mut screen).0, 0, "{name}: local turn");
+        turn(&mut screen, remote(RemoteKey::FastForward), 0);
+        assert_eq!(present(&mut screen).0, 1, "{name}");
+        turn(&mut screen, remote(RemoteKey::FastForward), 1);
+        assert_eq!(present(&mut screen).0, 2, "{name}");
+        assert_eq!(
+            published,
+            [0, 1, 0, 1, 2],
+            "{name}: every presented page went out"
+        );
+
+        screen.leave().unwrap();
+        close(&mut screen);
+        let record = screen.reading_record().expect("record after a clean close");
+        assert_eq!(
+            record.progress,
+            Some((2, total)),
+            "{name}: the position the remote set"
+        );
+        screen.shutdown().unwrap();
+    }
+}

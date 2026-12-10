@@ -8,7 +8,9 @@
 #   3. MuPDF is in the production dependency graph, and stays out of builds without the
 #      `reader` feature (developer and host builds, which do not need the C toolchain);
 #   4. packaging stages only scribe-app and scribe-lifecycle, and no diagnostic, harness or QA
-#      component reaches the payload or the installer.
+#      component reaches the payload or the installer;
+#   5. the experimental Ignite TV casting feature (FT.4D.2a, `experimental_roku_cast`) is off by
+#      default and never enabled by the official build, CI release jobs or packaging.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -74,5 +76,25 @@ for file in deployment/kindle/package_release.py scripts/kindle/package-release.
     fail "$file references a diagnostic, harness or QA component"
   fi
 done
+
+# 5) Experimental casting stays out of production builds.
+if grep -nE '^default\s*=.*experimental_roku_cast' "$manifest"; then
+  fail "scribe-app enables experimental_roku_cast by default"
+fi
+grep -qE '^experimental_roku_cast = \["dep:flate2"\]$' "$manifest" \
+  || fail "$manifest must declare experimental_roku_cast as an opt-in feature"
+# CI may test the feature (ci.yml), but nothing that builds or publishes a release may enable it.
+for file in "$build" .github/workflows/release-promote.yml \
+  deployment/kindle/package_release.py scripts/kindle/package-release.sh \
+  scripts/kindle/package-release.ps1; do
+  if grep -vE '^\s*#' "$file" | grep -n 'experimental_roku_cast'; then
+    fail "$file enables the experimental casting feature"
+  fi
+done
+production_symbols="$(cargo tree -p scribe-app --locked -e features --prefix none \
+  --target armv7-unknown-linux-gnueabihf --features restore_from_server,reader)"
+if grep -q 'experimental_roku_cast' <<<"$production_symbols"; then
+  fail "the production feature graph includes experimental_roku_cast"
+fi
 
 echo "reader production: ok"

@@ -1,4 +1,5 @@
-"""Reference implementation of the Ignite TV protocol, version 1 (see PROTOCOL.md).
+"""Reference implementation of the Ignite TV protocol, version 1, with the `nav1` capability
+(see PROTOCOL.md).
 
 Standard library only. Used by the synthetic sender and the tests, and the model for the Kindle
 sender. Nothing here starts network activity on import.
@@ -42,6 +43,10 @@ NAMES = {
     ERROR: "ERROR",
 }
 KEYS = ("left", "right", "rewind", "fastforward")
+# FT.4D.2a: forwarded only when both sides name the `nav1` capability.
+CAP_NAV1 = "nav1"
+NAV1_KEYS = ("up", "down", "ok", "back")
+MAX_CAPS = 8
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 PRIVATE = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
@@ -179,6 +184,22 @@ class Sequence:
         return seq
 
 
+def caps_field(header):
+    """A peer's capabilities: absent is the IGTV/1 baseline, malformed ends the connection."""
+    caps = header.get("caps")
+    if caps is None:
+        return []
+    if (not isinstance(caps, list) or len(caps) > MAX_CAPS
+            or not all(isinstance(c, str) and 0 < len(c) <= 16 and c.isascii() for c in caps)):
+        raise ProtocolError("bad caps")
+    return caps
+
+
+def keys_for(nav1):
+    """The keys a receiver may forward in a session."""
+    return KEYS + NAV1_KEYS if nav1 else KEYS
+
+
 def step_for(key, direction):
     """+1 (forward) or -1 (backward) in reading order for a navigation key."""
     if key == "fastforward":
@@ -258,7 +279,8 @@ class PairingStore:
 class Session:
     """A sender's authenticated session with one receiver."""
 
-    def __init__(self, sock, hello, key, session_id, receiver):
+    def __init__(self, sock, hello, key, session_id, receiver, nav1=False):
+        self.nav1 = nav1
         self.sock = sock
         self.hello = hello
         self.key = key
@@ -294,11 +316,16 @@ def read_hello(sock):
     formats = header.get("formats")
     if not isinstance(formats, list) or "png" not in formats:
         raise ProtocolError("receiver offers no supported format")
+    hello["caps"] = caps_field(header)
     return hello
 
 
-def connect(address, store, name, ask_code, *, port=PORT, timeout=HANDSHAKE_TIMEOUT):
-    """Connects, authenticates (pairing with `ask_code()` when needed) and returns a Session."""
+def connect(address, store, name, ask_code, *, port=PORT, timeout=HANDSHAKE_TIMEOUT, caps=()):
+    """Connects, authenticates (pairing with `ask_code()` when needed) and returns a Session.
+
+    `caps` names the sender's capabilities; `Session.nav1` is true when both sides name `nav1`.
+    """
+    extra = {"caps": list(caps)} if caps else {}
     sock = socket.create_connection((address, port), timeout=timeout)
     try:
         sock.settimeout(timeout)
@@ -313,14 +340,14 @@ def connect(address, store, name, ask_code, *, port=PORT, timeout=HANDSHAKE_TIME
         if paired:
             key = bytes.fromhex(paired["key"])
             sock.sendall(encode(AUTH, {"sender": sender, "name": name, "nonce": nonce,
-                                       "mac": auth_mac(key, ctx)}))
+                                       "mac": auth_mac(key, ctx), **extra}))
             kind, header, _ = read_frame(sock)
             if kind == ERROR and header.get("code") == "unpaired":
                 key = None
             elif kind != WELCOME:
                 raise ProtocolError("authentication refused: " + str(header.get("code")))
         if key is None:
-            sock.sendall(encode(PAIR, {"sender": sender, "name": name, "nonce": nonce}))
+            sock.sendall(encode(PAIR, {"sender": sender, "name": name, "nonce": nonce, **extra}))
             sock.settimeout(PAIRING_TIMEOUT)
             code = ask_code(hello["name"])
             if not valid_code(code):
@@ -337,7 +364,8 @@ def connect(address, store, name, ask_code, *, port=PORT, timeout=HANDSHAKE_TIME
         pairings[receiver] = {"key": key.hex(), "name": hello["name"]}
         store.save(sender, pairings)
         sock.settimeout(SILENCE_LIMIT)
-        return Session(sock, hello, key, session_id, receiver)
+        nav1 = CAP_NAV1 in caps and CAP_NAV1 in hello["caps"]
+        return Session(sock, hello, key, session_id, receiver, nav1)
     except BaseException:
         sock.close()
         raise

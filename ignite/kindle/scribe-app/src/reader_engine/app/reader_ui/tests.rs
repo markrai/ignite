@@ -658,3 +658,74 @@ fn a_tap_on_a_link_follows_it_and_other_taps_still_turn_pages() {
     );
     assert_ne!(ui.hit(p(200, 430), &s), Some(Target::Link(12)));
 }
+
+/// FT.4D.2b: CAST appears only when offered, opens the cast panel, and the panel covers the page
+/// until it closes itself.
+#[cfg(feature = "experimental_roku_cast")]
+#[test]
+fn cast_is_offered_only_when_enabled_and_its_panel_covers_the_page() {
+    use crate::cast::panel::{CastHit, CastRequest};
+    use crate::cast::service::{CastView, Phase};
+    let toc = contents();
+    let s = status(6, &toc, None);
+    let mut ui = ui();
+    ui.activate(Target::ShowControls, p(930, 1200), &s);
+    let ret = Band {
+        view: false,
+        ret: false,
+    };
+    let row = ui.metrics.bottom_row(ret, 2);
+    let margin = ui.metrics.margin;
+    let slot = |ui: &ReaderUi, i, n| center(ui.metrics.slot(row, i, n));
+    let hits: Vec<_> = (0..4)
+        .map(|i| ui.hit(slot(&ui, i, 4), &s).unwrap())
+        .collect();
+    assert!(
+        !hits.contains(&Target::Cast),
+        "hidden while the experiment is off"
+    );
+
+    assert!(ui.set_cast(Some(false)), "open controls repaint");
+    assert!(!ui.set_cast(Some(false)));
+    let hits: Vec<_> = (0..5)
+        .map(|i| ui.hit(slot(&ui, i, 5), &s).unwrap())
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            Target::PreviousChapter,
+            Target::Contents,
+            Target::GoTo,
+            Target::Cast,
+            Target::NextChapter
+        ]
+    );
+    assert_eq!(ui.activate(Target::Cast, p(0, 0), &s), UiEvent::OpenCast);
+    let view = CastView {
+        phase: Phase::Idle,
+        discovering: false,
+        rows: Vec::new(),
+        note: None,
+    };
+    ui.open_cast(view.clone());
+    assert!(ui.cast_open() && ui.covers_page());
+    assert!(!ui.sync_cast(view.clone()));
+    let close = ui.hit(p(margin + 10, margin + 10), &s);
+    assert_eq!(close, Some(Target::CastPanel(CastHit::Close)));
+    assert_eq!(
+        ui.activate(close.unwrap(), p(0, 0), &s),
+        UiEvent::Cast(CastRequest::Close)
+    );
+    assert!(!ui.is_open(), "closing the panel returns to the page");
+
+    ui.open_cast(view);
+    assert!(!ui.set_cast(None));
+    assert!(!ui.is_open(), "turning the experiment off closes the panel");
+    ui.open_cast(CastView {
+        phase: Phase::Idle,
+        discovering: false,
+        rows: Vec::new(),
+        note: None,
+    });
+    assert!(!ui.is_open(), "never opens while hidden");
+}

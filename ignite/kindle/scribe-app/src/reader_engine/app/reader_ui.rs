@@ -13,6 +13,9 @@
 //!
 //! With right-to-left reading (manga) the page-turn zones, swipes and the scrubber are mirrored.
 //!
+//! In builds with the experimental Ignite TV feature, and only while the user has it enabled, the
+//! bottom button row also offers CAST, which opens the cast panel (`crate::cast::panel`).
+//!
 //! Tapping the page outside the controls closes them. Everything here is pure state, hit testing
 //! and painting; the reader loop owns the framebuffer, display authority and refreshes.
 
@@ -279,6 +282,11 @@ pub enum Target {
     Setting(SettingsAction),
     /// Fixed-layout view row.
     View(ViewAction),
+    /// CAST in the controls, and the cast panel's own targets (FT.4D.2b).
+    #[cfg(feature = "experimental_roku_cast")]
+    Cast,
+    #[cfg(feature = "experimental_roku_cast")]
+    CastPanel(crate::cast::panel::CastHit),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,13 +306,25 @@ pub enum UiEvent {
     Apply(ReadingPreferences),
     /// Change the fixed-layout view (the controls stay open).
     View(ViewStatus),
+    /// CAST was tapped: the loop opens the cast panel with the service's view.
+    #[cfg(feature = "experimental_roku_cast")]
+    OpenCast,
+    /// The cast panel asks the casting service for something (it closed itself on `Close`).
+    #[cfg(feature = "experimental_roku_cast")]
+    Cast(crate::cast::panel::CastRequest),
 }
 
 enum Panel {
     Controls,
     Settings(SettingsPanel),
-    Contents { first: usize },
-    GoTo { digits: String },
+    Contents {
+        first: usize,
+    },
+    GoTo {
+        digits: String,
+    },
+    #[cfg(feature = "experimental_roku_cast")]
+    Cast(Box<crate::cast::panel::CastPanel>),
 }
 
 /// Largest page number the go-to keypad accepts, in digits.
@@ -368,6 +388,7 @@ impl Metrics {
         )
     }
 
+    #[cfg(test)]
     fn quarter(&self, row: Rect, index: u32) -> Rect {
         self.slot(row, index, 4)
     }
@@ -481,6 +502,10 @@ pub struct ReaderUi {
     panel: Option<Panel>,
     /// The full (library-wide, unfiltered) preferences the settings panel starts from.
     preferences: ReadingPreferences,
+    /// CAST in the controls: `None` hides it (the experiment is off), otherwise whether a
+    /// session is running.
+    #[cfg(feature = "experimental_roku_cast")]
+    cast: Option<bool>,
 }
 
 impl ReaderUi {
@@ -490,7 +515,70 @@ impl ReaderUi {
             geo,
             panel: None,
             preferences,
+            #[cfg(feature = "experimental_roku_cast")]
+            cast: None,
         }
+    }
+
+    /// Shows CAST in the controls (`Some(casting)`) or hides it (`None`). Returns true when the
+    /// open controls must be repainted. Hiding it also closes an open cast panel.
+    #[cfg(feature = "experimental_roku_cast")]
+    pub fn set_cast(&mut self, cast: Option<bool>) -> bool {
+        if self.cast == cast {
+            return false;
+        }
+        self.cast = cast;
+        if cast.is_none() && self.cast_open() {
+            self.panel = None;
+        }
+        matches!(self.panel, Some(Panel::Controls))
+    }
+
+    #[cfg(feature = "experimental_roku_cast")]
+    pub fn cast_open(&self) -> bool {
+        matches!(self.panel, Some(Panel::Cast(_)))
+    }
+
+    /// Opens the cast panel (replacing the controls).
+    #[cfg(feature = "experimental_roku_cast")]
+    pub fn open_cast(&mut self, view: crate::cast::service::CastView) {
+        if self.cast.is_some() {
+            self.panel = Some(Panel::Cast(Box::new(crate::cast::panel::CastPanel::new(
+                &self.geo, view,
+            ))));
+        }
+    }
+
+    /// Gives an open cast panel the service's latest view; true when it must be repainted.
+    #[cfg(feature = "experimental_roku_cast")]
+    pub fn sync_cast(&mut self, view: crate::cast::service::CastView) -> bool {
+        match self.panel.as_mut() {
+            Some(Panel::Cast(panel)) => panel.sync(view),
+            _ => false,
+        }
+    }
+
+    /// The bottom button row: chapter navigation, CONTENTS, GO TO and, when offered, CAST.
+    fn button_row(&self, status: &ReadingStatus<'_>) -> Vec<(Target, &'static str, bool)> {
+        let mut row = vec![
+            (
+                Target::PreviousChapter,
+                "< CHAPTER",
+                status.previous_chapter().is_some(),
+            ),
+            (Target::Contents, "CONTENTS", !status.contents.is_empty()),
+            (Target::GoTo, "GO TO", true),
+        ];
+        #[cfg(feature = "experimental_roku_cast")]
+        if let Some(casting) = self.cast {
+            row.push((Target::Cast, if casting { "CASTING" } else { "CAST" }, true));
+        }
+        row.push((
+            Target::NextChapter,
+            "CHAPTER >",
+            status.next_chapter().is_some(),
+        ));
+        row
     }
 
     pub fn is_open(&self) -> bool {
@@ -500,10 +588,12 @@ impl ReaderUi {
     /// True while a full-screen panel (settings, contents, go-to) hides the page. The controls
     /// bands leave the page visible.
     pub fn covers_page(&self) -> bool {
-        matches!(
-            self.panel,
-            Some(Panel::Settings(_) | Panel::Contents { .. } | Panel::GoTo { .. })
-        )
+        match self.panel {
+            Some(Panel::Settings(_) | Panel::Contents { .. } | Panel::GoTo { .. }) => true,
+            #[cfg(feature = "experimental_roku_cast")]
+            Some(Panel::Cast(_)) => true,
+            _ => false,
+        }
     }
 
     /// Drops any open controls without an event (display authority was lost).
@@ -548,13 +638,17 @@ impl ReaderUi {
                     (m.third(0), Target::Books),
                     (m.third(2), Target::Settings),
                     (m.bottom_row(ret, 1), Target::Scrub),
-                    (m.quarter(m.bottom_row(ret, 2), 0), Target::PreviousChapter),
-                    (m.quarter(m.bottom_row(ret, 2), 1), Target::Contents),
-                    (m.quarter(m.bottom_row(ret, 2), 2), Target::GoTo),
-                    (m.quarter(m.bottom_row(ret, 2), 3), Target::NextChapter),
                 ];
                 if let Some((_, target)) = candidates.iter().find(|(r, _)| r.contains(p.x, p.y)) {
                     return Some(*target);
+                }
+                let buttons = self.button_row(status);
+                let count = buttons.len() as u32;
+                let row = m.bottom_row(ret, 2);
+                if let Some(index) =
+                    (0..count).find(|index| m.slot(row, *index, count).contains(p.x, p.y))
+                {
+                    return Some(buttons[index as usize].0);
                 }
                 if let Some(view) = status.view {
                     let row = m.bottom_row(ret, Band::VIEW_ROW);
@@ -591,6 +685,8 @@ impl ReaderUi {
                     .filter(|index| *index < status.contents.len())
                     .map(Target::Entry)
             }
+            #[cfg(feature = "experimental_roku_cast")]
+            Some(Panel::Cast(panel)) => panel.hit(p).map(Target::CastPanel),
             Some(Panel::GoTo { .. }) => {
                 if m.third(0).contains(p.x, p.y) {
                     return Some(Target::GoCancel);
@@ -708,6 +804,26 @@ impl ReaderUi {
                 Some(view) => UiEvent::View(view),
                 None => UiEvent::None,
             },
+            #[cfg(feature = "experimental_roku_cast")]
+            Target::Cast if self.cast.is_some() => UiEvent::OpenCast,
+            #[cfg(feature = "experimental_roku_cast")]
+            Target::Cast => UiEvent::None,
+            #[cfg(feature = "experimental_roku_cast")]
+            Target::CastPanel(hit) => {
+                use crate::cast::panel::{CastRequest, Outcome};
+                let Some(Panel::Cast(panel)) = self.panel.as_mut() else {
+                    return UiEvent::None;
+                };
+                match panel.activate(hit) {
+                    Outcome::None => UiEvent::None,
+                    Outcome::Repaint => UiEvent::Repaint,
+                    Outcome::Request(CastRequest::Close) => {
+                        self.panel = None;
+                        UiEvent::Cast(CastRequest::Close)
+                    }
+                    Outcome::Request(request) => UiEvent::Cast(request),
+                }
+            }
             Target::Setting(action) => {
                 let Some(Panel::Settings(panel)) = self.panel.as_mut() else {
                     return UiEvent::None;
@@ -825,6 +941,8 @@ impl ReaderUi {
                 self.paint_goto(canvas, status, digits);
                 Ok(vec![full])
             }
+            #[cfg(feature = "experimental_roku_cast")]
+            Some(Panel::Cast(panel)) => Ok(panel.paint(canvas)),
         }
     }
 
@@ -935,18 +1053,12 @@ impl ReaderUi {
             .min(scrub.right() - knob);
         canvas.fill(Rect::new(kx, mid - knob / 2, knob, knob), BLACK);
 
-        let buttons = m.bottom_row(ret, 2);
-        let previous = status.previous_chapter().is_some();
-        let next = status.next_chapter().is_some();
-        self.button(canvas, m.quarter(buttons, 0), "< CHAPTER", previous);
-        self.button(
-            canvas,
-            m.quarter(buttons, 1),
-            "CONTENTS",
-            !status.contents.is_empty(),
-        );
-        self.button(canvas, m.quarter(buttons, 2), "GO TO", true);
-        self.button(canvas, m.quarter(buttons, 3), "CHAPTER >", next);
+        let row = m.bottom_row(ret, 2);
+        let buttons = self.button_row(status);
+        let count = buttons.len() as u32;
+        for (index, (_, label, enabled)) in buttons.iter().enumerate() {
+            self.button(canvas, m.slot(row, index as u32, count), label, *enabled);
+        }
         if let Some(view) = status.view {
             let row = m.bottom_row(ret, Band::VIEW_ROW);
             let actions = view.actions();

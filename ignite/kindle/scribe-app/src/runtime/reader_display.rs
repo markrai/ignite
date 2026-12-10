@@ -109,6 +109,11 @@ pub(super) struct Devices<'a> {
     pub authority_source: ReaderDisplaySource,
     pub calibration: &'a DeviceCalibration,
     pub stop: &'a AtomicBool,
+    /// FT.4D.2a/b: the application-scoped casting service (it outlives each book). Remote keys
+    /// enter the same reader targets as local taps; presented pages go to the TV; the controls
+    /// offer CAST while the experiment is enabled.
+    #[cfg(feature = "experimental_roku_cast")]
+    pub cast: Option<&'a mut crate::cast::service::CastService>,
 }
 
 impl Devices<'_> {
@@ -297,6 +302,9 @@ struct Immersive {
     backup: Option<Vec<u8>>,
     painted: Vec<Rect>,
     refresh: RefreshPolicy,
+    /// The casting service revision the controls last reflected (FT.4D.2b).
+    #[cfg(feature = "experimental_roku_cast")]
+    cast_seen: u64,
 }
 
 fn visible_rows(geo: &FbGeometry) -> std::ops::Range<usize> {
@@ -522,6 +530,56 @@ fn handle_ui(
         }
         UiEvent::Repaint => imm.paint(screen, devices, observed, geo)?,
         UiEvent::Close => imm.restore(devices, observed, geo)?,
+        #[cfg(feature = "experimental_roku_cast")]
+        UiEvent::OpenCast => {
+            let view = devices
+                .cast
+                .as_deref_mut()
+                .filter(|s| s.enabled())
+                .map(|service| {
+                    // Opening CAST is the explicit request to choose a TV: search now, unless a
+                    // session is already starting or running.
+                    if !service.is_active() {
+                        service.refresh();
+                    }
+                    imm.cast_seen = service.revision();
+                    service.view()
+                });
+            match view {
+                Some(view) => {
+                    imm.ui.open_cast(view);
+                    imm.paint(screen, devices, observed, geo)?
+                }
+                None => Painted::Done,
+            }
+        }
+        #[cfg(feature = "experimental_roku_cast")]
+        UiEvent::Cast(request) => {
+            use crate::cast::panel::CastRequest;
+            let closed = request == CastRequest::Close;
+            if let Some(service) = devices.cast.as_deref_mut() {
+                match request {
+                    CastRequest::Refresh => service.refresh(),
+                    CastRequest::Connect { address, name } => service.connect(address, name),
+                    CastRequest::Code(code) => {
+                        if !service.enter_code(&code) {
+                            eprintln!("cast_code_not_accepted");
+                        }
+                    }
+                    CastRequest::Stop => service.stop(),
+                    CastRequest::Close => service.cancel_discovery(),
+                }
+                imm.ui
+                    .set_cast(service.enabled().then(|| service.is_active()));
+                imm.ui.sync_cast(service.view());
+                imm.cast_seen = service.revision();
+            }
+            if closed {
+                imm.restore(devices, observed, geo)?
+            } else {
+                imm.paint(screen, devices, observed, geo)?
+            }
+        }
         // A relayout is already requested or running (the controls are inert then, see `status`):
         // a second one must not replace it.
         UiEvent::Apply(_) if screen.relayout_pending() => Painted::Done,
@@ -610,14 +668,18 @@ fn handle_ui(
             }
         },
     };
-    Ok(match painted {
+    Ok(follow_painted(painted, imm))
+}
+
+fn follow_painted(painted: Painted, imm: &mut Immersive) -> Follow {
+    match painted {
         Painted::Done => Follow::None,
         Painted::Interrupted => Follow::Interrupted,
         Painted::Collided(error) => {
             imm.forget();
             Follow::Failed(error)
         }
-    })
+    }
 }
 
 pub(super) fn run(
@@ -670,6 +732,8 @@ pub(super) fn run(
         } else {
             RefreshPolicy::fixed()
         },
+        #[cfg(feature = "experimental_roku_cast")]
+        cast_seen: 0,
     };
     let activity_paths = launch.paths.clone();
     let mut mode = ReaderMode::start(launch.paths, SavePolicy::default())
@@ -692,6 +756,12 @@ pub(super) fn run(
     let mut last_activity = Instant::now();
     if !observed.awake {
         screen.suspend();
+    }
+    #[cfg(feature = "experimental_roku_cast")]
+    if let Some(service) = devices.cast.as_deref_mut() {
+        service.controller_mut().enter(cast_surface(&screen, &imm));
+        imm.ui
+            .set_cast(service.enabled().then(|| service.is_active()));
     }
 
     while !screen.is_closed() {
@@ -801,6 +871,37 @@ pub(super) fn run(
                 }
             }
         }
+        // FT.4D.2a: at most one remote action per loop pass, only while nothing local is being
+        // handled and Ignite owns the display and input. It activates the same target a tap on
+        // the Kindle would, so position, preferences and the open book stay the Kindle's.
+        #[cfg(feature = "experimental_roku_cast")]
+        if matches!(follow, Follow::None) {
+            let remote = devices.cast.as_deref_mut().and_then(|service| {
+                let controller = service.controller_mut();
+                controller.set_display_owned(touch_allowed);
+                controller.update(cast_surface(&screen, &imm));
+                remote_target(service)
+            });
+            if let Some(target) = remote {
+                active = true;
+                follow = activate(
+                    target,
+                    Some(UiPoint { x: 0, y: 0 }),
+                    &mut screen,
+                    &mut imm,
+                    &mut devices,
+                    observed,
+                    &geo,
+                )?;
+            }
+        }
+        // FT.4D.2b: casting state changes reach the controls and the cast panel, and a newly
+        // connected TV gets the displayed page.
+        #[cfg(feature = "experimental_roku_cast")]
+        if matches!(follow, Follow::None) && failure.is_none() {
+            let shown = visible && devices.retains_authority(observed);
+            follow = sync_cast(&mut screen, &mut imm, &mut devices, observed, &geo, shown)?;
+        }
         match follow {
             Follow::None => {}
             Follow::Interrupted => {
@@ -896,6 +997,13 @@ pub(super) fn run(
                 }
                 match result {
                     Ok((marker, 0)) => {
+                        #[cfg(feature = "experimental_roku_cast")]
+                        if let Some(service) = devices.cast.as_deref_mut() {
+                            let controller = service.controller_mut();
+                            if controller.wants_pages() {
+                                publish_page(controller, pixels, info.total, &imm);
+                            }
+                        }
                         imm.refresh.presented(full, pixels.page);
                         input_ready = false;
                         visible = true;
@@ -962,6 +1070,14 @@ pub(super) fn run(
                 && finger.idle_for_repaint(devices.touch),
         ));
     }
+    #[cfg(feature = "experimental_roku_cast")]
+    if let Some(service) = devices.cast.as_deref_mut() {
+        // Back to the library: keys pressed on the book's pages no longer apply, and the TV
+        // stops showing the book (the session itself stays up for the next one).
+        service
+            .controller_mut()
+            .enter(crate::cast::remote::Surface::Library);
+    }
     let record = screen.reading_record();
     screen.shutdown()?;
     if let Some(record) = record {
@@ -998,6 +1114,127 @@ pub(super) fn run(
         return Err("reader handoff lost display authority".into());
     }
     Ok(Some((current, book_error)))
+}
+
+/// The reader as a remote navigation surface.
+#[cfg(feature = "experimental_roku_cast")]
+fn cast_surface(screen: &ReaderScreen, imm: &Immersive) -> crate::cast::remote::Surface {
+    use crate::cast::remote::{Direction, Surface};
+    let rtl = status(screen, &imm.title, imm.fixed).is_some_and(|status| status.rtl());
+    Surface::Reader {
+        direction: if rtl {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        },
+        controls_open: imm.ui.is_open(),
+    }
+}
+
+/// Brings the controls and an open cast panel up to date with the casting service, asks for
+/// the displayed page to be presented again when a TV newly needs it, and shows a short notice
+/// when a session drops while reading. Never blocks; nothing here is painted while the reader
+/// is not visible.
+#[cfg(feature = "experimental_roku_cast")]
+fn sync_cast(
+    screen: &mut ReaderScreen,
+    imm: &mut Immersive,
+    devices: &mut Devices<'_>,
+    observed: ReaderObservation,
+    geo: &FbGeometry,
+    visible: bool,
+) -> Result<Follow, String> {
+    let Some(service) = devices.cast.as_deref_mut() else {
+        return Ok(Follow::None);
+    };
+    let now = Instant::now();
+    // Discovery runs only while the user is choosing a TV.
+    if !imm.ui.cast_open() && service.is_discovering() {
+        service.cancel_discovery();
+    }
+    let was_open = imm.ui.is_open();
+    let mut repaint = imm
+        .ui
+        .set_cast(service.enabled().then(|| service.is_active()));
+    if service.revision() != imm.cast_seen {
+        imm.cast_seen = service.revision();
+        repaint |= imm.ui.sync_cast(service.view());
+    }
+    let dropped = service.take_dropped();
+    if visible
+        && !imm.ui.covers_page()
+        && screen.displayed_page().is_some()
+        && service.controller().needs_page(now)
+        && screen.reframe(screen.view(), screen.frame())
+    {
+        // Presenting the displayed page again publishes it (never the framebuffer).
+        service.controller_mut().page_requested(now);
+        println!("cast_page_requested");
+    }
+    if !visible {
+        return Ok(Follow::None);
+    }
+    let painted = if was_open && !imm.ui.is_open() {
+        imm.restore(devices, observed, geo)?
+    } else if repaint && imm.ui.is_open() {
+        imm.paint(screen, devices, observed, geo)?
+    } else if dropped.is_some() && !imm.ui.is_open() {
+        imm.notice(
+            "Ignite TV disconnected",
+            screen.view(),
+            devices,
+            observed,
+            geo,
+        )?
+    } else {
+        Painted::Done
+    };
+    Ok(follow_painted(painted, imm))
+}
+
+/// The next admitted remote action as a reader target (refusals are logged and dropped).
+#[cfg(feature = "experimental_roku_cast")]
+fn remote_target(service: &mut crate::cast::service::CastService) -> Option<Target> {
+    use crate::cast::remote::Navigation;
+    while let Some(next) = service.poll(Instant::now()) {
+        match next {
+            Ok(Navigation::Reader(target)) => {
+                println!("cast_remote target={target:?}");
+                return Some(target);
+            }
+            Ok(other) => println!("cast_remote_ignored navigation={other:?}"),
+            Err(refusal) => println!("cast_remote_refused reason={refusal:?}"),
+        }
+    }
+    None
+}
+
+/// Copies the presented document page (never the framebuffer or the controls) for the TV.
+#[cfg(feature = "experimental_roku_cast")]
+fn publish_page(
+    cast: &mut crate::cast::CastController,
+    pixels: &crate::reader_engine::worker::PagePixels,
+    total: u32,
+    imm: &Immersive,
+) {
+    use crate::cast::transport::{OutboundPage, PageKind};
+    let Some(stride) = (pixels.height > 0).then(|| pixels.pixels.len() / pixels.height as usize)
+    else {
+        return;
+    };
+    let rtl = imm.fixed.is_some() && imm.preferences.for_book(&imm.book).direction.is_rtl();
+    cast.publish(OutboundPage {
+        kind: PageKind::Book,
+        title: imm.title.clone(),
+        page: pixels.page,
+        total,
+        rtl,
+        width: pixels.width,
+        height: pixels.height,
+        stride,
+        gray: pixels.pixels.to_vec(),
+        epoch: 0,
+    });
 }
 
 /// Loop pacing: poll quickly while anything is happening or queued, and back off after a quiet
@@ -1067,6 +1304,8 @@ pub(super) fn run_library(
     paths: &ReaderPaths,
     devices: Devices<'_>,
 ) -> Result<Option<ReaderObservation>, String> {
+    #[cfg(feature = "experimental_roku_cast")]
+    let mut devices = devices;
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("book library requires idle disarmed ownership".into());
     }
@@ -1087,6 +1326,13 @@ pub(super) fn run_library(
     let mut redraw = Redraw::None;
     let mut ready = false;
     let mut down = None;
+    #[cfg(feature = "experimental_roku_cast")]
+    if let Some(service) = devices.cast.as_deref_mut() {
+        // The library is never shown on the TV (FT.4D.2b): it shows the receiver's idle screen.
+        service
+            .controller_mut()
+            .enter(crate::cast::remote::Surface::Library);
+    }
     loop {
         if devices.stop.load(Ordering::SeqCst) {
             return Ok(None);
@@ -1094,6 +1340,14 @@ pub(super) fn run_library(
         let current = devices.observation();
         if !current.watcher_alive {
             return Err("book library display watcher stopped".into());
+        }
+        #[cfg(feature = "experimental_roku_cast")]
+        if let Some(service) = devices.cast.as_deref_mut() {
+            // Keeps the session current (a drop is noticed here too). Remote browsing of the
+            // library is future work: keys are logged and dropped.
+            while let Some(next) = service.poll(Instant::now()) {
+                println!("cast_remote_ignored library={next:?}");
+            }
         }
         if painted != Some(current) {
             pending = None;
@@ -1141,6 +1395,8 @@ pub(super) fn run_library(
                                 authority_source: devices.authority_source,
                                 calibration: devices.calibration,
                                 stop: devices.stop,
+                                #[cfg(feature = "experimental_roku_cast")]
+                                cast: devices.cast.as_deref_mut(),
                             },
                         )?;
                         let Some((_, error)) = result else {

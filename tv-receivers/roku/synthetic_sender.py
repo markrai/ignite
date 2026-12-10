@@ -128,9 +128,12 @@ def run(session, pages, out=print, stop=lambda: False):
         last_receive = time.monotonic()
         if kind == igtv.KEY:
             key = header.get("key")
-            if key not in igtv.KEYS:
+            if key not in igtv.keys_for(getattr(session, "nav1", False)):
                 raise igtv.ProtocolError("bad key")
-            if pages.apply(key):
+            if key in igtv.NAV1_KEYS:
+                # Synthetic pages have no items to focus or open, and nowhere to go back to.
+                out(f"{key}: no action for synthetic pages")
+            elif pages.apply(key):
                 sent = send_page()
                 last_send = time.monotonic()
                 out(f"{key}: page {pages.page + 1}/{pages.total}")
@@ -156,6 +159,8 @@ def main(argv=None):
     send.add_argument("--receiver", required=True, help="The Roku's private LAN IPv4")
     send.add_argument("--pages", type=int, default=12)
     send.add_argument("--rtl", action="store_true", help="Right-to-left (manga) reading order")
+    send.add_argument("--nav1", action="store_true",
+                      help="Offer the nav1 capability: UP, DOWN, OK and BACK come to this sender")
     args = parser.parse_args(argv)
     if args.action == "discover":
         for hello in igtv.discover(args.interface):
@@ -167,7 +172,8 @@ def main(argv=None):
     if not 1 <= args.pages <= 9999:
         parser.error("--pages must be 1..9999")
     store = igtv.PairingStore(STORE)
-    session = igtv.connect(str(address), store, socket.gethostname()[:64] or "Synthetic sender", ask_code)
+    session = igtv.connect(str(address), store, socket.gethostname()[:64] or "Synthetic sender", ask_code,
+                           caps=(igtv.CAP_NAV1,) if args.nav1 else ())
     print(f"Sharing with {session.hello['name']}. Ctrl+C to stop.")
     try:
         run(session, Pages(args.pages, "rtl" if args.rtl else "ltr"))

@@ -106,6 +106,9 @@ pub enum UiCommand {
     OpenPreferences,
     /// Persist and apply a side-button preference.
     SetSideButton(crate::prefs::SideButtonAction),
+    /// Persist and apply the experiments (`experimental_roku_cast` builds only).
+    #[cfg(feature = "experimental_roku_cast")]
+    SetExperiments(crate::prefs::Experiments),
     /// Preferences: advisory GitHub release discovery (never installs).
     CheckForUpdates,
     /// Preferences: begin downloading the staged update candidate.
@@ -203,6 +206,8 @@ pub struct UiState {
     pub tools: ToolsState,
     /// Replica-local side-button preference (durable file is outside the library).
     pub side_button: SideButtonAction,
+    /// Opt-in experiments (FT.4D.2a). Honoured only by builds that compile them in.
+    pub experiments: crate::prefs::Experiments,
     /// Software Update discovery state (advisory; never installation authority).
     pub software_update: SoftwareUpdateState,
     /// Link-target picker (only while `AppView::LinkTargetPicker`).
@@ -239,6 +244,7 @@ impl UiState {
             sync_view: None,
             tools: ToolsState::default(),
             side_button: SideButtonAction::NavigationUndo,
+            experiments: crate::prefs::Experiments::default(),
             software_update: SoftwareUpdateState::default(),
             link_picker: None,
             folders: Vec::new(),
@@ -943,6 +949,12 @@ impl UiState {
             }
             Some(PreferencesHit::CreateLink) => {
                 UiCommand::SetSideButton(SideButtonAction::CreateLink)
+            }
+            #[cfg(feature = "experimental_roku_cast")]
+            Some(PreferencesHit::RokuCast) => {
+                UiCommand::SetExperiments(crate::prefs::Experiments {
+                    roku_cast: !self.experiments.roku_cast,
+                })
             }
             Some(PreferencesHit::CheckForUpdates) => {
                 if self.software_update.busy() {

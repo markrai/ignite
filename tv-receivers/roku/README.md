@@ -5,9 +5,15 @@ on a Roku TV on the same local network, and lets the Roku remote turn pages. Thi
 the native Roku app, the protocol it speaks ([PROTOCOL.md](PROTOCOL.md)), a synthetic sender that
 stands in for the Kindle, and the packaging tools.
 
-Status: **FT.4D.1**. The receiver, protocol, pairing, synthetic sender and packaging are complete
-and tested on the host. The Kindle sender (books FT.4D.2, notebooks FT.4D.3) is not built yet. The
-receiver has not run on a Roku: everything below under "Physical acceptance" is still to do.
+Status: **FT.4D.2b**. The receiver, protocol, pairing, synthetic sender and packaging are complete
+and tested on the host. The receiver and protocol offer the `nav1` capability (remote navigation:
+UP, DOWN, OK and BACK reach the Kindle). The Kindle sender is built behind the off-by-default
+`experimental_roku_cast` Cargo feature (`ignite/kindle/scribe-app/src/cast`) and is in no release:
+with the experiment on (Preferences → Experiments), CAST in the reader's controls opens a TV list
+(discovery on request, manual address entry, paired TVs remembered), pairs with the code shown on
+the TV, casts the open page and accepts remote page turns. The BrightScript compiles with a pinned
+toolchain and its key logic runs in an interpreter, but nothing has run on a Roku: everything below
+under "Physical acceptance" is still to do.
 
 ## Architecture (FT.4D.1 audit)
 
@@ -83,7 +89,7 @@ The Kindle asset and in-app wordmark remain unchanged.
 
 ```sh
 python3 tv-receivers/roku/synthetic_sender.py discover --interface <this computer's LAN IPv4>
-python3 tv-receivers/roku/synthetic_sender.py send --receiver <roku IPv4> [--pages 12] [--rtl]
+python3 tv-receivers/roku/synthetic_sender.py send --receiver <roku IPv4> [--pages 12] [--rtl] [--nav1]
 ```
 
 Open Ignite TV on the Roku first. On the first `send`, type the code the TV shows. Test pages have a
@@ -96,12 +102,17 @@ Pairings are kept in `~/.config/ignite-tv/synthetic-sender.json` (mode 0600).
 |---|---|
 | RIGHT / LEFT | next / previous page; mirrored for right-to-left (manga) books |
 | FAST FORWARD / REWIND | next / previous in reading order, whatever the direction |
-| OK | show or hide the title and page overlay |
-| BACK | leave Ignite TV normally |
+| OK | show or hide the title and page overlay (`nav1` sender: select on the Kindle) |
+| UP / DOWN | nothing (`nav1` sender: move the selection on the Kindle) |
+| BACK | leave Ignite TV normally (`nav1` sender: go back within Ignite on the Kindle) |
+| OPTIONS (*) | `nav1` sender only: show or hide the overlay |
+| HOME | always the Roku's: leaves the app |
 
-Keys go to the Kindle, which turns the page through its own navigation and sends the new page; the
-TV never changes a document. At most 10 keys per second are forwarded. UP/DOWN do nothing yet
-(TV-only zoom is optional and deferred).
+Keys go to the Kindle, which navigates through its own navigation and sends the new page; the TV
+never changes a document. At most 10 keys per second are forwarded. A Kindle acts on a key only
+while it is sharing and owns its display, and only if the key was pressed on a page from what is
+still open there; remote keys never edit, delete or create notebook content. With a sender that
+does not name `nav1` (the synthetic sender without `--nav1`), OK and BACK behave as before.
 
 ## Lifecycle
 
@@ -115,11 +126,27 @@ TV never changes a document. At most 10 keys per second are forwarded. UP/DOWN d
 ## Tests
 
 ```sh
+python3 -B tv-receivers/roku/tools/brightscript/check_brightscript.py   # pinned compile + logic tests
 python3 -m unittest discover -s tv-receivers/roku -p "test_*.py"
-IGNITE_TV_BSC=/path/to/bsc python3 -m unittest discover -s tv-receivers/roku -p "test_*.py"  # also compiles the BrightScript
 ```
 
+`tools/brightscript/` pins the BrightScript toolchain exactly (`package.json` and an
+integrity-locked `package-lock.json`, installed with `npm ci --ignore-scripts`; Node.js 18+):
+brighterscript 0.73.8 (`bsc`) compiles every file `package.py` ships with full scope and SceneGraph
+validation and must report no diagnostics, and @rokucommunity/brs 0.47.6 runs
+`receiver_task_test.brs` and `scene_test.brs` (caps/`nav1` negotiation, which keys reach which
+sender, and every remote-key action of the scene). Two negative controls (a syntax error, and a
+`nav1` key leaking to a baseline sender) must be caught, so the gate cannot pass vacuously. Once
+installed, `test_package.py` also compiles with the pinned `bsc` (or `IGNITE_TV_BSC`). The
+interpreter has no `roHMAC` or sockets: cryptography and networking are covered by the Python and
+Rust tests against `reference_receiver.py`, and only a Roku proves the rest.
+
+`reference_receiver.py` is a loopback receiver written to the same rules (with `nav1`); the Python
+tests and the Kindle's Rust session tests (`cargo test -p scribe-app --lib --features
+experimental_roku_cast cast::`) both run against it.
+
 They cover the protocol vectors, framing limits and MACs, sequence rules, key mapping by direction,
+`nav1` negotiation (both sides must name it; baseline peers never see the new keys),
 pairing (right code, wrong code, impostor receiver, reconnect without a code), replayed frames from
 another session, discovery probes, page images, the private pairing store, deterministic packaging,
 manifest and icons, the absence of credentials and FITBAUS references, launchers and the installer
@@ -144,11 +171,30 @@ Then, with the synthetic sender:
 
 Record the Roku model, OS version and anything unexpected.
 
+## Kindle side (FT.4D.2b, experimental builds only)
+
+- **CAST** appears in the reader's bottom button row only while Preferences → Experiments → Ignite
+  TV is on. It opens a full-screen panel (in the style of CONTENTS and GO TO): the TVs found, paired
+  TVs at their last address (connect without a code), REFRESH, ENTER ADDRESS (a keypad for a
+  private IPv4 address) and STOP CASTING. States: Searching, Connecting, Pairing (a keypad for the
+  6-digit code shown on the TV), Casting and Disconnected. Nothing stays on screen while reading; a
+  session that drops mid-book shows "Ignite TV disconnected" in the status line until the next page.
+- Opening CAST starts discovery (when not already casting); closing the panel cancels it. Nothing
+  connects or shares at startup, there is no listener and no firewall change, and turning the
+  experiment off stops discovery and any session at once.
+- The session belongs to the app, not the book: it survives closing one book and opening another.
+  The library and other screens are never sent (the TV shows its waiting screen); opening a book
+  sends its displayed page, and a newly connected TV gets the displayed page at once (the reader
+  presents it again). Kindle taps and Roku keys go through the same reader targets, page state and
+  saved position.
+
 ## Not established
 
 - Roku behaviour of the listening socket, grayscale PNG decoding, `disableScreenSaver` without media,
   and display timing are unverified until physical acceptance.
 - No encryption: pages cross the LAN in clear, and a captured pairing exchange can be brute-forced
-  (10⁶ codes). Trusted private networks only. See PROTOCOL.md.
+  (10⁶ codes). Trusted private networks only. The open hardening requirements (authenticated
+  capability negotiation, pairing revocation, stronger pairing, transport confidentiality) are
+  listed in PROTOCOL.md.
 - The receiver accepts connections from any address that reaches it; only paired senders can show
   anything. Do not forward port 8790.

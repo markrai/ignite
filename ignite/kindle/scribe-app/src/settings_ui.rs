@@ -1,11 +1,12 @@
 //! Settings chrome: peer tabs `TOOLS` and `PREFERENCES` (Home → tools icon).
 //!
 //! Tools still owns Import Kindle notebooks. Preferences owns replica-local options
-//! (side-button action) and Software Update discovery. Neither view is a writing surface.
+//! (side-button action) and Software Update discovery, and, in experimental builds only,
+//! EXPERIMENTS (FT.4D.2a: Ignite TV casting). Neither view is a writing surface.
 
 use kindle_platform::FbGeometry;
 
-use crate::prefs::SideButtonAction;
+use crate::prefs::{Experiments, SideButtonAction};
 use crate::software_update::{self, SoftwareUpdateState};
 use crate::ui_gfx::{fit_text, text_width, wrap_text, Canvas, Rect, BLACK, GLYPH_H, GRAY, WHITE};
 
@@ -123,6 +124,9 @@ pub enum PreferencesHit {
     DownloadUpdate,
     ConfirmInstallUpdate,
     CancelReadyInstall,
+    /// Experiments → Ignite TV on/off (`experimental_roku_cast` builds only).
+    #[cfg(feature = "experimental_roku_cast")]
+    RokuCast,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +136,8 @@ pub struct PreferencesLayout {
     pub create_link: Rect,
     pub check_updates: Option<Rect>,
     pub cancel_install: Option<Rect>,
+    /// The Ignite TV experiment switch; `None` unless the build compiles the experiment in.
+    pub experiment: Option<Rect>,
     update_primary_hit: Option<PreferencesHit>,
 }
 
@@ -146,6 +152,12 @@ const UPDATE_BUTTON_Y: u32 = 1680;
 const UPDATE_BUTTON_H: u32 = 160;
 const UPDATE_CANCEL_GAP: u32 = 20;
 const UPDATE_CANCEL_W: u32 = 300;
+#[cfg(feature = "experimental_roku_cast")]
+const EXPERIMENT_SECTION_Y: u32 = 2050;
+#[cfg(feature = "experimental_roku_cast")]
+const EXPERIMENT_Y: u32 = 2130;
+#[cfg(feature = "experimental_roku_cast")]
+const EXPERIMENT_H: u32 = 150;
 
 impl PreferencesLayout {
     pub fn new(geo: &FbGeometry, update: &SoftwareUpdateState) -> Self {
@@ -203,6 +215,10 @@ impl PreferencesLayout {
             create_link: Rect::new(MARGIN, CHOICE_Y + CHOICE_H + CHOICE_GAP, w, CHOICE_H),
             check_updates,
             cancel_install,
+            #[cfg(feature = "experimental_roku_cast")]
+            experiment: Some(Rect::new(MARGIN, EXPERIMENT_Y, w, EXPERIMENT_H)),
+            #[cfg(not(feature = "experimental_roku_cast"))]
+            experiment: None,
             update_primary_hit,
         }
     }
@@ -231,6 +247,10 @@ impl PreferencesLayout {
         {
             return Some(PreferencesHit::CancelReadyInstall);
         }
+        #[cfg(feature = "experimental_roku_cast")]
+        if self.experiment.as_ref().is_some_and(|r| r.contains(x, y)) {
+            return Some(PreferencesHit::RokuCast);
+        }
         None
     }
 }
@@ -242,6 +262,7 @@ pub fn render_preferences(
     geo: &FbGeometry,
     action: SideButtonAction,
     update: &SoftwareUpdateState,
+    experiments: Experiments,
 ) -> Result<(), String> {
     let layout = PreferencesLayout::new(geo, update);
     let mut c = Canvas::new(fb, geo)?;
@@ -293,6 +314,23 @@ pub fn render_preferences(
         c.frame(rect, 5, BLACK);
         c.text_centered(rect.inset(8), 7, label, BLACK);
     }
+    #[cfg(feature = "experimental_roku_cast")]
+    if let Some(rect) = layout.experiment {
+        c.text(MARGIN, EXPERIMENT_SECTION_Y, 9, "EXPERIMENTS", BLACK);
+        paint_choice(
+            &mut c,
+            rect,
+            if experiments.roku_cast {
+                "IGNITE TV: ON"
+            } else {
+                "IGNITE TV: OFF"
+            },
+            "Show pages on a Roku TV and turn them with its remote.",
+            experiments.roku_cast,
+        );
+    }
+    #[cfg(not(feature = "experimental_roku_cast"))]
+    let _ = experiments;
     Ok(())
 }
 
@@ -347,8 +385,22 @@ mod tests {
         let (x, y) = center(check);
         assert_eq!(l.hit(x, y), Some(PreferencesHit::CheckForUpdates));
         let mut fb = vec![0x55; g.smem_len as usize];
-        render_preferences(&mut fb, &g, SideButtonAction::NavigationUndo, &update).unwrap();
-        render_preferences(&mut fb, &g, SideButtonAction::CreateLink, &update).unwrap();
+        render_preferences(
+            &mut fb,
+            &g,
+            SideButtonAction::NavigationUndo,
+            &update,
+            Experiments::default(),
+        )
+        .unwrap();
+        render_preferences(
+            &mut fb,
+            &g,
+            SideButtonAction::CreateLink,
+            &update,
+            Experiments::default(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -379,7 +431,59 @@ mod tests {
             Some(PreferencesHit::CheckForUpdates)
         );
         let mut fb = vec![0x55; g.smem_len as usize];
-        render_preferences(&mut fb, &g, SideButtonAction::NavigationUndo, &update).unwrap();
+        render_preferences(
+            &mut fb,
+            &g,
+            SideButtonAction::NavigationUndo,
+            &update,
+            Experiments::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn experiments_appear_only_in_experimental_builds() {
+        let g = panel_geo();
+        let update = SoftwareUpdateState::default();
+        let l = PreferencesLayout::new(&g, &update);
+        #[cfg(not(feature = "experimental_roku_cast"))]
+        assert!(
+            l.experiment.is_none(),
+            "production builds show no experiments"
+        );
+        #[cfg(feature = "experimental_roku_cast")]
+        {
+            let r = l.experiment.expect("experimental builds offer the switch");
+            assert!(
+                r.bottom() < g.yres - MARGIN - GLYPH_H * VERSION_SCALE,
+                "clear of the version"
+            );
+            let cancel = Rect::new(
+                MARGIN,
+                UPDATE_BUTTON_Y + UPDATE_BUTTON_H + UPDATE_CANCEL_GAP,
+                1,
+                UPDATE_BUTTON_H,
+            );
+            assert!(
+                EXPERIMENT_SECTION_Y > cancel.bottom(),
+                "below every update control"
+            );
+            assert_eq!(
+                l.hit(center(r).0, center(r).1),
+                Some(PreferencesHit::RokuCast)
+            );
+            let mut fb = vec![0x55; g.smem_len as usize];
+            for on in [false, true] {
+                render_preferences(
+                    &mut fb,
+                    &g,
+                    SideButtonAction::NavigationUndo,
+                    &update,
+                    Experiments { roku_cast: on },
+                )
+                .unwrap();
+            }
+        }
     }
 
     #[test]

@@ -86,6 +86,12 @@ jobs:
         run: cargo test -p scribe-app --lib --locked --features reader reader_engine
       - name: Reader display event ordering (host)
         run: cargo test -p scribe-app --lib --locked --features reader display_events::tests
+      - name: Experimental Ignite TV casting and remote navigation (host, never in releases)
+        run: |
+          set -euo pipefail
+          cargo test -p scribe-app --lib --locked --features experimental_roku_cast,reader cast::
+          python3 -B tv-receivers/roku/tools/brightscript/check_brightscript.py
+          python3 -m unittest discover -s tv-receivers/roku -p "test_*.py"
       - name: Reader application lifecycle check (host, no hardware)
         run: |
           set -euo pipefail

@@ -1,4 +1,5 @@
-' Ignite TV receiver task: the IGTV/1 protocol (PROTOCOL.md) on TCP 8790.
+' Ignite TV receiver task: the IGTV/1 protocol (PROTOCOL.md) on TCP 8790, with the nav1
+' capability (FT.4D.2a): when the sender also names nav1, UP, DOWN, OK and BACK go to it too.
 '
 ' One task thread owns the listening socket and every connection. It authenticates senders
 ' (pairing with a code shown on the TV), verifies every session frame, stores the current page
@@ -241,7 +242,7 @@ sub acceptConnection()
     sock.NotifyReadable(true)
     conn = {
         sock: sock, id: Str(sock.GetID()).Trim(), phase: "hello", nonce: randomHex(),
-        sender: "", senderName: "", senderNonce: "", key: "", session: "", code: "",
+        sender: "", senderName: "", senderNonce: "", key: "", session: "", code: "", nav1: false,
         seqIn: 0, seqOut: 0, deadline: now() + 30000, lastIn: now(), lastOut: now(),
         stage: "prefix", need: 16, got: 0, buffer: invalid, prefix: invalid, header: invalid,
         body: invalid, kind: 0, flags: 0, bodyLength: 0, open: true
@@ -250,7 +251,8 @@ sub acceptConnection()
     m.conns[conn.id] = conn
     sendFrame(conn, 1, {
         proto: 1, receiver: m.receiverId, name: m.name, nonce: conn.nonce,
-        max_width: 1920, max_height: 1080, max_body: maxBody(), formats: ["png", "jpeg"]
+        max_width: 1920, max_height: 1080, max_body: maxBody(), formats: ["png", "jpeg"],
+        caps: ["nav1"]
     })
 end sub
 
@@ -396,9 +398,15 @@ sub handleHandshake(conn as Object, kind as Integer, header as Object)
             endConnection(conn, "protocol", "Invalid handshake.")
             return
         end if
+        nav1 = namesNav1(header.Lookup("caps"))
+        if nav1 = invalid
+            endConnection(conn, "protocol", "Invalid handshake.")
+            return
+        end if
         conn.sender = sender
         conn.senderName = asciiText(name, 64)
         conn.senderNonce = nonce
+        conn.nav1 = nav1
         if kind = 2
             known = loadSenders().Lookup(sender)
             proof = header.Lookup("mac")
@@ -521,7 +529,7 @@ sub forwardKey(data as String)
     parts = data.Split(":")
     if parts.Count() <> 3 then return
     key = parts[0]
-    if key <> "left" and key <> "right" and key <> "rewind" and key <> "fastforward" then return
+    if not forwardableKey(key, conn.nav1) then return
     ' At most 10 keys per second reach the sender.
     if now() - m.keyWindowStart >= 1000
         m.keyWindowStart = now()
@@ -531,6 +539,29 @@ sub forwardKey(data as String)
     m.keyWindowCount = m.keyWindowCount + 1
     sendFrame(conn, 8, {key: key, shown: Val(parts[2])})
 end sub
+
+' Page keys reach every sender; nav1 keys reach only a sender that named nav1 (others never see
+' them). Pure, so tools/brightscript/receiver_task_test.brs can check it off the device.
+function forwardableKey(key as String, nav1 as Boolean) as Boolean
+    if key = "left" or key = "right" or key = "rewind" or key = "fastforward" then return true
+    return nav1 and (key = "up" or key = "down" or key = "ok" or key = "back")
+end function
+
+' A sender's optional caps: invalid when malformed (PROTOCOL.md: an array of at most 8 ASCII
+' strings of 1 to 16 characters; anything else ends the handshake), otherwise whether it names
+' nav1. Unknown names are ignored. Pure, like forwardableKey.
+function namesNav1(caps as Dynamic) as Dynamic
+    if caps = invalid then return false
+    if type(caps) <> "roArray" then return invalid
+    if caps.Count() > 8 then return invalid
+    nav1 = false
+    for each cap in caps
+        if type(cap) <> "String" and type(cap) <> "roString" then return invalid
+        if Len(cap) < 1 or Len(cap) > 16 or asciiText(cap, 16) <> cap then return invalid
+        if cap = "nav1" then nav1 = true
+    end for
+    return nav1
+end function
 
 ' ---------------------------------------------------------------------------------- output
 
@@ -646,15 +677,17 @@ sub publishIdle()
 end sub
 
 sub publishStatus(state as String, message as String)
+    nav1 = false
+    if m.active <> invalid then nav1 = m.active.nav1
     m.top.status = {
         state: state, message: message, name: m.name, address: lanAddress(),
-        id: Left(m.receiverId, 6), code: "", sender: ""
+        id: Left(m.receiverId, 6), code: "", sender: "", nav1: nav1
     }
 end sub
 
 sub publishPairing(conn as Object)
     m.top.status = {
         state: "pairing", message: "", name: m.name, address: lanAddress(),
-        id: Left(m.receiverId, 6), code: conn.code, sender: conn.senderName
+        id: Left(m.receiverId, 6), code: conn.code, sender: conn.senderName, nav1: false
     }
 end sub

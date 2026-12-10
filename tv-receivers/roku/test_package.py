@@ -17,6 +17,7 @@ import package
 import roku_install
 
 ROOT = Path(__file__).resolve().parent
+PINNED_BSC = ROOT / "tools" / "brightscript" / "node_modules" / ".bin" / "bsc"
 
 
 class PackageTests(unittest.TestCase):
@@ -99,13 +100,14 @@ class PackageTests(unittest.TestCase):
         self.assertNotIn(b"\n", deploy.replace(b"\r\n", b""))
         self.assertIn(br'call "%~dp0tv-receivers\roku\generate-ignite-tv.bat" %*', deploy)
 
-    @unittest.skipUnless(os.environ.get("IGNITE_TV_BSC"), "set IGNITE_TV_BSC to a brighterscript bsc")
+    @unittest.skipUnless(os.environ.get("IGNITE_TV_BSC") or PINNED_BSC.exists(),
+                         "run tools/brightscript/check_brightscript.py (or set IGNITE_TV_BSC)")
     def test_brightscript_compiles(self):
         app = self.out / "app"
         for name in package.FILES:
             (app / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, app / name)
-        result = subprocess.run([os.environ["IGNITE_TV_BSC"], "--rootDir", str(app), "--createPackage",
+        result = subprocess.run([os.environ.get("IGNITE_TV_BSC") or str(PINNED_BSC), "--rootDir", str(app), "--createPackage",
                                  "false", "--stagingDir", str(self.out / "staging")],
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
