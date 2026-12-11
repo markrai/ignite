@@ -356,7 +356,7 @@ fn colour_comics_reach_the_tv_in_colour_uninverted_and_whole() {
     let dir = temp("cbz");
     let path = cbz(&dir, "comic.cbz", 3);
     let renderer = TvRenderer::start(tv_book(&path, false, true), screen()).unwrap();
-    renderer.show(view(1, 3, None));
+    renderer.show(view(1, 3, None), false);
     let frame = wait_frame(&renderer);
     let encoded = frame.encoded.as_ref().expect("encoded for the TV");
     assert_eq!(encoded.format, ImageFormat::Jpeg, "artwork goes as JPEG");
@@ -385,7 +385,7 @@ fn pdf_pages_keep_their_colours_and_aspect() {
     let dir = temp("pdf");
     let path = colour_pdf(&dir);
     let renderer = TvRenderer::start(tv_book(&path, false, false), screen()).unwrap();
-    renderer.show(view(0, 1, None));
+    renderer.show(view(0, 1, None), false);
     let frame = wait_frame(&renderer);
     let encoded = frame.encoded.as_ref().unwrap();
     assert_eq!(
@@ -413,10 +413,13 @@ fn manga_direction_reaches_the_tv_and_pages_follow_the_kindle() {
     let path = cbz(&dir, "manga.cbz", 4);
     let renderer = TvRenderer::start(tv_book(&path, false, false), screen()).unwrap();
     for page in [0, 1, 2, 1] {
-        renderer.show(KindleView {
-            rtl: true,
-            ..view(page, 4, None)
-        });
+        renderer.show(
+            KindleView {
+                rtl: true,
+                ..view(page, 4, None)
+            },
+            false,
+        );
         let frame = wait_frame(&renderer);
         assert!(frame.rtl);
         assert_eq!(frame.page, page);
@@ -434,15 +437,18 @@ fn a_page_is_rendered_only_when_it_changes() {
     let dir = temp("once");
     let path = cbz(&dir, "comic.cbz", 2);
     let renderer = TvRenderer::start(tv_book(&path, false, false), screen()).unwrap();
-    renderer.show(view(0, 2, None));
+    renderer.show(view(0, 2, None), false);
     let _ = wait_frame(&renderer);
-    renderer.show(view(0, 2, None));
-    renderer.show(view(0, 2, None));
+    renderer.show(view(0, 2, None), false);
+    renderer.show(view(0, 2, None), false);
     std::thread::sleep(Duration::from_millis(400));
     assert!(
         renderer.poll().is_none(),
         "the same page is not rendered again"
     );
+    // The TV lost its picture (new session, Kindle display regained): the same page goes out.
+    renderer.show(view(0, 2, None), true);
+    assert_eq!(wait_frame(&renderer).page, 0);
     renderer.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -452,7 +458,7 @@ fn a_book_that_cannot_open_fails_without_a_grayscale_stand_in() {
     let dir = temp("missing");
     let renderer =
         TvRenderer::start(tv_book(&dir.join("absent.cbz"), false, false), screen()).unwrap();
-    renderer.show(view(0, 1, None));
+    renderer.show(view(0, 1, None), false);
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         match renderer.poll() {
@@ -803,7 +809,7 @@ fn the_kindle_follows_the_tv_through_the_renderer_thread() {
     let total = kindle.page_count().unwrap();
     let renderer = TvRenderer::start(tv_book(&path, true, false), screen()).unwrap();
     assert!(renderer.is_reflowable());
-    renderer.show(view(0, total, Some(kindle_span(&kindle, 0))));
+    renderer.show(view(0, total, Some(kindle_span(&kindle, 0))), false);
     let first = wait_frame(&renderer);
     assert_eq!(first.page, 0);
     let mut page = 0;
@@ -817,7 +823,7 @@ fn the_kindle_follows_the_tv_through_the_renderer_thread() {
                 Some(TvOut::KindleStep(step)) => {
                     assert_eq!(step, 1);
                     page += 1;
-                    renderer.show(view(page, total, Some(kindle_span(&kindle, page))));
+                    renderer.show(view(page, total, Some(kindle_span(&kindle, page))), false);
                 }
                 Some(TvOut::Frame(frame)) => {
                     frames += 1;

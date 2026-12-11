@@ -1156,7 +1156,7 @@ fn sync_cast(
     // FT.4D.2d: the TV renders the open book itself, in the reader's current typography.
     if imm.cast_layout != Some(imm.layout) {
         imm.cast_layout = Some(imm.layout);
-        service.set_reader_book(Some(tv_book(imm)));
+        service.set_reader_book(tv_book(imm));
     }
     // Discovery runs only while the user is choosing a TV.
     if !imm.ui.cast_open() && service.is_discovering() {
@@ -1259,16 +1259,81 @@ fn publish_page(
 }
 
 /// The open book as the TV renderer needs it: the reader's typography, never its geometry.
+/// The book is named by its library filename, resolved exactly as the reader resolves it.
 #[cfg(feature = "experimental_roku_cast")]
-fn tv_book(imm: &Immersive) -> crate::cast::tv::TvBook {
-    let preferences = imm.preferences.for_book(&imm.book);
-    crate::cast::tv::TvBook {
-        path: imm.book.clone(),
-        title: imm.title.clone(),
-        reflowable: imm.fixed.is_none(),
-        style: imm.layout.style,
-        kindle_em: preferences.font.em(),
+fn tv_book(imm: &Immersive) -> Option<crate::cast::tv::TvBook> {
+    tv_book_for(
+        &imm.paths,
+        &imm.book,
+        &imm.title,
+        imm.fixed.is_none(),
+        imm.layout,
+        imm.preferences,
+    )
+}
+
+#[cfg(feature = "experimental_roku_cast")]
+fn tv_book_for(
+    paths: &ReaderPaths,
+    book: &Path,
+    title: &str,
+    reflowable: bool,
+    layout: PageLayout,
+    preferences: ReadingPreferences,
+) -> Option<crate::cast::tv::TvBook> {
+    let path = match paths.book(book) {
+        Ok(path) => path,
+        Err(error) => {
+            println!("cast_tv_book_unresolved detail={error}");
+            return None;
+        }
+    };
+    Some(crate::cast::tv::TvBook {
+        path,
+        title: title.to_owned(),
+        reflowable,
+        style: layout.style,
+        kindle_em: preferences.for_book(book).font.em(),
         theme: crate::cast::tv::ThemeSource::Kindle,
+    })
+}
+
+#[cfg(all(test, feature = "experimental_roku_cast"))]
+mod cast_tests {
+    use super::*;
+
+    #[test]
+    fn the_tv_opens_the_book_from_the_reader_library_not_the_working_directory() {
+        let root = std::env::temp_dir().join(format!("ignite-tv-book-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("books")).unwrap();
+        std::fs::write(root.join("books").join("Comic 026 (2027).cbz"), b"x").unwrap();
+        let paths = ReaderPaths::new(&root, &[]).unwrap();
+        let preferences = ReadingPreferences::default();
+        let layout = preferences.page_layout(600, 800);
+        // The reader names the open book by its library filename.
+        let book = tv_book_for(
+            &paths,
+            Path::new("Comic 026 (2027).cbz"),
+            "Comic",
+            false,
+            layout,
+            preferences,
+        )
+        .unwrap();
+        assert_eq!(book.path, paths.books().join("Comic 026 (2027).cbz"));
+        assert!(book.path.is_absolute() && book.path.exists());
+        // Anything but a library filename is refused, never opened.
+        assert!(tv_book_for(
+            &paths,
+            Path::new("../escape.cbz"),
+            "x",
+            false,
+            layout,
+            preferences
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -270,6 +270,18 @@ impl CastController {
         self.page_asked = None;
     }
 
+    /// True while the TV still needs the displayed page (see [`Self::page_due_again`]).
+    pub fn page_is_due(&self) -> bool {
+        self.page_due
+    }
+
+    /// A TV renderer took the displayed page over (FT.4D.2d): it delivers the frame itself, so
+    /// the page is no longer asked for.
+    pub fn page_handed_over(&mut self) {
+        self.page_due = false;
+        self.page_asked = None;
+    }
+
     /// The loop asked for the page to be presented again (see [`Self::needs_page`]).
     pub fn page_requested(&mut self, now: Instant) {
         self.page_asked = Some(now);

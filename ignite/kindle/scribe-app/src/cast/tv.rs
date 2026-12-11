@@ -113,6 +113,9 @@ pub enum TvOut {
 struct Inbox {
     view: Option<KindleView>,
     steps: VecDeque<i8>,
+    /// The TV lost what it showed (a new session, or the Kindle regained the display): the next
+    /// frame goes out even when nothing changed.
+    resend: bool,
 }
 
 #[derive(Default)]
@@ -161,10 +164,12 @@ impl TvRenderer {
         self.reflowable
     }
 
-    /// The Kindle now displays `view` (latest wins).
-    pub fn show(&self, view: KindleView) {
+    /// The Kindle now displays `view` (latest wins). With `resend`, the frame for it goes out
+    /// even when the TV's page did not change (the TV no longer shows it).
+    pub fn show(&self, view: KindleView, resend: bool) {
         if let Ok(mut inbox) = self.shared.inbox.lock() {
             inbox.view = Some(view);
+            inbox.resend |= resend;
         }
         self.shared.wake.notify_one();
     }
@@ -452,7 +457,7 @@ fn run(meta: TvBook, screen: TvScreen, shared: &Shared) {
         }
     };
     loop {
-        let (view, steps) = {
+        let (view, steps, resend) = {
             let Ok(mut inbox) = shared.inbox.lock() else {
                 return;
             };
@@ -471,8 +476,15 @@ fn run(meta: TvBook, screen: TvScreen, shared: &Shared) {
             if shared.stop.load(Ordering::SeqCst) {
                 return;
             }
-            (inbox.view.take(), std::mem::take(&mut inbox.steps))
+            (
+                inbox.view.take(),
+                std::mem::take(&mut inbox.steps),
+                std::mem::take(&mut inbox.resend),
+            )
         };
+        if resend {
+            state.shown = None;
+        }
         let mut asks = Vec::new();
         let result = state.advance(view, steps, &mut asks).and_then(|()| {
             if shared.stop.load(Ordering::SeqCst) {

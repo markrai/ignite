@@ -1372,6 +1372,27 @@ mod tv_flow {
         assert_eq!(got.unwrap(), (0, 600 * 1004 / 900, 1004, false));
         // A remote turn on a comic is the Kindle's own (the TV does not take it).
         assert!(!service.tv_step(1));
+        // The renderer took the page over: the Kindle is not asked to present it again.
+        assert!(!service.controller().needs_page(Instant::now()));
+
+        // The Kindle leaves and regains the display: the TV was cleared, so the same page is
+        // asked for once and resent although it did not change.
+        service.controller_mut().set_display_owned(false);
+        service.controller_mut().set_display_owned(true);
+        assert!(service.controller().needs_page(Instant::now()));
+        assert!(service.tv_show(tv::view(0, 3, None)));
+        assert!(!service.controller().needs_page(Instant::now()));
+        assert!(wait(&mut service, |_| matches!(
+            seen.try_recv(),
+            Ok(Seen::Page { page: 0, .. })
+        )));
+
+        // A book the renderer cannot open: reported once, and the Kindle is not asked again
+        // and again for a page the TV cannot show.
+        service.set_reader_book(Some(tv::tv_book(&dir.join("absent.cbz"), false, false)));
+        assert!(wait(&mut service, |s| s.tv_show(tv::view(0, 3, None))));
+        assert!(wait(&mut service, |s| s.view().note.is_some()));
+        assert!(!service.controller().needs_page(Instant::now()));
 
         // An EPUB: the renderer is replaced (never more than two threads, one of them ending).
         service.set_reader_book(Some(tv::tv_book(&book, true, false)));

@@ -415,12 +415,18 @@ impl CastService {
     }
 
     /// The Kindle displays `view` now. False when no TV renderer follows the book.
+    ///
+    /// The renderer owns delivery from here: a page the TV needed again (new renderer, display
+    /// regained) is resent even when unchanged, and the Kindle is not asked to present it again,
+    /// also when the renderer cannot render it (its failure is reported once, never retried).
     pub fn tv_show(&mut self, view: super::tv::KindleView) -> bool {
         self.poll_tv();
-        self.tv.renderer.as_ref().is_some_and(|r| {
-            r.show(view);
-            true
-        })
+        let Some(renderer) = self.tv.renderer.as_ref() else {
+            return false;
+        };
+        renderer.show(view, self.controller.page_is_due());
+        self.controller.page_handed_over();
+        true
     }
 
     /// A remote page turn for an EPUB: the TV turns its own spread (the Kindle follows). False
