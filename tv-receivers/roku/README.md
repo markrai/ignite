@@ -74,7 +74,9 @@ Ignite TV is a standalone Roku app with its own package and identity. FITBAUS re
 application. **Roku development mode permits only one sideloaded app per device.** The optional
 installer defaults to No and checks Roku ECP `/query/apps`. It refuses to install if another
 sideloaded app is present or the current app cannot be determined. Updating an existing Ignite TV
-sideload requires typing `replace`. Use a separate development Roku or a separately distributed
+sideload requires typing `replace`. Replacing a different sideloaded app is possible only when its
+owner authorizes it twice: `--upload-prompt --replace-app "<exact name ECP reports>"`, then typing
+that same name at the prompt; any other or unknown app is still preserved. Use a separate development Roku or a separately distributed
 channel for coexistence; this package is not yet a published channel. The developer password (user `rokudev`)
 is read at a hidden prompt and never stored; only the TV's address is remembered, in
 `target/ignite-tv/roku-install.json`. The developer installer uses HTTP Digest, not TLS: trusted LAN
@@ -155,7 +157,8 @@ prompts. The sender is exercised against a loopback receiver written to the same
 
 ## Physical acceptance (pending)
 
-Use an available development Roku with no unrelated sideloaded app. Do not replace FITBAUS.
+Use an available development Roku with no unrelated sideloaded app, or replace one only with its
+owner's explicit authorization (`--replace-app`).
 Then, with the synthetic sender:
 
 1. Ignite TV opens, shows the wordmark, the TV's name, address and id; BACK leaves.
@@ -187,11 +190,26 @@ Record the Roku model, OS version and anything unexpected.
   sends its displayed page, and a newly connected TV gets the displayed page at once (the reader
   presents it again). Kindle taps and Roku keys go through the same reader targets, page state and
   saved position.
+- **TV-native pages (FT.4D.2d).** The TV is never sent the Kindle's grayscale page. While a TV is
+  connected, a render thread opens its own copy of the book (the Kindle's document is not re-laid
+  out) and renders for the TV's action-safe area (1784 × 1004 at 1080p; the receiver shows pages
+  there, clear of overscan):
+  - PDF and CBZ: the original page in colour, whole, aspect kept, never inverted (comic inversion
+    and the Kindle's dark mode are Kindle display settings). JPEG for comics, PNG for PDF pages.
+  - EPUB: laid out for the TV as two landscape columns at a couch size that follows the Kindle's
+    font setting, with the Kindle's typography and its effective theme (system dark mode, read from
+    `com.lab126.winmgr epdcMode`: white on black, images keep their colours). Words too long for a
+    column are broken, and anything still wider is drawn smaller, never cut.
+  - The two EPUB layouts meet by text, not page numbers: the TV shows the spread sharing text with
+    the Kindle's page. The remote turns the TV's spread; when the TV passes the Kindle's page, the
+    Kindle turns (with its own page turns) until its page holds the start of the TV spread. The
+    Kindle's position is what is saved.
 
 ## Not established
 
-- Roku behaviour of the listening socket, grayscale PNG decoding, `disableScreenSaver` without media,
-  and display timing are unverified until physical acceptance.
+- Roku behaviour of the listening socket, PNG and JPEG decoding, `disableScreenSaver` without media,
+  and display timing were exercised by the FT.4D.2c smoke test; FT.4D.2d's colour and landscape
+  pages are not yet physically accepted.
 - No encryption: pages cross the LAN in clear, and a captured pairing exchange can be brute-forced
   (10⁶ codes). Trusted private networks only. The open hardening requirements (authenticated
   capability negotiation, pairing revocation, stronger pairing, transport confidentiality) are

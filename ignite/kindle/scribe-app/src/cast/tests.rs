@@ -33,6 +33,7 @@ fn config(dir: &std::path::Path) -> SenderConfig {
     SenderConfig {
         name: "Kindle Scribe".into(),
         store: dir.to_path_buf(),
+        linger: Duration::ZERO,
     }
 }
 
@@ -47,6 +48,7 @@ fn page(n: u32) -> OutboundPage {
         height: 60,
         stride: 40,
         gray: vec![255; 40 * 60],
+        encoded: None,
         epoch: 0,
     }
 }
@@ -1021,5 +1023,444 @@ mod service_flow {
         assert!(!service.is_discovering());
         greeter.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ------------------------------------------------------------------------------- hardening
+
+/// FT.4D.2c: bounded retirement, page invalidation and identity over address.
+mod hardening {
+    use super::*;
+    use crate::cast::pairing::{Pairing, PairingStore, Pairings};
+    use crate::cast::transport::{MAX_WORKERS, STILL_CLOSING};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Accepts every connection and never says anything (a receiver that hangs).
+    fn unresponsive() -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((sock, _)) => held.push(sock),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        (address, stop, handle)
+    }
+
+    #[test]
+    fn rapid_cancel_and_reconnect_to_hung_receivers_keeps_workers_bounded() {
+        let (address, stop, handle) = unresponsive();
+        let dir = store("hard-rapid");
+        let mut controller = CastController::new();
+        let mut refused = 0;
+        // Stopped workers take a while to let go, as against a receiver slow to close.
+        let slow = SenderConfig {
+            linger: Duration::from_millis(400),
+            ..config(&dir)
+        };
+        for _ in 0..20 {
+            let pressed = Instant::now();
+            controller.start(enabled(), address, slow.clone());
+            if matches!(controller.status(), CastStatus::Ended { reason } if reason == STILL_CLOSING)
+            {
+                refused += 1;
+            }
+            controller.stop();
+            assert!(
+                pressed.elapsed() < Duration::from_millis(50),
+                "connect and cancel never wait: {:?}",
+                pressed.elapsed()
+            );
+            assert!(
+                controller.threads() <= MAX_WORKERS,
+                "{}",
+                controller.threads()
+            );
+        }
+        assert!(refused > 0, "the bound was reached and held");
+        // Released workers notice the stop within a read slice and are reaped without waiting.
+        let end = Instant::now() + Duration::from_secs(3);
+        while controller.reap(Instant::now()) > 0 {
+            assert!(Instant::now() < end, "retiring workers finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Once they have, connecting works again.
+        controller.start(enabled(), address, config(&dir));
+        assert_eq!(controller.status(), &CastStatus::Connecting);
+        assert_eq!(controller.threads(), 1);
+        controller.shutdown();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_reconnects_through_the_service_report_the_bound_plainly() {
+        let (address, stop, handle) = unresponsive();
+        let dir = store("hard-svc");
+        let mut service =
+            crate::cast::service::CastService::new(&dir, Experiments { roku_cast: true })
+                .with_worker_linger(Duration::from_millis(400));
+        let SocketAddr::V4(v4) = address else {
+            unreachable!()
+        };
+        let mut saw_bound = false;
+        for _ in 0..10 {
+            service.connect(v4, None);
+            while service.poll(Instant::now()).is_some() {}
+            if let crate::cast::service::Phase::Disconnected { reason } = service.view().phase {
+                assert!(reason.starts_with("Still closing"), "{reason}");
+                saw_bound = true;
+            }
+            assert!(service.controller().threads() <= MAX_WORKERS);
+        }
+        assert!(saw_bound);
+        service.shutdown();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn paired_session(
+        dir: &std::path::Path,
+    ) -> (
+        CastController,
+        mpsc::Receiver<Seen>,
+        thread::JoinHandle<Known>,
+    ) {
+        let (address, seen, handle) = receiver(
+            Script {
+                code: "246802",
+                nav1: true,
+                prove: true,
+                hang_up: false,
+                keys: vec![],
+            },
+            None,
+        );
+        let mut controller = CastController::new();
+        controller.start(enabled(), address, config(dir));
+        assert!(until(&mut controller, Duration::from_secs(5), |c, _| {
+            matches!(c.status(), CastStatus::CodeNeeded { .. })
+        }));
+        controller.enter_code("246802");
+        assert!(connected(&mut controller));
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Pairing { .. }
+        ));
+        controller.set_display_owned(true);
+        controller.enter(Surface::Reader {
+            direction: Direction::LeftToRight,
+            controls_open: false,
+        });
+        (controller, seen, handle)
+    }
+
+    fn book(n: u32) -> OutboundPage {
+        OutboundPage {
+            kind: PageKind::Book,
+            ..page(n)
+        }
+    }
+
+    #[test]
+    fn a_page_still_encoding_when_display_ownership_is_lost_is_never_sent() {
+        let dir = store("hard-encode-clear");
+        let (mut controller, seen, handle) = paired_session(&dir);
+        controller
+            .link()
+            .unwrap()
+            .delay_encoding(Duration::from_millis(500));
+        controller.publish(book(1));
+        // The worker takes the page within a read slice and is now "encoding" it.
+        thread::sleep(Duration::from_millis(250));
+        controller.set_display_owned(false);
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Clear
+        ));
+        assert!(
+            seen.recv_timeout(Duration::from_millis(800)).is_err(),
+            "the page taken before the loss was dropped"
+        );
+        // While the display is not Ignite's, nothing presented is published at all.
+        controller.link().unwrap().delay_encoding(Duration::ZERO);
+        controller.publish(book(2));
+        assert!(seen.recv_timeout(Duration::from_millis(400)).is_err());
+        // Ownership back: the page on the Kindle is due again, so the TV gets a fresh one.
+        assert!(
+            !controller.needs_page(Instant::now()),
+            "nothing is asked for while away"
+        );
+        controller.set_display_owned(true);
+        assert!(controller.needs_page(Instant::now()));
+        controller.publish(book(3));
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Page { page: 3, .. }
+        ));
+        controller.stop();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_still_encoding_when_casting_stops_is_never_sent() {
+        let dir = store("hard-encode-stop");
+        let (mut controller, seen, handle) = paired_session(&dir);
+        controller
+            .link()
+            .unwrap()
+            .delay_encoding(Duration::from_millis(500));
+        controller.publish(book(1));
+        thread::sleep(Duration::from_millis(250));
+        controller.stop();
+        assert!(matches!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Seen::Bye
+        ));
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_remembered_address_never_selects_the_key() {
+        // The store holds a key for another receiver id, remembered at exactly this address.
+        // The TV answering there announces a different id, so the Kindle must pair, never
+        // present the other receiver's key.
+        let dir = store("hard-identity");
+        let (address, seen, handle) = receiver(
+            Script {
+                code: "135791",
+                nav1: true,
+                prove: true,
+                hang_up: false,
+                keys: vec![],
+            },
+            None,
+        );
+        let SocketAddr::V4(v4) = address else {
+            unreachable!()
+        };
+        // Loopback is the stand-in LAN in tests: the hint is exactly where this TV answers.
+        let hint = Pairing {
+            receiver: "0c".repeat(16),
+            name: "Old TV".into(),
+            key: [7; 32],
+            address: Some(v4),
+        };
+        PairingStore::new(&dir)
+            .save(&Pairings {
+                sender: Some("0d".repeat(16)),
+                receivers: vec![hint],
+            })
+            .unwrap();
+        let mut controller = CastController::new();
+        controller.start(enabled(), address, config(&dir));
+        assert!(until(&mut controller, Duration::from_secs(5), |c, _| {
+            matches!(c.status(), CastStatus::CodeNeeded { .. })
+        }));
+        assert!(
+            matches!(
+                seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Seen::Pairing { .. }
+            ),
+            "PAIR, not AUTH with the key remembered for that address"
+        );
+        controller.enter_code("135791");
+        assert!(connected(&mut controller));
+        controller.stop();
+        handle.join().unwrap();
+        let stored = PairingStore::new(&dir).load();
+        assert_eq!(stored.sender.as_deref(), Some("0d".repeat(16).as_str()));
+        let mut ids: Vec<_> = stored
+            .receivers
+            .iter()
+            .map(|p| p.receiver.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["0a".repeat(16), "0c".repeat(16)]);
+        assert_eq!(stored.key_for(&"0c".repeat(16)), Some([7; 32]), "untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ------------------------------------------------------------------------------- TV rendering
+
+/// FT.4D.2d: the service renders the open book for the TV and the Kindle follows the TV.
+#[cfg(feature = "reader")]
+mod tv_flow {
+    use super::*;
+    use crate::cast::service::{CastService, Phase};
+    use crate::cast::tv::tests as tv;
+    use std::net::SocketAddrV4;
+
+    fn wait(service: &mut CastService, mut want: impl FnMut(&mut CastService) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            while service.poll(Instant::now()).is_some() {}
+            if want(service) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn the_tv_gets_colour_pages_rendered_for_it_and_the_kindle_follows_an_epub() {
+        let dir = tv::temp("flow");
+        let comic = tv::cbz(&dir, "comic.cbz", 3);
+        let book = tv::epub(&dir, &[10, 4], false);
+        let (address, seen, handle) = receiver(
+            Script {
+                code: "112233",
+                nav1: true,
+                prove: true,
+                hang_up: false,
+                keys: vec![],
+            },
+            None,
+        );
+        let SocketAddr::V4(v4) = address else {
+            unreachable!()
+        };
+        let mut service = CastService::new(&dir, Experiments { roku_cast: true });
+        service.connect(SocketAddrV4::new(*v4.ip(), v4.port()), None);
+        assert!(wait(&mut service, |s| matches!(
+            s.view().phase,
+            Phase::Pairing { .. }
+        )));
+        assert!(service.enter_code("112233"));
+        assert!(wait(&mut service, |s| s.is_connected()));
+        let controller = service.controller_mut();
+        controller.set_display_owned(true);
+        controller.enter(Surface::Reader {
+            direction: Direction::LeftToRight,
+            controls_open: false,
+        });
+
+        // A colour comic: rendered for the TV, sent as JPEG, sized to the safe area.
+        service.set_reader_book(Some(tv::tv_book(&comic, false, true)));
+        assert_eq!(service.tv_threads(), 1);
+        assert!(service.tv_show(tv::view(0, 3, None)));
+        assert!(wait(&mut service, |_| true));
+        let mut got = None;
+        assert!(wait(&mut service, |_| {
+            got = seen.try_recv().ok().and_then(|s| match s {
+                Seen::Page {
+                    page,
+                    width,
+                    height,
+                    png,
+                    ..
+                } => Some((page, width, height, png)),
+                _ => None,
+            });
+            got.is_some()
+        }));
+        assert_eq!(got.unwrap(), (0, 600 * 1004 / 900, 1004, false));
+        // A remote turn on a comic is the Kindle's own (the TV does not take it).
+        assert!(!service.tv_step(1));
+
+        // An EPUB: the renderer is replaced (never more than two threads, one of them ending).
+        service.set_reader_book(Some(tv::tv_book(&book, true, false)));
+        assert!(service.tv_threads() <= 2);
+        let (kindle, _) = tv::kindle_book(&book);
+        let total = kindle.page_count().unwrap();
+        assert!(wait(&mut service, |s| s.tv_show(tv::view(
+            0,
+            total,
+            Some(tv::kindle_span(&kindle, 0))
+        ))));
+        let mut page = None;
+        assert!(wait(&mut service, |s| {
+            s.tv_show(tv::view(0, total, Some(tv::kindle_span(&kindle, 0))));
+            page = seen.try_recv().ok().and_then(|x| match x {
+                Seen::Page {
+                    page,
+                    width,
+                    height,
+                    png,
+                    ..
+                } => Some((page, width, height, png)),
+                _ => None,
+            });
+            page.is_some()
+        }));
+        assert_eq!(
+            page.unwrap(),
+            (0, 1784, 1004, true),
+            "a landscape PNG spread"
+        );
+        // The remote turns the TV; the Kindle is asked to follow by text.
+        let mut kindle_page = 0;
+        for _ in 0..3 {
+            assert!(service.tv_step(1));
+            let (spread, ..) = loop {
+                while service.poll(Instant::now()).is_some() {}
+                if let Some(step) = service.take_kindle_step() {
+                    assert_eq!(step, 1);
+                    kindle_page += 1;
+                    assert!(service.tv_show(tv::view(
+                        kindle_page,
+                        total,
+                        Some(tv::kindle_span(&kindle, kindle_page))
+                    )));
+                }
+                if let Ok(Seen::Page {
+                    page,
+                    width,
+                    height,
+                    png,
+                    ..
+                }) = seen.recv_timeout(Duration::from_millis(20))
+                {
+                    break (page, width, height, png);
+                }
+            };
+            assert!(spread >= 1);
+        }
+        assert!(kindle_page >= 1, "the Kindle turned with the TV");
+
+        // The book closes: the renderer ends.
+        service.set_reader_book(None);
+        assert!(wait(&mut service, |s| s.tv_threads() == 0));
+        service.shutdown();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_receivers_that_offer_jpeg_are_sent_jpeg() {
+        // The transport sends an encoded JPEG only when HELLO offered "jpeg".
+        let mut h = header([
+            ("proto", 1.into()),
+            ("receiver", "0a".repeat(16).into()),
+            ("name", "TV".into()),
+            ("nonce", "0b".repeat(16).into()),
+            ("max_width", 1920.into()),
+            ("max_height", 1080.into()),
+            ("max_body", 4194304.into()),
+            ("formats", serde_json::json!(["png"])),
+        ]);
+        let frame = |h: &serde_json::Map<String, Value>| Frame {
+            kind: Kind::Hello,
+            header: h.clone(),
+            body: Vec::new(),
+        };
+        assert!(!p::Hello::parse(&frame(&h)).unwrap().jpeg);
+        h.insert("formats".into(), serde_json::json!(["png", "jpeg"]));
+        assert!(p::Hello::parse(&frame(&h)).unwrap().jpeg);
     }
 }

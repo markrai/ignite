@@ -2,7 +2,9 @@
 FITBAUS receiver installer; no runtime dependency on FITBAUS).
 
 A Roku holds one sideloaded developer app. Refuse installation over an unrelated or unknown app;
-require explicit confirmation when updating Ignite TV. The developer password is read at a hidden
+require explicit confirmation when updating Ignite TV. Replacing an unrelated app needs the owner's
+explicit authorization twice: its exact reported name passed as ``replace_app`` (``--replace-app``)
+and the same name typed at the prompt. Without both, it is preserved. The developer password is read at a hidden
 prompt and never stored, logged or passed on a command line; only the TV's address is remembered.
 """
 
@@ -157,9 +159,15 @@ def remember_address(path, address):
 
 
 def upload_prompt(archive, *, prompt=input, secret=getpass.getpass, installer=install,
-                  query=installed_developer_app, roku_ip=None):
+                  query=installed_developer_app, roku_ip=None, replace_app=None):
     """Asks before anything is sent; returns True only after a confirmed installation."""
-    print("A Roku keeps ONE sideloaded developer app. Other apps will not be replaced.")
+    if replace_app is not None:
+        replace_app = replace_app.strip()
+        if not replace_app or replace_app == "Ignite TV":
+            raise InstallError("--replace-app needs the exact name of another installed app.")
+        print(f"A Roku keeps ONE sideloaded developer app. Only {replace_app!r} may be replaced.")
+    else:
+        print("A Roku keeps ONE sideloaded developer app. Other apps will not be replaced.")
     if prompt("Install on a Roku now? [y/N]: ").strip().lower() not in ("y", "yes"):
         return False
     settings = Path(archive).parent / "roku-install.json"
@@ -176,8 +184,13 @@ def upload_prompt(archive, *, prompt=input, secret=getpass.getpass, installer=in
         print("Cannot verify the installed developer app. Not installed. The ZIP is kept.")
         return False
     if current not in ("", "Ignite TV"):
-        print(f"Preserving the installed developer app: {current}. Not installed. The ZIP is kept.")
-        return False
+        if current != replace_app:
+            print(f"Preserving the installed developer app: {current}. Not installed. The ZIP is kept.")
+            return False
+        print(f"This REMOVES {current} from the Roku and installs Ignite TV in its place.")
+        if prompt(f'Type "{current}" to replace it: ').strip() != current:
+            print("Not installed. The ZIP is kept.")
+            return False
     if current == "Ignite TV" and prompt('Type "replace" to update Ignite TV: ').strip() != "replace":
         print("Not installed. The ZIP is kept.")
         return False

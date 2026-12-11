@@ -126,6 +126,9 @@ pub struct ReaderSession {
     next_token: u64,
     /// Content crops of recently framed pages: bounded, so a long comic never grows it.
     crops: Vec<(u32, Option<mupdf::Rect>)>,
+    /// One chapter's page unit starts, for TV spans (FT.4D.2d); cleared on relayout.
+    #[cfg(feature = "experimental_roku_cast")]
+    span_table: Option<(u32, Vec<u32>)>,
 }
 
 impl ReaderSession {
@@ -166,6 +169,8 @@ impl ReaderSession {
             persisted,
             next_token: 0,
             crops: Vec::new(),
+            #[cfg(feature = "experimental_roku_cast")]
+            span_table: None,
         })
     }
 
@@ -212,6 +217,10 @@ impl ReaderSession {
         self.rendered = None;
         self.displayed = None;
         self.selected = None;
+        #[cfg(feature = "experimental_roku_cast")]
+        {
+            self.span_table = None;
+        }
         layout.apply(&mut self.book)?;
         let page_count = self.book.page_count()?;
         if page_count == 0 {
@@ -285,6 +294,21 @@ impl ReaderSession {
 
     /// Renders the selected page framed by `frame` (see [`Book::render_page_framed`]). Reflowable
     /// pages are always fitted whole: their layout already matches the screen.
+    /// The text page `page` shows, for the TV (FT.4D.2d). `None` for fixed layouts or when the
+    /// text cannot be read. The first page of a chapter reads the whole chapter's text once.
+    #[cfg(feature = "experimental_roku_cast")]
+    pub fn text_span(&mut self, page: u32) -> Option<super::tv::TextSpan> {
+        if !self.book.is_reflowable().ok()? {
+            return None;
+        }
+        let (chapter, in_chapter) = self.book.location_of_page(page).ok()?;
+        if self.span_table.as_ref().map(|(c, _)| *c) != Some(chapter) {
+            self.span_table = Some((chapter, self.book.chapter_unit_starts(chapter).ok()?));
+        }
+        let (_, starts) = self.span_table.as_ref()?;
+        super::tv::span_from(chapter, starts, in_chapter)
+    }
+
     pub fn render_selected_framed(
         &mut self,
         box_width: u32,

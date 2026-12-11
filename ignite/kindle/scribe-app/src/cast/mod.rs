@@ -24,12 +24,15 @@
 
 pub mod discovery;
 pub mod image;
+pub mod jpeg;
 pub mod pairing;
 pub mod panel;
 pub mod protocol;
 pub mod remote;
 pub mod service;
 pub mod transport;
+#[cfg(feature = "reader")]
+pub mod tv;
 
 use std::fs::File;
 use std::io::Read;
@@ -37,7 +40,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use remote::{CommandGate, Navigation, Refusal, Surface};
-use transport::{CastEvent, CastLink, OutboundPage, SenderConfig};
+use transport::{
+    CastEvent, CastLink, OutboundPage, Retiring, SenderConfig, MAX_WORKERS, STILL_CLOSING,
+};
 
 /// Proof that the user enabled the experiment. The only way to obtain one is from the persisted
 /// preference, so a disabled experiment can never reach [`CastLink::start`].
@@ -92,6 +97,11 @@ pub struct CastController {
     page_due: bool,
     /// When the loop was last asked to present the page again (see [`Self::needs_page`]).
     page_asked: Option<Instant>,
+    /// Released sessions whose workers may still be running; with the active one, at most
+    /// [`MAX_WORKERS`] threads.
+    retiring: Vec<Retiring>,
+    /// The connected receiver's page limits.
+    limits: Option<transport::ReceiverLimits>,
 }
 
 /// How long a request to present the page again may go unanswered before it is repeated.
@@ -111,14 +121,54 @@ impl CastController {
             status: CastStatus::Off,
             page_due: false,
             page_asked: None,
+            retiring: Vec::new(),
+            limits: None,
         }
     }
 
-    /// Starts a session the user explicitly asked for, replacing any running one.
+    /// The connected receiver's page limits (`None` until connected).
+    pub fn receiver_limits(&self) -> Option<transport::ReceiverLimits> {
+        self.is_connected().then_some(self.limits).flatten()
+    }
+
+    /// Starts a session the user explicitly asked for, replacing any running one. Never waits:
+    /// when [`MAX_WORKERS`] threads would be exceeded because earlier sessions are still closing,
+    /// the attempt ends at once with [`STILL_CLOSING`] (asking again moments later works).
     pub fn start(&mut self, enabled: Enablement, receiver: SocketAddr, config: SenderConfig) {
         self.stop();
+        self.reap(Instant::now());
+        if self.retiring.len() >= MAX_WORKERS {
+            println!("cast_start_refused retiring={}", self.retiring.len());
+            self.status = CastStatus::Ended {
+                reason: STILL_CLOSING.into(),
+            };
+            return;
+        }
         self.link = Some(CastLink::start(enabled, receiver, config));
         self.status = CastStatus::Connecting;
+    }
+
+    /// Sweeps released sessions (never blocks); returns how many are still closing.
+    pub fn reap(&mut self, now: Instant) -> usize {
+        let mut i = 0;
+        while i < self.retiring.len() {
+            if self.retiring[i].reap(now) {
+                self.retiring.swap_remove(i).into_join();
+            } else {
+                i += 1;
+            }
+        }
+        self.retiring.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> Option<&CastLink> {
+        self.link.as_ref()
+    }
+
+    /// Session threads this controller has alive: the active one and those still closing.
+    pub fn threads(&self) -> usize {
+        self.retiring.len() + usize::from(self.link.is_some())
     }
 
     pub fn status(&self) -> &CastStatus {
@@ -143,7 +193,7 @@ impl CastController {
     /// session closes, so the TV never keeps showing the Kindle's content.
     pub fn stop(&mut self) {
         if let Some(link) = self.take_link() {
-            link.release();
+            self.retiring.extend(link.release());
             println!("cast_stopped");
         }
     }
@@ -154,6 +204,11 @@ impl CastController {
             let clean = link.stop();
             println!("cast_stopped clean={clean}");
         }
+        // Sessions still closing get their sockets shut; the process ending finishes them.
+        for retiring in &mut self.retiring {
+            retiring.cut_now();
+        }
+        self.reap(Instant::now());
     }
 
     fn take_link(&mut self) -> Option<CastLink> {
@@ -178,6 +233,9 @@ impl CastController {
             if let Some(link) = &self.link {
                 link.clear("kindle_away");
             }
+            // The TV was cleared: when ownership returns the displayed page goes out again.
+            self.page_due = self.gate.session().is_some();
+            self.page_asked = None;
         }
     }
 
@@ -206,6 +264,12 @@ impl CastController {
                 .is_none_or(|asked| now.duration_since(asked) >= PAGE_ASK_RETRY)
     }
 
+    /// The displayed page must reach the TV again (a new TV renderer needs the Kindle's page).
+    pub fn page_due_again(&mut self) {
+        self.page_due = self.gate.session().is_some();
+        self.page_asked = None;
+    }
+
     /// The loop asked for the page to be presented again (see [`Self::needs_page`]).
     pub fn page_requested(&mut self, now: Instant) {
         self.page_asked = Some(now);
@@ -229,9 +293,10 @@ impl CastController {
     }
 
     /// Hands the page Ignite just presented to the TV. Only document and notebook pages are
-    /// ever published, and only while the surface is one of those.
+    /// ever published, only while the surface is one of those, and only while Ignite owns the
+    /// display (a page presented while ownership is being lost never goes out).
     pub fn publish(&mut self, mut page: OutboundPage) {
-        if matches!(self.gate.surface(), Surface::Other | Surface::Library) {
+        if !self.wants_pages() {
             return;
         }
         if let (Some(link), Some(_)) = (&self.link, self.gate.session()) {
@@ -245,6 +310,9 @@ impl CastController {
     /// Processes transport events and commands, then returns the next admitted navigation
     /// (resolved against the current surface), refusals included for logging. Call until `None`.
     pub fn poll(&mut self, now: Instant) -> Option<Result<Navigation, Refusal>> {
+        if !self.retiring.is_empty() {
+            self.reap(now);
+        }
         if let Some(link) = &self.link {
             // Read before draining: once the worker has exited, all its events are queued.
             let finished = link.is_finished();
@@ -257,8 +325,10 @@ impl CastController {
                         session,
                         receiver_name,
                         nav1,
+                        limits,
                         ..
                     } => {
+                        self.limits = Some(limits);
                         self.gate.begin(session);
                         self.page_due = true;
                         self.page_asked = None;

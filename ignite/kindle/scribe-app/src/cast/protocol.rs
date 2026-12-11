@@ -406,6 +406,8 @@ pub struct Hello {
     pub max_height: u32,
     pub max_body: usize,
     pub caps: Vec<String>,
+    /// The receiver also takes JPEG pages (PNG is required of every receiver).
+    pub jpeg: bool,
 }
 
 impl Hello {
@@ -429,6 +431,7 @@ impl Hello {
             max_height: int_field(h, "max_height", 1, MAX_HEIGHT as i64)? as u32,
             max_body: int_field(h, "max_body", 1, MAX_BODY as i64)? as usize,
             caps: caps_field(h)?,
+            jpeg: formats.iter().any(|f| f == "jpeg"),
         })
     }
 

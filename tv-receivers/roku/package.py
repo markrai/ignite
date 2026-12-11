@@ -58,10 +58,14 @@ def main(argv=None):
                         help="offer to install on an empty development Roku or update Ignite TV")
     parser.add_argument("--zip-only", action="store_true", help="build without offering installation")
     parser.add_argument("--roku-ip", help="use a different private Roku IPv4 address")
+    parser.add_argument("--replace-app", metavar="NAME",
+                        help="authorize replacing this exact other developer app (asks again)")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args(argv)
     if args.roku_ip is not None and (not args.upload_prompt or args.zip_only):
         parser.error("--roku-ip requires installation mode")
+    if args.replace_app is not None and (not args.upload_prompt or args.zip_only):
+        parser.error("--replace-app requires installation mode")
     output = build(args.output)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     print(f"Ignite TV package: {output}")
@@ -71,7 +75,7 @@ def main(argv=None):
         return 0
     from roku_install import InstallError, upload_prompt
     try:
-        if not upload_prompt(output, roku_ip=args.roku_ip):
+        if not upload_prompt(output, roku_ip=args.roku_ip, replace_app=args.replace_app):
             return 0
     except (InstallError, OSError, EOFError, getpass.GetPassWarning) as error:
         print(f"Installation not confirmed: {error}\nThe ZIP is kept: {output}", file=sys.stderr)

@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::time::Instant;
 
-use super::discovery::{self, Discovery, DiscoveryEvent, Found};
+use super::discovery::{self, Discovery, DiscoveryEvent, Found, ProbeThreads};
 use super::pairing::{PairingStore, Pairings};
 use super::remote::{Navigation, Refusal};
 use super::transport::SenderConfig;
@@ -68,6 +68,26 @@ pub struct CastService {
     dropped: Option<String>,
     /// The receiver port (8790; tests use loopback ports).
     port: u16,
+    /// Probe threads of this service's discovery rounds, retiring ones included.
+    probes: ProbeThreads,
+    /// The TV's own rendering of the open book (FT.4D.2d).
+    #[cfg(feature = "reader")]
+    tv: TvLink,
+}
+
+/// The open book, its TV renderer, and the Kindle page turns the TV asked for.
+#[cfg(feature = "reader")]
+#[derive(Default)]
+struct TvLink {
+    book: Option<super::tv::TvBook>,
+    renderer: Option<super::tv::TvRenderer>,
+    /// The book `renderer` renders.
+    rendering: Option<super::tv::TvBook>,
+    /// A renderer still ending (at most one: with the active one, two threads and two books).
+    retiring: Option<super::tv::TvRenderer>,
+    kindle_steps: std::collections::VecDeque<i8>,
+    /// What this service last set `CAST_SPANS` to (it is only written on a change).
+    spans: bool,
 }
 
 impl CastService {
@@ -76,6 +96,8 @@ impl CastService {
         let config = SenderConfig {
             name: SENDER_NAME.into(),
             store: state_dir.to_path_buf(),
+            #[cfg(test)]
+            linger: std::time::Duration::ZERO,
         };
         Self {
             controller: CastController::new(),
@@ -90,12 +112,27 @@ impl CastService {
             phase: Phase::Idle,
             dropped: None,
             port: super::protocol::PORT,
+            probes: ProbeThreads::default(),
+            #[cfg(feature = "reader")]
+            tv: TvLink::default(),
         }
+    }
+
+    /// Probe threads alive now (tests and diagnostics).
+    pub fn probe_threads(&self) -> usize {
+        self.probes.live()
     }
 
     #[cfg(test)]
     pub(crate) fn with_port(mut self, port: u16) -> Self {
         self.port = port;
+        self
+    }
+
+    /// Tests: stopped session workers take `linger` to close.
+    #[cfg(test)]
+    pub(crate) fn with_worker_linger(mut self, linger: std::time::Duration) -> Self {
+        self.config.linger = linger;
         self
     }
 
@@ -166,7 +203,7 @@ impl CastService {
             self.note = Some("Connect the Kindle to Wi-Fi to find TVs.".into());
             return;
         };
-        match Discovery::start_on(&enabled, local, self.port) {
+        match Discovery::start_on(&enabled, local, self.port, &self.probes) {
             Some(round) => {
                 println!("cast_discovery_started");
                 self.note = None;
@@ -180,7 +217,7 @@ impl CastService {
 
     /// Stops a running discovery round (the panel closed, or a receiver was chosen).
     pub fn cancel_discovery(&mut self) {
-        if let Some(round) = self.discovery.take() {
+        if let Some(mut round) = self.discovery.take() {
             round.cancel();
             println!("cast_discovery_cancelled");
             self.changed();
@@ -247,6 +284,8 @@ impl CastService {
         self.poll_discovery();
         let next = self.controller.poll(now);
         self.sync_phase();
+        #[cfg(feature = "reader")]
+        self.poll_tv();
         next
     }
 
@@ -363,8 +402,114 @@ impl CastService {
 }
 
 /// A short, user-facing reason for an ended session.
+#[cfg(feature = "reader")]
+impl CastService {
+    /// The book the reader has open (`None` when it closes). The TV renders it for itself while
+    /// a TV is connected; a different book or typography starts a new renderer.
+    pub fn set_reader_book(&mut self, book: Option<super::tv::TvBook>) {
+        if self.tv.book != book {
+            self.tv.book = book;
+            self.tv.kindle_steps.clear();
+            self.poll_tv();
+        }
+    }
+
+    /// The Kindle displays `view` now. False when no TV renderer follows the book.
+    pub fn tv_show(&mut self, view: super::tv::KindleView) -> bool {
+        self.poll_tv();
+        self.tv.renderer.as_ref().is_some_and(|r| {
+            r.show(view);
+            true
+        })
+    }
+
+    /// A remote page turn for an EPUB: the TV turns its own spread (the Kindle follows). False
+    /// when the TV is not rendering an EPUB (the Kindle then turns, as before).
+    pub fn tv_step(&mut self, direction: i8) -> bool {
+        self.tv
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.is_reflowable() && r.step(direction))
+    }
+
+    /// A Kindle page turn the TV asked for (+1 next, -1 previous), once.
+    pub fn take_kindle_step(&mut self) -> Option<i8> {
+        self.tv.kindle_steps.pop_front()
+    }
+
+    /// TV render threads alive (tests and diagnostics): at most two.
+    pub fn tv_threads(&self) -> usize {
+        usize::from(self.tv.renderer.is_some())
+            + usize::from(self.tv.retiring.as_ref().is_some_and(|r| !r.is_finished()))
+    }
+
+    fn poll_tv(&mut self) {
+        use super::tv::{TvOut, TvRenderer, TvScreen};
+        if self.tv.retiring.as_ref().is_some_and(|r| r.is_finished()) {
+            self.tv.retiring = None;
+        }
+        let limits = self.controller.receiver_limits();
+        let wanted = limits.and(self.tv.book.clone());
+        if self.tv.renderer.is_some() && self.tv.rendering != wanted && self.tv.retiring.is_none() {
+            self.tv.retiring = self.tv.renderer.take();
+            if let Some(retiring) = &self.tv.retiring {
+                retiring.stop();
+            }
+            self.tv.rendering = None;
+            self.tv.kindle_steps.clear();
+            println!("cast_tv_renderer_stopped");
+        }
+        if self.tv.renderer.is_none() && self.tv.retiring.is_none() {
+            if let (Some(book), Some(limits)) = (wanted, limits) {
+                let screen = TvScreen::safe(
+                    limits.max_width,
+                    limits.max_height,
+                    limits.jpeg,
+                    limits.max_body,
+                );
+                match TvRenderer::start(book.clone(), screen) {
+                    Ok(renderer) => {
+                        println!(
+                            "cast_tv_renderer_started reflowable={} screen={}x{}",
+                            book.reflowable, screen.width, screen.height
+                        );
+                        self.tv.renderer = Some(renderer);
+                        self.tv.rendering = Some(book);
+                        // The displayed page is presented again so the new renderer learns it.
+                        self.controller.page_due_again();
+                    }
+                    Err(error) => println!("cast_tv_renderer_failed detail={error}"),
+                }
+            }
+        }
+        let spans = self.tv.renderer.as_ref().is_some_and(|r| r.is_reflowable());
+        if spans != self.tv.spans {
+            self.tv.spans = spans;
+            crate::reader_engine::tv::CAST_SPANS.store(spans, std::sync::atomic::Ordering::Relaxed);
+        }
+        while let Some(out) = self.tv.renderer.as_ref().and_then(|r| r.poll()) {
+            match out {
+                TvOut::Frame(page) => self.controller.publish(page),
+                TvOut::KindleStep(step) => {
+                    if self.tv.kindle_steps.len() < super::tv::MAX_STEPS {
+                        self.tv.kindle_steps.push_back(step);
+                    }
+                }
+                TvOut::Failed(error) => {
+                    // Never a grayscale stand-in: the TV shows nothing new, reading goes on.
+                    println!("cast_tv_render_failed detail={error}");
+                    self.note = Some("The TV could not show this page.".into());
+                    self.changed();
+                }
+            }
+        }
+    }
+}
+
 fn describe_end(reason: &str) -> String {
-    let text = if reason.contains("refused: bad_proof") {
+    let text = if reason == super::transport::STILL_CLOSING {
+        "Still closing the last connection. Try again in a moment."
+    } else if reason.contains("refused: bad_proof") {
         "The code didn't match. Try again."
     } else if reason.contains("(replaced)") {
         "The TV is now showing another device."

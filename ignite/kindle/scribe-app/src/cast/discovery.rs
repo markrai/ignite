@@ -11,10 +11,15 @@
 //! stop before their next address (each finishes within one connect plus one greeting). There is
 //! no background scanning, no listener, no broadcast and no multicast: nothing runs unless
 //! [`Discovery::start`] was called with the experiment's [`Enablement`].
+//!
+//! Rounds cannot pile up (FT.4D.2c): probe threads are counted per owner ([`ProbeThreads`], one
+//! per `CastService`) and capped at [`MAX_PROBE_THREADS`] (one round retiring plus one running). A round started while
+//! cancelled rounds are still winding down keeps its probes queued and spawns them from
+//! [`Discovery::poll`] as threads free up; neither starting nor cancelling ever waits.
 
 use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -28,6 +33,37 @@ pub const PROBE_CONNECT: Duration = Duration::from_millis(400);
 pub const PROBE_HELLO: Duration = Duration::from_millis(1500);
 pub const DISCOVERY_BUDGET: Duration = Duration::from_secs(12);
 pub const MAX_FOUND: usize = 16;
+/// Probe threads alive at once across all rounds, retiring ones included.
+pub const MAX_PROBE_THREADS: usize = 2 * PROBE_WORKERS;
+
+/// The probe threads of every round one owner started, retiring rounds included.
+#[derive(Clone, Default)]
+pub struct ProbeThreads(Arc<AtomicUsize>);
+
+impl ProbeThreads {
+    /// Probe threads alive now.
+    pub fn live(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn acquire(&self) -> Option<ProbeSlot> {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_PROBE_THREADS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| ProbeSlot(Arc::clone(&self.0)))
+    }
+}
+
+/// Counts a live probe thread for as long as it exists.
+struct ProbeSlot(Arc<AtomicUsize>);
+
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// A receiver that answered a probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,15 +91,23 @@ pub struct Discovery {
     started: Instant,
     finished: bool,
     probed: Arc<AtomicU32>,
+    /// Probes not yet given a thread (all threads busy with earlier, cancelled rounds).
+    pending: Vec<Job>,
+    threads: ProbeThreads,
 }
 
 impl Discovery {
     /// Probes the /24 around `local` (a private IPv4 address of this Kindle) for receivers.
-    pub fn start(enabled: &Enablement, local: Ipv4Addr) -> Option<Self> {
-        Self::start_on(enabled, local, PORT)
+    pub fn start(enabled: &Enablement, local: Ipv4Addr, threads: &ProbeThreads) -> Option<Self> {
+        Self::start_on(enabled, local, PORT, threads)
     }
 
-    pub(crate) fn start_on(_enabled: &Enablement, local: Ipv4Addr, port: u16) -> Option<Self> {
+    pub(crate) fn start_on(
+        _enabled: &Enablement,
+        local: Ipv4Addr,
+        port: u16,
+        threads: &ProbeThreads,
+    ) -> Option<Self> {
         if !super::is_private_lan(SocketAddr::from((local, port))) {
             return None;
         }
@@ -82,36 +126,66 @@ impl Discovery {
         let (tx, events) = mpsc::sync_channel(MAX_FOUND + 1);
         let started = Instant::now();
         let workers = Arc::new(AtomicU32::new(0));
-        for index in 0..PROBE_WORKERS {
-            let job = Job {
-                stop: Arc::clone(&stop),
-                hosts: Arc::clone(&hosts),
-                next: Arc::clone(&next),
-                probed: Arc::clone(&probed),
-                found: Arc::clone(&found),
-                workers: Arc::clone(&workers),
-                tx: tx.clone(),
-                deadline: started + DISCOVERY_BUDGET,
-            };
-            workers.fetch_add(1, Ordering::SeqCst);
-            let spawned = thread::Builder::new()
-                .name(format!("ignite-tv-probe-{index}"))
-                .stack_size(64 * 1024)
-                .spawn(move || job.run());
-            if spawned.is_err() {
-                workers.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        if workers.load(Ordering::SeqCst) == 0 {
-            return None;
-        }
-        Some(Self {
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let pending = (0..PROBE_WORKERS)
+            .map(|_| {
+                workers.fetch_add(1, Ordering::SeqCst);
+                Job {
+                    stop: Arc::clone(&stop),
+                    hosts: Arc::clone(&hosts),
+                    next: Arc::clone(&next),
+                    probed: Arc::clone(&probed),
+                    found: Arc::clone(&found),
+                    workers: Arc::clone(&workers),
+                    timed_out: Arc::clone(&timed_out),
+                    tx: tx.clone(),
+                    deadline: started + DISCOVERY_BUDGET,
+                }
+            })
+            .collect();
+        drop(tx);
+        let mut round = Self {
             stop,
             events,
             started,
             finished: false,
             probed,
-        })
+            pending,
+            threads: threads.clone(),
+        };
+        round.spawn_pending();
+        Some(round)
+    }
+
+    /// Gives queued probes a thread while the process-wide cap allows (never waits).
+    fn spawn_pending(&mut self) {
+        if self.stop.load(Ordering::SeqCst) {
+            self.pending.clear();
+            return;
+        }
+        while let Some(job) = self.pending.pop() {
+            let Some(slot) = self.threads.acquire() else {
+                self.pending.push(job);
+                return;
+            };
+            let spawned = thread::Builder::new()
+                .name("ignite-tv-probe".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let _slot = slot;
+                    job.run();
+                });
+            if spawned.is_err() {
+                // The job and its slot were dropped with the closure; the rest stay queued.
+                return;
+            }
+        }
+    }
+
+    /// Probes still waiting for a thread (tests).
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.pending.len()
     }
 
     /// The next result, without blocking. `Done` comes last, exactly once.
@@ -119,6 +193,7 @@ impl Discovery {
         if self.finished {
             return None;
         }
+        self.spawn_pending();
         match self.events.try_recv() {
             Ok(event) => {
                 if matches!(event, DiscoveryEvent::Done { .. }) {
@@ -152,9 +227,10 @@ impl Discovery {
         self.finished
     }
 
-    /// Stops the round now (non-blocking).
-    pub fn cancel(&self) {
+    /// Stops the round now (non-blocking). Queued probes are dropped without running.
+    pub fn cancel(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.pending.clear();
     }
 }
 
@@ -171,19 +247,19 @@ struct Job {
     probed: Arc<AtomicU32>,
     found: Arc<AtomicU32>,
     workers: Arc<AtomicU32>,
+    timed_out: Arc<AtomicBool>,
     tx: SyncSender<DiscoveryEvent>,
     deadline: Instant,
 }
 
 impl Job {
     fn run(self) {
-        let mut timed_out = false;
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
             if Instant::now() >= self.deadline {
-                timed_out = true;
+                self.timed_out.store(true, Ordering::SeqCst);
                 break;
             }
             let index = self.next.fetch_add(1, Ordering::SeqCst) as usize;
@@ -201,11 +277,16 @@ impl Job {
                 }
             }
         }
-        // The last worker out reports the end of the round.
+    }
+}
+
+impl Drop for Job {
+    /// The last job out (run or dropped unrun) reports the end of the round.
+    fn drop(&mut self) {
         if self.workers.fetch_sub(1, Ordering::SeqCst) == 1 {
             let _ = self.tx.try_send(DiscoveryEvent::Done {
                 probed: self.probed.load(Ordering::SeqCst),
-                timed_out,
+                timed_out: self.timed_out.load(Ordering::SeqCst),
             });
         }
     }
@@ -378,8 +459,13 @@ mod tests {
             serve(garbage, Behaviour::Garbage),
         ];
         let started = Instant::now();
-        let mut round =
-            Discovery::start_on(&enabled(), Ipv4Addr::new(127, 0, 0, 10), port).unwrap();
+        let mut round = Discovery::start_on(
+            &enabled(),
+            Ipv4Addr::new(127, 0, 0, 10),
+            port,
+            &ProbeThreads::default(),
+        )
+        .unwrap();
         let mut found = Vec::new();
         let done = loop {
             match round.poll() {
@@ -425,8 +511,13 @@ mod tests {
             eprintln!("loopback addresses busy; skipping");
             return;
         }
-        let mut round =
-            Discovery::start_on(&enabled(), Ipv4Addr::new(127, 0, 0, 100), port).unwrap();
+        let mut round = Discovery::start_on(
+            &enabled(),
+            Ipv4Addr::new(127, 0, 0, 100),
+            port,
+            &ProbeThreads::default(),
+        )
+        .unwrap();
         thread::sleep(Duration::from_millis(100));
         let started = Instant::now();
         round.cancel();
@@ -450,8 +541,87 @@ mod tests {
     }
 
     #[test]
+    fn rapid_refresh_never_piles_up_probe_threads() {
+        // Silent receivers keep each probe waiting for its greeting, so a cancelled round's
+        // threads linger; a greeter next to the Kindle's address must still be found by the
+        // round that is finally left running.
+        let first = TcpListener::bind("127.0.0.151:0").unwrap();
+        let port = first.local_addr().unwrap().port();
+        let mut silent = vec![first];
+        silent.extend((152..=200).filter_map(|host| bind([127, 0, 0, host], port)));
+        let Some(greeter) = bind([127, 0, 0, 149], port) else {
+            eprintln!("loopback addresses busy; skipping");
+            return;
+        };
+        if silent.len() < 2 * PROBE_WORKERS {
+            eprintln!("loopback addresses busy; skipping");
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let greeting = {
+            let stop = Arc::clone(&stop);
+            greeter.set_nonblocking(true).unwrap();
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match greeter.accept() {
+                        Ok((mut sock, _)) => {
+                            let _ = sock.write_all(&hello(7, "Den"));
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+        let threads = ProbeThreads::default();
+        let mut round = None;
+        for _ in 0..8 {
+            let pressed = Instant::now();
+            if let Some(mut previous) = round.take() {
+                Discovery::cancel(&mut previous);
+            }
+            round = Discovery::start_on(&enabled(), Ipv4Addr::new(127, 0, 0, 150), port, &threads);
+            assert!(
+                pressed.elapsed() < Duration::from_millis(50),
+                "Refresh never waits"
+            );
+            assert!(threads.live() <= MAX_PROBE_THREADS, "{}", threads.live());
+            thread::sleep(Duration::from_millis(30));
+        }
+        let mut round = round.unwrap();
+        assert!(
+            round.queued() > 0,
+            "a later round waits for threads instead of adding them"
+        );
+        let deadline = Instant::now() + DISCOVERY_BUDGET + Duration::from_secs(5);
+        let mut found = Vec::new();
+        loop {
+            match round.poll() {
+                Some(DiscoveryEvent::Found(f)) => found.push(f.name),
+                Some(DiscoveryEvent::Done { .. }) => break,
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+            assert!(threads.live() <= MAX_PROBE_THREADS, "{}", threads.live());
+            assert!(Instant::now() < deadline, "the last round completes");
+        }
+        assert_eq!(found, ["Den"]);
+        let deadline = Instant::now() + cancel_bound() + Duration::from_secs(1);
+        while threads.live() > 0 {
+            assert!(Instant::now() < deadline, "every probe thread exits");
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        greeting.join().unwrap();
+        drop(silent);
+    }
+
+    #[test]
     fn only_private_networks_and_addresses() {
-        assert!(Discovery::start(&enabled(), Ipv4Addr::new(8, 8, 8, 8)).is_none());
+        assert!(Discovery::start(
+            &enabled(),
+            Ipv4Addr::new(8, 8, 8, 8),
+            &ProbeThreads::default()
+        )
+        .is_none());
         assert_eq!(
             parse_manual(" 192.168.1.20 "),
             Some("192.168.1.20:8790".parse().unwrap())

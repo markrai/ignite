@@ -305,6 +305,9 @@ struct Immersive {
     /// The casting service revision the controls last reflected (FT.4D.2b).
     #[cfg(feature = "experimental_roku_cast")]
     cast_seen: u64,
+    /// The layout the TV renderer was last told about (FT.4D.2d).
+    #[cfg(feature = "experimental_roku_cast")]
+    cast_layout: Option<PageLayout>,
 }
 
 fn visible_rows(geo: &FbGeometry) -> std::ops::Range<usize> {
@@ -734,6 +737,8 @@ pub(super) fn run(
         },
         #[cfg(feature = "experimental_roku_cast")]
         cast_seen: 0,
+        #[cfg(feature = "experimental_roku_cast")]
+        cast_layout: None,
     };
     let activity_paths = launch.paths.clone();
     let mut mode = ReaderMode::start(launch.paths, SavePolicy::default())
@@ -999,9 +1004,8 @@ pub(super) fn run(
                     Ok((marker, 0)) => {
                         #[cfg(feature = "experimental_roku_cast")]
                         if let Some(service) = devices.cast.as_deref_mut() {
-                            let controller = service.controller_mut();
-                            if controller.wants_pages() {
-                                publish_page(controller, pixels, info.total, &imm);
+                            if service.controller().wants_pages() {
+                                publish_page(service, pixels, info.total, &imm);
                             }
                         }
                         imm.refresh.presented(full, pixels.page);
@@ -1074,6 +1078,7 @@ pub(super) fn run(
     if let Some(service) = devices.cast.as_deref_mut() {
         // Back to the library: keys pressed on the book's pages no longer apply, and the TV
         // stops showing the book (the session itself stays up for the next one).
+        service.set_reader_book(None);
         service
             .controller_mut()
             .enter(crate::cast::remote::Surface::Library);
@@ -1148,6 +1153,11 @@ fn sync_cast(
         return Ok(Follow::None);
     };
     let now = Instant::now();
+    // FT.4D.2d: the TV renders the open book itself, in the reader's current typography.
+    if imm.cast_layout != Some(imm.layout) {
+        imm.cast_layout = Some(imm.layout);
+        service.set_reader_book(Some(tv_book(imm)));
+    }
     // Discovery runs only while the user is choosing a TV.
     if !imm.ui.cast_open() && service.is_discovering() {
         service.cancel_discovery();
@@ -1196,8 +1206,28 @@ fn sync_cast(
 #[cfg(feature = "experimental_roku_cast")]
 fn remote_target(service: &mut crate::cast::service::CastService) -> Option<Target> {
     use crate::cast::remote::Navigation;
+    let kindle_step = |service: &mut crate::cast::service::CastService| {
+        service.take_kindle_step().map(|step| {
+            println!("cast_tv_kindle_follows step={step}");
+            if step > 0 {
+                Target::TurnNext
+            } else {
+                Target::TurnPrevious
+            }
+        })
+    };
+    if let Some(target) = kindle_step(service) {
+        return Some(target);
+    }
     while let Some(next) = service.poll(Instant::now()) {
         match next {
+            // FT.4D.2d: on an EPUB the remote turns the TV's own spread; the Kindle follows
+            // through the turns the TV asks for below.
+            Ok(Navigation::Reader(target @ (Target::TurnNext | Target::TurnPrevious)))
+                if service.tv_step(if target == Target::TurnNext { 1 } else { -1 }) =>
+            {
+                println!("cast_remote_tv target={target:?}");
+            }
             Ok(Navigation::Reader(target)) => {
                 println!("cast_remote target={target:?}");
                 return Some(target);
@@ -1206,35 +1236,40 @@ fn remote_target(service: &mut crate::cast::service::CastService) -> Option<Targ
             Err(refusal) => println!("cast_remote_refused reason={refusal:?}"),
         }
     }
-    None
+    kindle_step(service)
 }
 
-/// Copies the presented document page (never the framebuffer or the controls) for the TV.
+/// Tells the TV renderer which page the Kindle presented (FT.4D.2d). The TV renders that page
+/// (or, for an EPUB, the spread sharing its text) from the document itself: the Kindle's
+/// grayscale pixels are never sent.
 #[cfg(feature = "experimental_roku_cast")]
 fn publish_page(
-    cast: &mut crate::cast::CastController,
+    service: &mut crate::cast::service::CastService,
     pixels: &crate::reader_engine::worker::PagePixels,
     total: u32,
     imm: &Immersive,
 ) {
-    use crate::cast::transport::{OutboundPage, PageKind};
-    let Some(stride) = (pixels.height > 0).then(|| pixels.pixels.len() / pixels.height as usize)
-    else {
-        return;
-    };
     let rtl = imm.fixed.is_some() && imm.preferences.for_book(&imm.book).direction.is_rtl();
-    cast.publish(OutboundPage {
-        kind: PageKind::Book,
-        title: imm.title.clone(),
+    service.tv_show(crate::cast::tv::KindleView {
         page: pixels.page,
         total,
         rtl,
-        width: pixels.width,
-        height: pixels.height,
-        stride,
-        gray: pixels.pixels.to_vec(),
-        epoch: 0,
+        span: pixels.span,
     });
+}
+
+/// The open book as the TV renderer needs it: the reader's typography, never its geometry.
+#[cfg(feature = "experimental_roku_cast")]
+fn tv_book(imm: &Immersive) -> crate::cast::tv::TvBook {
+    let preferences = imm.preferences.for_book(&imm.book);
+    crate::cast::tv::TvBook {
+        path: imm.book.clone(),
+        title: imm.title.clone(),
+        reflowable: imm.fixed.is_none(),
+        style: imm.layout.style,
+        kindle_em: preferences.font.em(),
+        theme: crate::cast::tv::ThemeSource::Kindle,
+    }
 }
 
 /// Loop pacing: poll quickly while anything is happening or queued, and back off after a quiet

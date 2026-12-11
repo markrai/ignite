@@ -6,6 +6,11 @@
 //! over pages (latest wins, one slot), drains a bounded command queue and polls events, all
 //! without blocking. Stopping is bounded: the worker gets [`STOP_BUDGET`] to say BYE and close,
 //! after which the socket is shut down under it and it is detached.
+//!
+//! Retirement is bounded too (FT.4D.2c): a session released from the UI becomes a [`Retiring`]
+//! handle that its owner sweeps without blocking, which shuts the socket of a worker still
+//! running past its stop budget. The owner (`CastController`) keeps at most [`MAX_WORKERS`]
+//! session threads, retiring ones included, and refuses a new connection beyond that.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -36,6 +41,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STOP_BUDGET: Duration = Duration::from_secs(2);
 const READ_SLICE: Duration = Duration::from_millis(100);
 const EVENT_QUEUE: usize = 32;
+/// Session threads alive at once, the active one and those still retiring included.
+pub const MAX_WORKERS: usize = 3;
+/// The reason a connection ends with when [`MAX_WORKERS`] are still alive.
+pub const STILL_CLOSING: &str = "still closing the previous connection";
 /// The receiver forwards at most 10 keys per second; more is a misbehaving peer.
 const KEY_RATE: u32 = 20;
 
@@ -44,6 +53,38 @@ const KEY_RATE: u32 = 20;
 pub enum PageKind {
     Book,
     Notebook,
+}
+
+/// Image formats a PAGE can carry (PROTOCOL.md `PAGE.format`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+        }
+    }
+}
+
+/// An image already encoded for the TV (FT.4D.2d: rendered for the TV in colour).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoded {
+    pub format: ImageFormat,
+    pub bytes: Vec<u8>,
+}
+
+/// The receiver's page limits from its HELLO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverLimits {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_body: usize,
+    pub jpeg: bool,
 }
 
 /// One page for the TV: the rendered document page, never the framebuffer.
@@ -57,6 +98,8 @@ pub struct OutboundPage {
     pub height: u32,
     pub stride: usize,
     pub gray: Vec<u8>,
+    /// When set, the page as encoded for the TV (`width` x `height`); `gray` is then unused.
+    pub encoded: Option<Encoded>,
     /// The navigation epoch when the page was submitted (see `CommandGate::page_sent`).
     pub epoch: u64,
 }
@@ -72,6 +115,8 @@ pub enum CastEvent {
         receiver_name: String,
         paired: bool,
         nav1: bool,
+        /// What the receiver accepts (FT.4D.2d: the TV renders pages to fit).
+        limits: ReceiverLimits,
     },
     /// A PAGE went out with this `seq`, submitted under `epoch`.
     PageSent {
@@ -97,11 +142,56 @@ struct Outbox {
 
 struct Shared {
     stop: AtomicBool,
+    /// Bumped whenever a page taken from the outbox must no longer go out (cleared, stopped):
+    /// the worker checks it again after encoding, which takes a while on the Kindle.
+    generation: AtomicU64,
     outbox: Mutex<Outbox>,
     socket: Mutex<Option<TcpStream>>,
+    /// Tests: holds each page this long between taking and encoding it (a slow Kindle).
+    #[cfg(test)]
+    encode_delay_ms: AtomicU64,
 }
 
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
+/// A released session whose worker may still be running (see [`CastLink::release`]).
+pub struct Retiring {
+    shared: Arc<Shared>,
+    worker: JoinHandle<()>,
+    cut_after: Instant,
+    cut: bool,
+}
+
+impl Retiring {
+    /// Never blocks. Joins the worker once it has exited (true) and otherwise, past the stop
+    /// budget, shuts its socket so a write stuck on a dead receiver returns.
+    pub fn reap(&mut self, now: Instant) -> bool {
+        if self.worker.is_finished() {
+            return true;
+        }
+        if !self.cut && now >= self.cut_after {
+            self.cut_now();
+        }
+        false
+    }
+
+    /// Shuts the socket now (Exit), without waiting for the worker.
+    pub fn cut_now(&mut self) {
+        cut_socket(&self.shared);
+        self.cut = true;
+    }
+
+    pub fn into_join(self) {
+        let _ = self.worker.join();
+    }
+}
+
+fn cut_socket(shared: &Shared) {
+    if let Ok(socket) = shared.socket.lock() {
+        if let Some(socket) = socket.as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
 
 /// A running session. Dropping it stops the session within the bound.
 pub struct CastLink {
@@ -119,6 +209,9 @@ pub struct CastLink {
 pub struct SenderConfig {
     pub name: String,
     pub store: PathBuf,
+    /// Tests: how long a stopped worker takes to close (a receiver slow to let go).
+    #[cfg(test)]
+    pub linger: Duration,
 }
 
 impl CastLink {
@@ -128,8 +221,11 @@ impl CastLink {
         let session = SESSIONS.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             outbox: Mutex::new(Outbox::default()),
             socket: Mutex::new(None),
+            #[cfg(test)]
+            encode_delay_ms: AtomicU64::new(0),
         });
         let (event_tx, events) = mpsc::sync_channel(EVENT_QUEUE);
         let (command_tx, commands) = mpsc::sync_channel(COMMAND_QUEUE);
@@ -152,6 +248,8 @@ impl CastLink {
                     Ok(()) => "stopped".to_owned(),
                     Err(error) => describe(&error),
                 };
+                #[cfg(test)]
+                thread::sleep(worker.config.linger);
                 worker.close();
                 worker.emit(CastEvent::Ended { reason });
                 let _ = done_tx.send(());
@@ -183,12 +281,22 @@ impl CastLink {
         }
     }
 
-    /// Removes the page from the TV (document closed, display ownership lost).
+    /// Removes the page from the TV (document closed, display ownership lost). A page already
+    /// taken by the worker and still encoding is dropped rather than sent.
     pub fn clear(&self, reason: &str) {
         if let Ok(mut outbox) = self.shared.outbox.lock() {
             outbox.page = None;
             outbox.clear = Some(reason.chars().take(64).collect());
+            self.shared.generation.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Tests: makes the worker hold each page `delay` before encoding it.
+    #[cfg(test)]
+    pub(crate) fn delay_encoding(&self, delay: Duration) {
+        self.shared
+            .encode_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// The pairing code the user typed on the Kindle.
@@ -218,16 +326,30 @@ impl CastLink {
         self.stop_now()
     }
 
-    /// Ends the session without waiting (UI thread, FT.4D.2b): the worker is told to stop and
-    /// detached. It says BYE and exits within one read slice on a live connection, and within
-    /// [`CONNECT_TIMEOUT`] or [`WRITE_TIMEOUT`] when the network is stuck.
-    pub fn release(mut self) {
+    /// Ends the session without waiting (UI thread): the worker is told to stop and handed back
+    /// as a [`Retiring`] for the owner to sweep. It says BYE and exits within one read slice on
+    /// a live connection; one stuck writing to a dead receiver has its socket shut by
+    /// [`Retiring::reap`] after [`STOP_BUDGET`]; one still connecting gives up within
+    /// [`CONNECT_TIMEOUT`].
+    pub fn release(mut self) -> Option<Retiring> {
+        self.halt();
+        let worker = self.worker.take()?;
+        Some(Retiring {
+            shared: Arc::clone(&self.shared),
+            worker,
+            cut_after: Instant::now() + STOP_BUDGET,
+            cut: false,
+        })
+    }
+
+    /// Tells the worker to stop; nothing taken from the outbox goes out after this.
+    fn halt(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        drop(self.worker.take());
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn stop_now(&mut self) -> bool {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.halt();
         let Some(worker) = self.worker.take() else {
             return true;
         };
@@ -237,11 +359,7 @@ impl CastLink {
         };
         if !clean {
             // Unblock a write stuck on a dead peer; the worker then exits on its own.
-            if let Ok(socket) = self.shared.socket.lock() {
-                if let Some(socket) = socket.as_ref() {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
-            }
+            cut_socket(&self.shared);
             return false;
         }
         let _ = worker.join();
@@ -326,6 +444,12 @@ impl Worker {
             receiver_name: hello.name.clone(),
             paired,
             nav1,
+            limits: ReceiverLimits {
+                max_width: hello.max_width,
+                max_height: hello.max_height,
+                max_body: hello.max_body,
+                jpeg: hello.jpeg,
+            },
         });
         self.serve(&mut conn, &hello, &auth, nav1)
     }
@@ -375,10 +499,13 @@ impl Worker {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let hello = Hello::parse(&self.read_required(conn, deadline)?)?;
         let store = PairingStore::new(&self.config.store);
-        let mut pairings = store.load();
+        // The receiver id from HELLO picks the key; the address this connection used never does.
+        let pairings = store.load();
         let sender = match &pairings.sender {
             Some(sender) => sender.clone(),
-            None => super::random_id().map_err(|e| ProtocolError::Io(e.to_string()))?,
+            None => store
+                .sender_id(|| super::random_id().ok())
+                .map_err(ProtocolError::Io)?,
         };
         let nonce = super::random_id().map_err(|e| ProtocolError::Io(e.to_string()))?;
         let ctx = p::context(&hello.receiver, &sender, &hello.nonce, &nonce);
@@ -443,8 +570,7 @@ impl Worker {
                 "receiver failed to prove the pairing key",
             ));
         }
-        pairings.sender = Some(sender);
-        pairings.remember(Pairing {
+        let pairing = Pairing {
             receiver: hello.receiver.clone(),
             name: hello.name.clone(),
             key,
@@ -452,9 +578,13 @@ impl Worker {
                 SocketAddr::V4(v4) => Some(v4),
                 SocketAddr::V6(_) => None,
             },
+        };
+        // Merged into the file as it is now: another session may have saved meanwhile. A failed
+        // save only means pairing again next time.
+        let _ = store.update(|pairings| {
+            pairings.sender.get_or_insert(sender);
+            pairings.remember(pairing);
         });
-        // A failed save only means pairing again next time.
-        let _ = store.save(&pairings);
         Ok((hello, SessionKey { key, session }, paired))
     }
 
@@ -521,13 +651,15 @@ impl Worker {
                 );
                 return Ok(());
             }
-            let (page, clear) = match self.shared.outbox.lock() {
+            let (page, clear, generation) = match self.shared.outbox.lock() {
                 Ok(mut outbox) => {
                     let clear = outbox.clear.take();
+                    let generation = self.shared.generation.load(Ordering::SeqCst);
                     // One PAGE awaiting SHOWN at a time; a receiver that never answers is given
                     // a while before the next page goes anyway.
                     let ready = awaiting.is_none_or(|(_, at)| at.elapsed() > SILENCE_LIMIT / 3);
-                    (if ready { outbox.page.take() } else { None }, clear)
+                    let page = if ready { outbox.page.take() } else { None };
+                    (page, clear, generation)
                 }
                 Err(_) => return Err(ProtocolError::Io("outbox poisoned".into())),
             };
@@ -549,8 +681,29 @@ impl Worker {
                     stride: page.stride,
                     pixels: &page.gray,
                 };
-                match encode_page(&gray, hello.max_width, hello.max_height, hello.max_body) {
-                    Some((width, height, png)) => {
+                #[cfg(test)]
+                thread::sleep(Duration::from_millis(
+                    self.shared.encode_delay_ms.load(Ordering::SeqCst),
+                ));
+                let encoded = match page.encoded {
+                    // Rendered for this receiver: only checked against what it accepts.
+                    Some(Encoded { format, bytes }) => (page.width <= hello.max_width
+                        && page.height <= hello.max_height
+                        && page.width > 0
+                        && page.height > 0
+                        && bytes.len() <= hello.max_body
+                        && (format == ImageFormat::Png || hello.jpeg))
+                        .then_some((page.width, page.height, bytes, format)),
+                    None => encode_page(&gray, hello.max_width, hello.max_height, hello.max_body)
+                        .map(|(w, h, png)| (w, h, png, ImageFormat::Png)),
+                };
+                // Encoding takes a while on the Kindle: a page cleared or stopped meanwhile is
+                // dropped, never sent after the fact.
+                if self.stopping() || self.shared.generation.load(Ordering::SeqCst) != generation {
+                    continue;
+                }
+                match encoded {
+                    Some((width, height, png, format)) => {
                         let fields = header([
                             (
                                 "kind",
@@ -567,7 +720,7 @@ impl Worker {
                             ("page", page.page.min(page.total.saturating_sub(1)).into()),
                             ("total", page.total.max(1).into()),
                             ("direction", if page.rtl { "rtl" } else { "ltr" }.into()),
-                            ("format", "png".into()),
+                            ("format", format.name().into()),
                             ("width", width.into()),
                             ("height", height.into()),
                         ]);

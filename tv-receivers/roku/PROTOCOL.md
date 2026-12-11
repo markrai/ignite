@@ -20,7 +20,11 @@ implementation (FT.4D.2 onwards).
   `cast/discovery.rs`) uses at most 16 concurrent attempts, 400 ms per connect, 1.5 s for the
   greeting, at most 16 results and 12 s per round; it is cancellable and never runs in the
   background, and there is no broadcast, multicast or listener. A typed private IPv4 address is the
-  fallback.
+  fallback. Repeated Refresh cannot pile up probes (FT.4D.2c): at most 32 probe threads exist,
+  a cancelled round's included, and a new round waits for free threads rather than adding them.
+- On the Kindle, stopping or replacing a session never waits on the network, and at most 3 session
+  threads exist, sessions still closing included. A worker still writing after the 2 s stop budget
+  has its socket shut; a new connection beyond the bound is refused at once ("still closing").
 
 ## Framing
 
@@ -113,7 +117,11 @@ cannot verify, so stale and replayed frames are rejected.
 | 11 | `SHOWN` | R→S | `seq`, `page_seq` (the `PAGE` now displayed) | — |
 
 - **Pages.** An image is at most `max_width` × `max_height` pixels and `max_body` bytes, in a format
-  `HELLO` offered. The sender fits the page inside that box keeping its aspect ratio. It sends a page
+  `HELLO` offered. The sender fits the page inside that box keeping its aspect ratio. The Roku
+  receiver shows pages in its action-safe area (93%, 1784 × 1004 at 1080p, clear of overscan), so
+  the Kindle (FT.4D.2d) renders pages for exactly that size, in colour from the document: PDF and
+  CBZ pages whole and uninverted, EPUB laid out for the TV in landscape columns in the Kindle's
+  theme; PNG for text, JPEG for artwork when `HELLO` offers it. It sends a page
   only when the content shown changes, and has at most one `PAGE` awaiting `SHOWN`; a newer page
   replaces one not yet sent. `SHOWN` reports the page displayed. A page that cannot be decoded is
   answered `ERROR protocol`, and the receiver shows nothing rather than a stale page.
@@ -154,6 +162,10 @@ cannot verify, so stale and replayed frames are rejected.
 - MAC comparisons on the receiver are not constant time (BrightScript string comparison).
 - The Kindle remembers, per receiver id, the private address it last answered on, only to list it
   again without discovery. Keys are still chosen by the id the receiver's `HELLO` announces.
+- The Kindle's pairing file sits beside `preferences.json` in Ignite's sync state directory on
+  `/mnt/us` (`/mnt/us/scribe-app/state/sync/`). Sync never uploads it and restoring from the server
+  does not carry it, but that storage is the Kindle's USB-visible user storage, where file modes
+  do not protect it: anyone with USB access to the Kindle can copy the pairing keys.
 
 ### Hardening requirements (open)
 
@@ -175,6 +187,9 @@ these must be addressed (each needs a new protocol version or capability, plus r
 4. **Transport confidentiality.** Pages and keys cross the LAN in clear (MAC-authenticated only).
    A confidential transport (an AEAD keyed from the pairing, or TLS with pinned pairing keys) is
    required, within what BrightScript can implement.
+5. **Pairing key storage.** The Kindle keeps pairing keys on USB-visible user storage (see above).
+   They belong in root-only internal storage (outside `/mnt/us`), or must be wrapped by a key that
+   is not on `/mnt/us`.
 
 ## Test vectors
 

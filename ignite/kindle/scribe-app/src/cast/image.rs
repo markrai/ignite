@@ -102,21 +102,46 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 /// An 8-bit grayscale PNG of tightly packed rows.
 pub fn png_gray(width: u32, height: u32, rows: &[u8]) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 || rows.len() != width as usize * height as usize {
+    png(width, height, 1, rows)
+}
+
+/// An 8-bit RGB PNG of tightly packed rows (FT.4D.2d: colour pages for the TV).
+pub fn png_rgb(width: u32, height: u32, rows: &[u8]) -> Option<Vec<u8>> {
+    png(width, height, 3, rows)
+}
+
+fn png(width: u32, height: u32, channels: usize, rows: &[u8]) -> Option<Vec<u8>> {
+    let row_bytes = (width as usize).checked_mul(channels)?;
+    if width == 0 || height == 0 || rows.len() != row_bytes.checked_mul(height as usize)? {
         return None;
     }
     let mut raw = Vec::with_capacity(rows.len() + height as usize);
-    for row in rows.chunks_exact(width as usize) {
-        raw.push(0); // filter: none
-        raw.extend_from_slice(row);
+    if channels == 1 {
+        for row in rows.chunks_exact(row_bytes) {
+            raw.push(0); // filter: none
+            raw.extend_from_slice(row);
+        }
+    } else {
+        // Sub filter: flat page backgrounds and text compress far better than unfiltered RGB.
+        for row in rows.chunks_exact(row_bytes) {
+            raw.push(1);
+            raw.extend_from_slice(&row[..channels]);
+            raw.extend(
+                row[channels..]
+                    .iter()
+                    .zip(row)
+                    .map(|(&now, &left)| now.wrapping_sub(left)),
+            );
+        }
     }
     let mut z = ZlibEncoder::new(Vec::new(), Compression::new(6));
     z.write_all(&raw).ok()?;
+    drop(raw);
     let compressed = z.finish().ok()?;
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    ihdr.extend_from_slice(&[8, if channels == 1 { 0 } else { 2 }, 0, 0, 0]);
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     chunk(&mut png, b"IHDR", &ihdr);
     chunk(&mut png, b"IDAT", &compressed);

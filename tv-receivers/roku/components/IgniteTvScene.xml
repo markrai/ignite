@@ -5,8 +5,9 @@
     <children>
         <Rectangle width="1920" height="1080" color="0x101010FF" />
 
-        <!-- The page fills the screen height, keeping its aspect ratio. -->
-        <Poster id="page" width="1920" height="1080" loadDisplayMode="scaleToFit" visible="false" />
+        <!-- The page fits the action-safe area (93%, clear of TV overscan), keeping its aspect
+             ratio. Senders render pages to exactly this size (PROTOCOL.md, "Pages"). -->
+        <Poster id="page" translation="[68,38]" width="1784" height="1004" loadDisplayMode="scaleToFit" visible="false" />
 
         <Group id="waiting">
             <Poster translation="[705,250]" width="510" height="173" uri="pkg:/images/wordmark.png" />

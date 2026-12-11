@@ -33,6 +33,9 @@ pub struct PagePixels {
     pub pixels: Box<[u8]>,
     pub render_elapsed: Duration,
     pub copy_elapsed: Duration,
+    /// The page's text, while a TV follows the book (FT.4D.2d).
+    #[cfg(feature = "experimental_roku_cast")]
+    pub span: Option<super::tv::TextSpan>,
 }
 
 #[derive(Debug)]
@@ -348,6 +351,8 @@ fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> Pa
         pixels,
         render_elapsed,
         copy_elapsed,
+        #[cfg(feature = "experimental_roku_cast")]
+        span: None,
     }
 }
 
@@ -375,7 +380,13 @@ fn execute_page(
             session.invalidate_render();
             return Ok(None);
         }
-        Ok(Some(owned_pixels(*id, rendered, render_elapsed)))
+        #[cfg_attr(not(feature = "experimental_roku_cast"), allow(unused_mut))]
+        let mut pixels = owned_pixels(*id, rendered, render_elapsed);
+        #[cfg(feature = "experimental_roku_cast")]
+        if super::tv::CAST_SPANS.load(Ordering::Relaxed) {
+            pixels.span = session.text_span(pixels.page);
+        }
+        Ok(Some(pixels))
     })();
     if !current() {
         return Reply::PageCancelled(request.id);

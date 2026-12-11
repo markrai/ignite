@@ -4,11 +4,17 @@
 //! Each pairing also remembers the private-LAN address the receiver last answered on (FT.4D.2b),
 //! only so the receiver list can offer it before (or without) discovery. The address is a hint:
 //! keys are still chosen by the receiver id its HELLO announces.
+//!
+//! Writers are serialized (FT.4D.2c): session workers can overlap while an earlier one retires,
+//! so every change is a read-modify-write under one process-wide lock ([`PairingStore::update`])
+//! and the sender id is created once under the same lock ([`PairingStore::sender_id`]). Readers
+//! need no lock: the file is replaced by rename, so a read sees one whole version.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -18,6 +24,9 @@ use super::protocol::{hex, is_hex_id, unhex};
 pub const PAIRINGS_FILE: &str = "ignite-tv-pairings.json";
 const MAX_FILE: u64 = 64 * 1024;
 const MAX_RECEIVERS: usize = 16;
+
+/// Serializes every write to a pairing file (and its shared temporary name) in this process.
+static WRITER: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pairing {
@@ -144,7 +153,42 @@ impl PairingStore {
         Pairings { sender, receivers }
     }
 
+    /// This Kindle's sender id, created and saved on first use. Concurrent first uses agree on
+    /// one id, so a pairing made by any session matches the id the others present.
+    pub fn sender_id(&self, fresh: impl FnOnce() -> Option<String>) -> Result<String, String> {
+        let _writer = WRITER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pairings = self.load();
+        if let Some(sender) = &pairings.sender {
+            return Ok(sender.clone());
+        }
+        let sender = fresh().filter(|s| is_hex_id(s)).ok_or("no sender id")?;
+        pairings.sender = Some(sender.clone());
+        self.write(&pairings)?;
+        Ok(sender)
+    }
+
+    /// Applies `change` to the stored pairings as they are now (not as some earlier load saw
+    /// them) and saves the result, all under the writer lock.
+    pub fn update(&self, change: impl FnOnce(&mut Pairings)) -> Result<(), String> {
+        let _writer = WRITER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pairings = self.load();
+        change(&mut pairings);
+        self.write(&pairings)
+    }
+
+    /// Replaces the whole file (tests and tools; sessions use [`Self::update`]).
     pub fn save(&self, pairings: &Pairings) -> Result<(), String> {
+        let _writer = WRITER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.write(pairings)
+    }
+
+    fn write(&self, pairings: &Pairings) -> Result<(), String> {
         let dir = self.path.parent().ok_or("pairing store has no directory")?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let receivers: Vec<Value> = pairings
@@ -301,5 +345,38 @@ mod tests {
             assert_eq!(store.load(), Pairings::default(), "symlinks are refused");
         }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn overlapping_sessions_never_lose_a_pairing_or_split_the_sender_id() {
+        // Sessions retiring while a new one pairs used to load, change and save the same file
+        // (and temporary name) unsynchronized, so one could drop the other's pairing.
+        let dir = dir("overlap");
+        let store = PairingStore::new(&dir);
+        let mut handles = Vec::new();
+        for n in 0..12u8 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = PairingStore::new(&dir);
+                let fresh = crate::cast::protocol::hex(&[n + 1; 16]);
+                let sender = store.sender_id(|| Some(fresh)).unwrap();
+                store
+                    .update(|p| {
+                        p.sender.get_or_insert(sender.clone());
+                        p.remember(pairing(n));
+                    })
+                    .unwrap();
+                let _ = store.load();
+                sender
+            }));
+        }
+        let senders: std::collections::BTreeSet<String> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(senders.len(), 1, "every session presents one sender id");
+        let loaded = store.load();
+        assert_eq!(loaded.sender.as_ref(), senders.iter().next());
+        assert_eq!(loaded.receivers.len(), 12, "no pairing lost");
+        assert!(!dir.join(format!("{PAIRINGS_FILE}.tmp")).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

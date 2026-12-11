@@ -67,6 +67,18 @@ class PackageTests(unittest.TestCase):
             self.assertIsNotNone(scene.find(".//ReceiverTask"))
             self.assertIn("pkg:/images/wordmark.png", archive.read("components/IgniteTvScene.xml").decode())
 
+    def test_pages_fit_the_overscan_safe_area(self):
+        from xml.etree import ElementTree
+        scene = ElementTree.parse(ROOT / "components" / "IgniteTvScene.xml").getroot()
+        page = next(p for p in scene.iter("Poster") if p.get("id") == "page")
+        x, y = (int(v) for v in page.get("translation").strip("[]").split(","))
+        w, h = int(page.get("width")), int(page.get("height"))
+        self.assertEqual((x, y, w, h), (68, 38, 1784, 1004))
+        self.assertEqual((2 * x + w, 2 * y + h), (1920, 1080), "centred")
+        self.assertGreaterEqual(x / 1920, 0.035)
+        self.assertGreaterEqual(y / 1080, 0.035)
+        self.assertEqual(page.get("loadDisplayMode"), "scaleToFit")
+
     def test_no_credentials_and_no_runtime_tie_to_fitbaus(self):
         with ZipFile(package.build(self.out / "p.zip")) as archive:
             for name in archive.namelist():
@@ -140,6 +152,43 @@ class InstallerTests(unittest.TestCase):
                 secret=lambda _: self.fail("must not request credentials"),
                 installer=lambda *a: calls.append(a), query=lambda a: reported))
             self.assertEqual(calls, [])
+
+    def test_authorized_replacement_needs_the_exact_name_twice(self):
+        other = "Fitbaus Read Along TV"
+        # Authorized for a different name: preserved, no credentials asked.
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50"),
+            secret=lambda _: self.fail("must not request credentials"),
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: other,
+            replace_app="Other app"))
+        # Authorized, but the typed confirmation differs: preserved.
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50", "yes"),
+            secret=lambda _: self.fail("must not request credentials"),
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: other,
+            replace_app=other))
+        # Unknown app stays protected even when a replacement is authorized.
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50"),
+            secret=lambda _: self.fail("must not request credentials"),
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: None,
+            replace_app=other))
+        # The app changing between the check and the upload still aborts.
+        states = iter((other, "Another app"))
+        self.assertFalse(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50", other), secret=lambda _: "pw",
+            installer=lambda *a: self.fail("must not upload"), query=lambda a: next(states),
+            replace_app=other))
+        # Both confirmations given: installed.
+        calls = []
+        self.assertTrue(roku_install.upload_prompt(
+            self.archive, prompt=self.answers("y", "192.168.1.50", other), secret=lambda _: "pw",
+            installer=lambda *a: calls.append(a), query=lambda a: other, replace_app=other))
+        self.assertEqual(len(calls), 1)
+        for bad in ("", "  ", "Ignite TV"):
+            with self.assertRaises(roku_install.InstallError):
+                roku_install.upload_prompt(self.archive, prompt=self.answers("y"),
+                                           query=lambda a: other, replace_app=bad)
 
     def test_updating_ignite_tv_requires_confirmation(self):
         self.assertFalse(roku_install.upload_prompt(
