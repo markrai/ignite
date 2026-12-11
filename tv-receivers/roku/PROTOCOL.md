@@ -1,4 +1,8 @@
-# Ignite TV protocol, version 1 (`IGTV/1`), with the `nav1` capability
+# Ignite TV protocol: `IGTV/1` frames, the `IGTV/2` handshake, and the `nav1` capability
+
+Since FT.4D RC the handshake is version 2: everything negotiated is bound into the handshake MACs,
+and a receiver announcing the version 1 handshake is refused, never downgraded. Frames are
+unchanged (frame `version` stays `1`).
 
 Ignite TV shows the page open on a Kindle running Ignite on a Roku on the same LAN, and returns
 the Roku remote's navigation keys to the Kindle. This document is the contract between the Roku
@@ -49,7 +53,7 @@ bounds, MAC, sequence) ends the connection. Neither side buffers more than one f
 
 | Type | Name | Direction | Header fields |
 |---|---|---|---|
-| 1 | `HELLO` | R→S | `proto` 1, `receiver` (32 hex), `name` (≤64), `nonce` (32 hex), `max_width` 1920, `max_height` 1080, `max_body` 4194304, `formats` `["png","jpeg"]`, optional `caps` |
+| 1 | `HELLO` | R→S | `proto` 2, `receiver` (32 hex), `name` (≤64), `nonce` (32 hex), `max_width` 1920, `max_height` 1080, `max_body` 4194304, `formats` `["png","jpeg"]`, optional `caps` |
 | 2 | `AUTH` | S→R | `sender` (32 hex), `name` (≤64), `nonce` (32 hex), `mac` (64 hex), optional `caps` |
 | 3 | `PAIR` | S→R | `sender`, `name`, `nonce`, optional `caps` |
 | 4 | `PAIR_PROOF` | S→R | `mac` |
@@ -60,21 +64,37 @@ Identifiers and nonces are 16 random bytes in lowercase hex. Let
 `ctx = receiver + "|" + sender + "|" + nonce_r + "|" + nonce_s` (ASCII; `nonce_r` from `HELLO`,
 `nonce_s` from `AUTH` or `PAIR`). All MACs are HMAC-SHA256, written as lowercase hex in headers.
 
+**Bound negotiation (IGTV/2).** Both sides bind what was offered into every handshake MAC:
+
+- `offer_r = "proto=2;max_width=" + W + ";max_height=" + H + ";max_body=" + B + ";formats=" + F + ";caps=" + C`,
+  from the receiver's `HELLO` (decimal integers; `F` and `C` the `formats` and `caps` sorted
+  bytewise and joined with `,`, empty when absent);
+- `offer_s = "caps=" + C_s`, the sender's `AUTH` or `PAIR` `caps`, sorted and joined the same way;
+- `bctx = ctx + "|" + offer_r + "|" + offer_s`.
+
+The receiver computes `offer_r` from what it sent and `offer_s` from what it received; the sender
+the reverse. If anything was changed on the way (a capability stripped or added, a limit or format
+altered, `proto` rewritten), the two sides compute different `bctx` and the handshake fails.
+Capability and format names are tokens, `[a-z0-9][a-z0-9._-]{0,15}`, so the joined form is
+unambiguous; anything else ends the connection. A sender refuses a `HELLO` whose `proto` is not 2
+("update Ignite TV") and sends nothing further.
+
 **Known sender.** The sender holds a 32-byte key for this receiver and sends
-`AUTH.mac = HMAC(key, "IGTV1|auth|" + ctx)`. If the receiver knows the sender and the MAC is right,
-it answers `WELCOME`. Otherwise it answers `ERROR unpaired`, and the sender may pair on the same
-connection.
+`AUTH.mac = HMAC(key, "IGTV2|auth|" + bctx)`. If the receiver knows the sender and the MAC is
+right, it answers `WELCOME`. Otherwise it answers `ERROR unpaired`, and the sender may pair on the
+same connection.
 
 **Pairing (explicit authorization).** After `PAIR`, the receiver shows a fresh 6-digit code on the
-TV. The user types it on the Kindle, which sends `PAIR_PROOF.mac = HMAC(code, "IGTV1|pair|" + ctx)`,
+TV. The user types it on the Kindle, which sends `PAIR_PROOF.mac = HMAC(code, "IGTV2|pair|" + bctx)`,
 with the code's ASCII digits as the HMAC key. On success both sides store
-`key = HMAC(code, "IGTV1|key|" + ctx)` (32 bytes) for this receiver/sender pair, and the receiver
-answers `WELCOME` with `paired: true`. A wrong proof is answered `ERROR bad_proof` and ends the
+`key = HMAC(code, "IGTV1|key|" + ctx)` (32 bytes; unchanged from IGTV/1 and over the plain `ctx`,
+so pairings made before IGTV/2 stay valid) for this receiver/sender pair, and the receiver answers
+`WELCOME` with `paired: true`. A wrong proof is answered `ERROR bad_proof` and ends the
 connection, and with it that code. The code is shown for at most 120 s.
 
-**Welcome.** `WELCOME.mac = HMAC(key, "IGTV1|welcome|" + ctx + "|" + session)`. The sender
-verifies it, which proves the receiver holds the key too, and only then sends content. `session`
-is fresh per connection.
+**Welcome.** `WELCOME.mac = HMAC(key, "IGTV2|welcome|" + bctx + "|" + session)`. The sender
+verifies it, which proves the receiver holds the key and saw the same offers, and only then sends
+content. `session` is fresh per connection.
 
 The handshake must complete within 30 s (or within the 120 s pairing window).
 
@@ -84,12 +104,11 @@ pairings locally, keyed by receiver id, never by address.
 ## Capabilities
 
 Additions that older peers cannot interpret are negotiated, never assumed. `HELLO`, `AUTH` and
-`PAIR` may carry `caps`, an array of at most 8 ASCII strings of 1 to 16 characters. A missing
-`caps` is the IGTV/1 baseline; a `caps` that is not such an array ends the connection; unknown
-names are ignored. A capability is in force for a session only when **both** the receiver's
-`HELLO` and the sender's `AUTH` or `PAIR` name it. `caps` is not covered by the handshake MACs
-(which are unchanged from IGTV/1), so it only ever enables behaviour both ends already
-authenticate per frame; it never weakens a check.
+`PAIR` may carry `caps`, an array of at most 8 tokens. A missing `caps` is the baseline; a `caps`
+that is not such an array ends the connection; unknown names are ignored (but still bound). A
+capability is in force for a session only when **both** the receiver's `HELLO` and the sender's
+`AUTH` or `PAIR` name it. Both lists are inside the handshake MACs (IGTV/2), so neither can be
+stripped or added on the way.
 
 | Name | Since | Effect when both sides name it |
 |---|---|---|
@@ -125,6 +144,12 @@ cannot verify, so stale and replayed frames are rejected.
   only when the content shown changes, and has at most one `PAGE` awaiting `SHOWN`; a newer page
   replaces one not yet sent. `SHOWN` reports the page displayed. A page that cannot be decoded is
   answered `ERROR protocol`, and the receiver shows nothing rather than a stale page.
+- **Revocation.** A sender that forgets a receiver deletes its key, and if a session with that
+  receiver is open, closes it with `BYE` reason `forgotten`. The receiver then deletes its pairing
+  with that sender. `BYE` is MAC-authenticated, so only a holder of the key can revoke it. The
+  receiver can also forget every sender at once (Roku: OPTIONS on the waiting screen, then OK),
+  offered only while no sender is connected. A revoked key fails at the next handshake
+  (`ERROR unpaired`), and pairing needs a new code.
 - **Clearing.** `CLEAR` removes the page from the TV (the sender closed a document or stopped
   sharing). `BYE` ends the session. In both cases, and whenever a session ends for any other reason,
   the receiver removes the page and the images it stored.
@@ -162,34 +187,52 @@ cannot verify, so stale and replayed frames are rejected.
 - MAC comparisons on the receiver are not constant time (BrightScript string comparison).
 - The Kindle remembers, per receiver id, the private address it last answered on, only to list it
   again without discovery. Keys are still chosen by the id the receiver's `HELLO` announces.
-- The Kindle's pairing file sits beside `preferences.json` in Ignite's sync state directory on
-  `/mnt/us` (`/mnt/us/scribe-app/state/sync/`). Sync never uploads it and restoring from the server
-  does not carry it, but that storage is the Kindle's USB-visible user storage, where file modes
-  do not protect it: anyone with USB access to the Kindle can copy the pairing keys.
+- The Kindle keeps its pairing keys in root-only internal storage, `/var/local/ignite-tv/`
+  (directory 0700, file 0600, refused if it is a symlink or another user's), outside the
+  USB-visible `/mnt/us`, outside Ignite's data backup and outside every sync directory. A file
+  left in the old location (`/mnt/us/scribe-app/state/sync/ignite-tv-pairings.json`) is moved
+  there once and deleted. A setup whose state is elsewhere on `/mnt/us` (a QA namespace) cannot
+  pair rather than keep keys on USB storage. Uninstalling Ignite leaves the keys in place, like
+  the rest of its state; "Forget TV" deletes them.
 
-### Hardening requirements (open)
+### Hardening requirements
 
-IGTV/1 with `nav1` is an experimental, trusted-LAN-only boundary. It makes no claim of
-confidentiality or of resistance to a captured pairing exchange. Before any non-experimental use,
-these must be addressed (each needs a new protocol version or capability, plus receiver work):
+Ignite TV remains an experimental, trusted-LAN-only boundary. Status (FT.4D RC):
 
-1. **Authenticated capability negotiation.** `caps` is outside the handshake MACs, so an on-path
-   attacker can strip or add `nav1`. Today that only changes which keys a receiver forwards (each
-   KEY is still MAC-checked and gated by the Kindle), but capabilities must be bound into the
-   `AUTH`/`PAIR`/`WELCOME` MACs before any capability carries authority.
-2. **Pairing revocation.** Neither side can list or revoke pairings from its UI: the Kindle's
-   `ignite-tv-pairings.json` and the Roku registry section `ignite_tv` are cleared only by deleting
-   them. Users need "Forget this TV" / "Forget this Kindle", and a revoked key must stop working
-   at the next handshake.
-3. **Stronger pairing.** A 6-digit code with an HMAC proof is brute-forceable offline (10⁶
-   candidates) from one captured exchange. Pairing needs a PAKE (e.g. SPAKE2/CPace) or a longer,
-   higher-entropy code with a slow KDF.
-4. **Transport confidentiality.** Pages and keys cross the LAN in clear (MAC-authenticated only).
-   A confidential transport (an AEAD keyed from the pairing, or TLS with pinned pairing keys) is
-   required, within what BrightScript can implement.
-5. **Pairing key storage.** The Kindle keeps pairing keys on USB-visible user storage (see above).
-   They belong in root-only internal storage (outside `/mnt/us`), or must be wrapped by a key that
-   is not on `/mnt/us`.
+1. **Authenticated capability negotiation: done (IGTV/2).** Offers and caps are bound into every
+   handshake MAC; IGTV/1 receivers are refused, not downgraded.
+2. **Pairing revocation: done.** Kindle: CAST → FORGET TV (confirmed) deletes the key and revokes
+   it on a connected TV (`BYE forgotten`). Roku: OPTIONS → OK forgets every Kindle.
+3. **Stronger pairing: open (assessed below).** A 6-digit code with an HMAC proof is still
+   brute-forceable offline (10⁶ candidates) from one captured pairing exchange.
+4. **Transport confidentiality: open (assessed below).** Pages and keys still cross the LAN in
+   clear (MAC-authenticated only).
+5. **Pairing key storage: done.** Root-only internal storage with one-time migration (above).
+
+### Assessment: stronger pairing and confidentiality (not implemented)
+
+What the receiver can use: BrightScript exposes HMAC (`roHMAC`), digests (`roEVPDigest`,
+SHA-256/512) and symmetric ciphers (`roEVPCipher`, OpenSSL cipher names such as AES-CBC/CTR), but
+no public-key or key-agreement primitive (no ECDH, X25519 or RSA key exchange), and no AEAD tag
+interface. That rules out TLS with pinned keys and makes a PAKE (SPAKE2, CPace) a hand-written
+elliptic-curve implementation in interpreted BrightScript: slow on a TV processor and unreviewed,
+so not recommended.
+
+Recommended next protocol version (IGTV/3), all within those primitives:
+
+- **Pairing:** a longer code shown on the TV (for example 10 characters of a 32-symbol alphabet,
+  about 50 bits, typed once per pairing) and a slow key derivation (PBKDF2-HMAC-SHA256 over the
+  code with both nonces as salt, iterations sized so the Roku finishes in about a second). This
+  raises the cost of brute-forcing a captured exchange from 10⁶ HMACs to about 2⁵⁰ slow
+  derivations. It does not give a PAKE's guarantee against an active attacker present during
+  pairing, which the short window and the on-TV code limit.
+- **Confidentiality:** encrypt each session frame's header and body with AES-CTR under a key
+  derived per session (HKDF-style, with `roHMAC`) from the pairing key and both nonces, keeping the
+  existing per-frame HMAC over the ciphertext (encrypt-then-MAC) and the sequence numbers. This
+  protects page images and keys from passive LAN observers who did not capture the pairing.
+- **Before committing to it:** confirm on the Roku which `roEVPCipher` modes the current OS
+  provides and how fast it handles a 300 KB page, and measure PBKDF2 iteration cost there. Both
+  need receiver work, matching Kindle and reference changes, and new vectors.
 
 ## Test vectors
 
@@ -197,12 +240,16 @@ Receiver `000102…0f`, sender `101112…1f`, `nonce_r` `202122…2f`, `nonce_s`
 each, as hex), code `123456`, session `abab…ab` (32 characters). `test_igtv.py` checks them; the Kindle
 implementation must reproduce them.
 
+With `offer_r = proto=2;max_width=1920;max_height=1080;max_body=4194304;formats=jpeg,png;caps=nav1`
+and `offer_s = caps=nav1`:
+
 | Value | Hex |
 |---|---|
-| `PAIR_PROOF.mac` | `164fff06fd1e6bcdff56e76457a93f11d3af6dc0edb1d7a1ff363504b456936f` |
+| `PAIR_PROOF.mac` | `e797cbced333d78f31aaafc61e5817e0d23516660d049d96d13e4b1d21cc3615` |
 | pairing key | `b1fe2984755f09792adca496a98596de5c1a438cd7c93c1f7a1c88523c615f52` |
-| `AUTH.mac` (with that key) | `ef2ffd8a28e701f6d0e624b1f14c4e2d87d06414056d8505ba79717625130799` |
-| `WELCOME.mac` | `f47d606922d5bc16a18740a8f2af9fd9da2abf80acf3e3b0bf728343afc82fb4` |
+| `AUTH.mac` (with that key) | `b63daada1fa260eb491cc6340fed3f30f4c8f96191b4d173b3a2f8ae37717d31` |
+| `AUTH.mac` with `offer_s = caps=` (caps stripped) | `30682bfa34f6362bb9241edf9d73b3e44768ee618227c85f9fba457b3451242e` |
+| `WELCOME.mac` | `8f30788e1f4a8e078a0994d848c74f2bd5e7f3aac123daec339b2d42dfd51c00` |
 | `PING {"seq":1}` frame | `494754560109000100000009000000007b22736571223a317d` + MAC `7734c9bb9dfbca437b4ca1babda23c9df40f6748b919cf47d740e93c55064ea3` |
 
 The Kindle implementation (`ignite/kindle/scribe-app/src/cast/protocol.rs`) reproduces these

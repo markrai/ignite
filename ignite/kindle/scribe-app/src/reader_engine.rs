@@ -28,6 +28,18 @@ pub mod location;
 pub mod session;
 #[cfg(feature = "experimental_roku_cast")]
 pub mod tv;
+
+/// Returns memory freed by a closed document to the system (FT.4D RC). glibc keeps freed heap
+/// in each thread's arena, so a closed book or a stopped TV renderer would otherwise leave tens
+/// of MB resident (measured: +57 MB after a War and Peace TV renderer stopped, +0.4 MB after
+/// this). Call it on the worker thread that dropped the document, never on the UI thread.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only hands free pages back to the kernel; it has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
 pub mod typography;
 pub mod worker;
 

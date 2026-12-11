@@ -5,6 +5,13 @@
 //! only so the receiver list can offer it before (or without) discovery. The address is a hint:
 //! keys are still chosen by the receiver id its HELLO announces.
 //!
+//! Storage (FT.4D RC): on the Kindle the file lives in [`PROTECTED_DIR`], root-only internal
+//! storage outside `/mnt/us`, so it is never on USB-visible storage, in a data backup or in a sync
+//! directory. The directory must be a real directory owned by this process's user with no group
+//! or other access (it is created so, and tightened if it is ours); anything else is refused,
+//! never followed. A pairing file left in the old location (the sync state directory on
+//! `/mnt/us`) is moved once ([`PairingStore::migrate_from`]) and the USB copy deleted.
+//!
 //! Writers are serialized (FT.4D.2c): session workers can overlap while an earlier one retires,
 //! so every change is a read-modify-write under one process-wide lock ([`PairingStore::update`])
 //! and the sender id is created once under the same lock ([`PairingStore::sender_id`]). Readers
@@ -22,6 +29,12 @@ use serde_json::{Map, Value};
 use super::protocol::{hex, is_hex_id, unhex};
 
 pub const PAIRINGS_FILE: &str = "ignite-tv-pairings.json";
+/// Root-only internal storage for the pairing keys on the Kindle (not on `/mnt/us`).
+pub const PROTECTED_DIR: &str = "/var/local/ignite-tv";
+/// Ignite's state on the Kindle's USB-visible storage, where the keys lived before FT.4D RC.
+pub const USB_STATE_ROOT: &str = "/mnt/us";
+/// The production state directory tree whose pairings move to [`PROTECTED_DIR`].
+pub const PRODUCTION_STATE_ROOT: &str = "/mnt/us/scribe-app/state";
 const MAX_FILE: u64 = 64 * 1024;
 const MAX_RECEIVERS: usize = 16;
 
@@ -57,6 +70,68 @@ struct Entry {
 
 pub struct PairingStore {
     path: PathBuf,
+}
+
+/// Where the pairing keys of an app whose state lives in `state_dir` belong (FT.4D RC): the
+/// production layout uses [`PROTECTED_DIR`]; another state directory on USB-visible storage
+/// (a QA namespace) gets none, so it cannot pair; a host directory keeps a private subdirectory.
+pub fn protected_dir_for(state_dir: &Path) -> Option<PathBuf> {
+    if state_dir.starts_with(PRODUCTION_STATE_ROOT) {
+        Some(PathBuf::from(PROTECTED_DIR))
+    } else if state_dir.starts_with(USB_STATE_ROOT) {
+        None
+    } else {
+        Some(state_dir.join("ignite-tv-protected"))
+    }
+}
+
+/// What [`PairingStore::migrate_from`] did (never key material).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migration {
+    /// No pairing file in the old location.
+    Nothing,
+    /// The old file was moved into protected storage and deleted.
+    Moved { receivers: usize },
+    /// Protected storage already had pairings: the old copy was deleted unread.
+    Discarded,
+}
+
+/// Checks (and with `create`, makes) the private directory: a real directory, owned by this
+/// process's user, without group or other access. Ours but too open is tightened to 0700.
+fn private_dir(dir: &Path, create: bool) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .map_err(|e| format!("cannot create pairing storage: {e}"))?;
+            fs::symlink_metadata(dir).map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(format!("pairing storage unavailable: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("pairing storage is not a private directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            return Err("pairing storage belongs to another user".into());
+        }
+        if meta.mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot protect pairing storage: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Loaded state: the sender id and pairings, least recently used first.
@@ -100,16 +175,25 @@ impl PairingStore {
     }
 
     /// Missing, oversized, symlinked or malformed files load as empty (pairing again is the only
-    /// consequence). Malformed entries are skipped.
+    /// consequence). Malformed entries are skipped. So does a file in a directory that is not
+    /// private (see the module docs).
     pub fn load(&self) -> Pairings {
-        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+        match self.path.parent() {
+            Some(dir) if private_dir(dir, false).is_ok() => {}
+            _ => return Pairings::default(),
+        }
+        Self::load_file(&self.path)
+    }
+
+    fn load_file(path: &Path) -> Pairings {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return Pairings::default();
         };
         if !meta.is_file() || meta.len() > MAX_FILE {
             return Pairings::default();
         }
         let mut raw = Vec::new();
-        let Ok(file) = fs::File::open(&self.path) else {
+        let Ok(file) = fs::File::open(path) else {
             return Pairings::default();
         };
         if file.take(MAX_FILE + 1).read_to_end(&mut raw).is_err() {
@@ -180,6 +264,39 @@ impl PairingStore {
         self.write(&pairings)
     }
 
+    /// Moves a pairing file from the old USB-visible location (`legacy_dir`) into this store,
+    /// once: its pairings are kept only when this store has none yet; the old file (and a
+    /// leftover temporary) is deleted either way, a symlink without following it.
+    pub fn migrate_from(&self, legacy_dir: &Path) -> Result<Migration, String> {
+        let legacy = legacy_dir.join(PAIRINGS_FILE);
+        let leftover = legacy_dir.join(format!("{PAIRINGS_FILE}.tmp"));
+        if legacy == self.path {
+            return Ok(Migration::Nothing);
+        }
+        let _writer = WRITER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = fs::remove_file(&leftover);
+        let Ok(meta) = fs::symlink_metadata(&legacy) else {
+            return Ok(Migration::Nothing);
+        };
+        let outcome = if meta.is_file() {
+            let current = self.load();
+            if current.sender.is_some() || !current.receivers.is_empty() {
+                Migration::Discarded
+            } else {
+                let old = Self::load_file(&legacy);
+                let receivers = old.receivers.len();
+                self.write(&old)?;
+                Migration::Moved { receivers }
+            }
+        } else {
+            Migration::Discarded
+        };
+        fs::remove_file(&legacy).map_err(|e| format!("cannot delete old pairing file: {e}"))?;
+        Ok(outcome)
+    }
+
     /// Replaces the whole file (tests and tools; sessions use [`Self::update`]).
     pub fn save(&self, pairings: &Pairings) -> Result<(), String> {
         let _writer = WRITER
@@ -190,7 +307,7 @@ impl PairingStore {
 
     fn write(&self, pairings: &Pairings) -> Result<(), String> {
         let dir = self.path.parent().ok_or("pairing store has no directory")?;
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        private_dir(dir, true)?;
         let receivers: Vec<Value> = pairings
             .receivers
             .iter()
@@ -225,7 +342,11 @@ impl PairingStore {
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
         }
-        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        // The rename itself must survive power loss before the old copy is deleted.
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -345,6 +466,104 @@ mod tests {
             assert_eq!(store.load(), Pairings::default(), "symlinks are refused");
         }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keys_live_only_in_a_private_directory() {
+        let root = dir("private");
+        let protected = root.join("ignite-tv");
+        let store = PairingStore::new(&protected);
+        let p = Pairings {
+            sender: Some("ab".repeat(16)),
+            receivers: vec![pairing(1)],
+        };
+        store.save(&p).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&protected), 0o700, "created root-only");
+            assert_eq!(mode(store.path()), 0o600);
+            // Ours but opened up: tightened again before use.
+            fs::set_permissions(&protected, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(store.load(), p);
+            assert_eq!(mode(&protected), 0o700);
+            // A symlinked directory is refused: nothing read through it, nothing written.
+            let elsewhere = root.join("elsewhere");
+            fs::rename(&protected, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &protected).unwrap();
+            assert_eq!(store.load(), Pairings::default());
+            assert!(store.save(&p).is_err());
+            assert!(store.update(|p| p.forget("x")).is_err());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_usb_pairings_move_once_and_leave_no_copy() {
+        let root = dir("migrate");
+        let usb = root.join("state-sync");
+        fs::create_dir_all(&usb).unwrap();
+        let old = PairingStore::new(&usb);
+        let p = Pairings {
+            sender: Some("cd".repeat(16)),
+            receivers: vec![pairing(3), pairing(4)],
+        };
+        old.save(&p).unwrap();
+        fs::write(usb.join(format!("{PAIRINGS_FILE}.tmp")), b"partial").unwrap();
+        let store = PairingStore::new(&root.join("protected"));
+        assert_eq!(
+            store.migrate_from(&usb).unwrap(),
+            Migration::Moved { receivers: 2 }
+        );
+        assert_eq!(store.load(), p, "the same sender id and keys");
+        assert!(!old.path().exists(), "no key left on USB storage");
+        assert!(!usb.join(format!("{PAIRINGS_FILE}.tmp")).exists());
+        assert_eq!(store.migrate_from(&usb).unwrap(), Migration::Nothing);
+
+        // Protected storage wins: a stale USB copy is deleted unread.
+        PairingStore::new(&usb)
+            .save(&Pairings {
+                sender: Some("ef".repeat(16)),
+                receivers: vec![pairing(9)],
+            })
+            .unwrap();
+        assert_eq!(store.migrate_from(&usb).unwrap(), Migration::Discarded);
+        assert_eq!(store.load(), p);
+        assert!(!old.path().exists());
+
+        // A symlink in the old place is removed, never followed.
+        #[cfg(unix)]
+        {
+            let target = root.join("target.json");
+            fs::write(&target, b"{}").unwrap();
+            std::os::unix::fs::symlink(&target, old.path()).unwrap();
+            assert_eq!(store.migrate_from(&usb).unwrap(), Migration::Discarded);
+            assert!(fs::symlink_metadata(old.path()).is_err());
+            assert!(target.exists(), "the link's target is untouched");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn production_keys_go_to_internal_storage_and_qa_usb_state_cannot_pair() {
+        assert_eq!(
+            protected_dir_for(Path::new("/mnt/us/scribe-app/state/sync")),
+            Some(PathBuf::from(PROTECTED_DIR))
+        );
+        assert_eq!(
+            protected_dir_for(Path::new("/mnt/us/scribe-app/state")),
+            Some(PathBuf::from(PROTECTED_DIR))
+        );
+        assert_eq!(
+            protected_dir_for(Path::new("/mnt/us/ignite-qa/state")),
+            None
+        );
+        assert_eq!(
+            protected_dir_for(Path::new("/home/dev/state")),
+            Some(PathBuf::from("/home/dev/state/ignite-tv-protected"))
+        );
+        assert!(!PROTECTED_DIR.starts_with(USB_STATE_ROOT));
     }
 
     #[test]

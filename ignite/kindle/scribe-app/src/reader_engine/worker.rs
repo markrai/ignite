@@ -324,14 +324,21 @@ impl Drop for ReaderWorker {
 fn run(commands: Receiver<Work>, replies: SyncSender<Response>, wanted: &AtomicU64) {
     let mut session = None;
     while let Ok(work) = commands.recv() {
+        let closing = matches!(work, Work::Control(Command::Close));
         let response = match work {
             Work::Control(command) => execute(&mut session, command),
             Work::Page(request) => Ok(execute_page(&mut session, request, wanted)),
         };
+        if closing {
+            // The book's memory goes back to the system, not only back to this thread's heap.
+            super::release_free_memory();
+        }
         if replies.send(response).is_err() {
             break;
         }
     }
+    drop(session);
+    super::release_free_memory();
 }
 
 fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> PagePixels {

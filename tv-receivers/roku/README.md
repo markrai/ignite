@@ -107,7 +107,7 @@ Pairings are kept in `~/.config/ignite-tv/synthetic-sender.json` (mode 0600).
 | OK | show or hide the title and page overlay (`nav1` sender: select on the Kindle) |
 | UP / DOWN | nothing (`nav1` sender: move the selection on the Kindle) |
 | BACK | leave Ignite TV normally (`nav1` sender: go back within Ignite on the Kindle) |
-| OPTIONS (*) | `nav1` sender only: show or hide the overlay |
+| OPTIONS (*) | `nav1` sender: show or hide the overlay. On the waiting screen with paired Kindles: "Forget all Kindles" (OK forgets, BACK cancels) |
 | HOME | always the Roku's: leaves the app |
 
 Keys go to the Kindle, which navigates through its own navigation and sends the new page; the TV
@@ -123,7 +123,12 @@ does not name `nav1` (the synthetic sender without `--nav1`), OK and BACK behave
   error), the TV removes the page and its stored images and returns to the waiting screen.
 - The screensaver is suppressed only while a page is on screen, and released when the session ends.
 - A newly authenticated Kindle replaces the current session. At most 3 connections at once; at most
-  8 paired Kindles are remembered (registry `ignite_tv`).
+  8 paired Kindles are remembered (registry `ignite_tv`). The waiting screen shows how many are
+  paired; OPTIONS then OK forgets them all, and each needs a new code to cast again. A Kindle that
+  forgets this TV while casting also makes the TV delete its pairing (`BYE forgotten`).
+- The handshake is IGTV/2 (FT.4D RC): what each side offered is inside the handshake MACs. A Kindle
+  with this build refuses an older Ignite TV ("Update Ignite TV on the Roku"), and an older Kindle
+  build cannot connect to this receiver; update both together. Existing pairings stay valid.
 
 ## Tests
 
@@ -204,6 +209,18 @@ Record the Roku model, OS version and anything unexpected.
     the Kindle's page. The remote turns the TV's spread; when the TV passes the Kindle's page, the
     Kindle turns (with its own page turns) until its page holds the start of the TV spread. The
     Kindle's position is what is saved.
+  - Frames without colour (text spreads in either theme) go as 8-bit grayscale PNG, the same
+    pixels at a third of the data (FT.4D RC); colour frames as RGB PNG or JPEG.
+- **Pairing keys (FT.4D RC)** are in root-only internal storage (`/var/local/ignite-tv/`), not on
+  the USB-visible `/mnt/us`, in backups or in sync; an older build's key file is moved there once.
+  CAST → FORGET TV (confirmed) deletes a TV's key, and a TV being cast to deletes its key too.
+- **Resources (FT.4D RC).** With the experiment off, casting starts no thread or socket and does
+  no work in the reader loop. A stopped TV renderer and a closed book hand their memory back to the
+  system (glibc `malloc_trim` on the worker thread).
+- **Diagnostics (FT.4D RC).** Each session ends with one `cast_session_summary` line (end reason,
+  duration, frames, PNG/JPEG counts, bytes, render failures, Kindle turns; no names, addresses,
+  titles, paths or keys). Like all of Ignite's output it is kept in RAM, bounded, and copied to
+  `/mnt/us/scribe-app/logs` only after Ignite stops, never during a USB transition.
 
 ## Not established
 
@@ -211,8 +228,8 @@ Record the Roku model, OS version and anything unexpected.
   and display timing were exercised by the FT.4D.2c smoke test; FT.4D.2d's colour and landscape
   pages are not yet physically accepted.
 - No encryption: pages cross the LAN in clear, and a captured pairing exchange can be brute-forced
-  (10⁶ codes). Trusted private networks only. The open hardening requirements (authenticated
-  capability negotiation, pairing revocation, stronger pairing, transport confidentiality) are
-  listed in PROTOCOL.md.
+  (10⁶ codes). Trusted private networks only. Negotiation is now authenticated and pairings can be
+  revoked; stronger pairing and transport confidentiality remain open (PROTOCOL.md assesses them).
+- IGTV/2, Forget TV, Forget all Kindles and grayscale pages are not yet physically accepted.
 - The receiver accepts connections from any address that reaches it; only paired senders can show
   anything. Do not forward port 8790.

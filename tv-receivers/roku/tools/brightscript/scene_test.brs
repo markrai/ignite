@@ -24,6 +24,16 @@ sub main()
     expect("nav1 options overlay", keyAction("options", true, true, true), "overlay")
     expect("nav1 play consumed", keyAction("play", true, true, true), "consume")
     expect("release never sends", keyAction("left", false, true, true), "consume")
+    ' Forget all Kindles (FT.4D RC): only while idle with pairings, and only after OK.
+    expect("forget asks on options", forgetAction("options", true, true, false, 2), "ask")
+    expect("forget needs pairings", forgetAction("options", true, true, false, 0), "none")
+    expect("forget never while casting", forgetAction("options", true, false, false, 2), "none")
+    expect("forget leaves other keys alone", forgetAction("OK", true, true, false, 2), "none")
+    expect("forget confirms on ok", forgetAction("OK", true, true, true, 2), "confirm")
+    expect("forget cancels on back", forgetAction("back", true, true, true, 2), "cancel")
+    expect("forget swallows other keys", forgetAction("left", true, true, true, 2), "consume")
+    expect("forget swallows releases", forgetAction("OK", false, true, true, 2), "consume")
+    expect("forget cancels when a Kindle connects", forgetAction("OK", true, false, true, 2), "cancel")
     print "DONE " + Str(m.failures).Trim()
 end sub
 

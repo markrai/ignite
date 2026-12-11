@@ -122,6 +122,21 @@ void mupdf_save_pixmap_as(fz_context *ctx, fz_pixmap *pixmap, const char *filena
     }
 }
 
+/* Ignite (FT.4D RC): baseline JPEG through MuPDF's bundled IJG libjpeg compressor. */
+fz_buffer *mupdf_pixmap_to_jpeg(fz_context *ctx, fz_pixmap *pixmap, int quality, mupdf_error_t **errptr)
+{
+    fz_buffer *buf = NULL;
+    fz_try(ctx)
+    {
+        buf = fz_new_buffer_from_pixmap_as_jpeg(ctx, pixmap, fz_default_color_params, quality, 0);
+    }
+    fz_catch(ctx)
+    {
+        mupdf_save_error(ctx, errptr);
+    }
+    return buf;
+}
+
 fz_buffer *mupdf_pixmap_get_image_data(fz_context *ctx, fz_pixmap *pixmap, int format, mupdf_error_t **errptr)
 {
     fz_output *out = NULL;

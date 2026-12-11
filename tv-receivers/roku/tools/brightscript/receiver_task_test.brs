@@ -17,6 +17,36 @@ sub main()
     expect("caps eight entries", namesNav1(ParseJson("[""a"",""b"",""c"",""d"",""e"",""f"",""g"",""nav1""]")), true)
     expect("caps nine entries", namesNav1(ParseJson("[""a"",""b"",""c"",""d"",""e"",""f"",""g"",""h"",""nav1""]")), invalid)
 
+    ' IGTV/2 tokens and bound offers (PROTOCOL.md vectors' inputs, shared with test_igtv.py)
+    expect("caps list kept", senderCaps(ParseJson("[""zoom9"",""nav1""]")).Count(), 2)
+    expect("caps missing is empty", senderCaps(invalid).Count(), 0)
+    expect("caps upper case refused", senderCaps(ParseJson("[""NAV1""]")), invalid)
+    expect("caps comma refused", senderCaps(ParseJson("[""a,b""]")), invalid)
+    expect("caps bar refused", senderCaps(ParseJson("[""a|b""]")), invalid)
+    expect("caps leading dot refused", senderCaps(ParseJson("["".a""]")), invalid)
+    expect("token punctuation", isToken("v1.2_x-y"), true)
+    expect("receiver offer", receiverOffer(), "proto=2;max_width=1920;max_height=1080;max_body=4194304;formats=jpeg,png;caps=nav1")
+    expect("sender offer sorted", senderOffer(["nav1", "a"]), "caps=a,nav1")
+    expect("sender offer empty", senderOffer([]), "caps=")
+    m.receiverId = "000102030405060708090a0b0c0d0e0f"
+    conn = {
+        sender: "101112131415161718191a1b1c1d1e1f", nonce: "202122232425262728292a2b2c2d2e2f",
+        senderNonce: "303132333435363738393a3b3c3d3e3f", caps: ["nav1"], session: "abababababababababababababababab"
+    }
+    ctx = "000102030405060708090a0b0c0d0e0f|101112131415161718191a1b1c1d1e1f|202122232425262728292a2b2c2d2e2f|303132333435363738393a3b3c3d3e3f"
+    bound = ctx + "|proto=2;max_width=1920;max_height=1080;max_body=4194304;formats=jpeg,png;caps=nav1|caps=nav1"
+    expect("auth input", macInput("auth", conn), "IGTV2|auth|" + bound)
+    expect("pair input", macInput("pair", conn), "IGTV2|pair|" + bound)
+    expect("welcome input", macInput("welcome", conn), "IGTV2|welcome|" + bound + "|abababababababababababababababab")
+    expect("key input keeps IGTV1", macInput("key", conn), "IGTV1|key|" + ctx)
+    conn.caps = []
+    expect("stripped caps change the input", macInput("auth", conn) = "IGTV2|auth|" + bound, false)
+    ' revocation
+    expect("bye forgotten revokes", revokes("forgotten"), true)
+    expect("bye stopped keeps", revokes("stopped"), false)
+    expect("bye without reason keeps", revokes(invalid), false)
+    expect("bye non-text keeps", revokes(1), false)
+
     ' key forwarding
     for each key in ["left", "right", "rewind", "fastforward"]
         expect("page key " + key + " baseline", forwardableKey(key, false), true)

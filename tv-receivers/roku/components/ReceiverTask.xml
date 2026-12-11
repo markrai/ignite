@@ -10,6 +10,8 @@
         <field id="shown" type="integer" alwaysNotify="true" />
         <field id="failed" type="integer" alwaysNotify="true" />
         <field id="quit" type="boolean" alwaysNotify="true" />
+        <!-- "Forget all Kindles" (FT.4D RC): deletes every pairing while none is connected. -->
+        <field id="forgetAll" type="boolean" alwaysNotify="true" />
     </interface>
     <script type="text/brightscript" uri="pkg:/components/ReceiverTask.brs" />
 </component>

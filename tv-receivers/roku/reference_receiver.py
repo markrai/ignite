@@ -31,7 +31,7 @@ def serve(sock, code, nav1_offered, keys):
     receiver = igtv.random_id()
     nonce = igtv.random_id()
     hello = {
-        "proto": 1, "receiver": receiver, "name": "Ignite TV - Reference", "nonce": nonce,
+        "proto": igtv.PROTO, "receiver": receiver, "name": "Ignite TV - Reference", "nonce": nonce,
         "max_width": igtv.MAX_WIDTH, "max_height": igtv.MAX_HEIGHT, "max_body": igtv.MAX_BODY,
         "formats": ["png", "jpeg"],
     }
@@ -50,14 +50,15 @@ def serve(sock, code, nav1_offered, keys):
     caps = igtv.caps_field(header)
     say(f"pairing {igtv.text_field(header, 'name')} caps={','.join(caps)}")
     ctx = igtv.context(receiver, sender, nonce, sender_nonce)
+    bctx = igtv.bound(ctx, igtv.receiver_offer(hello), igtv.sender_offer(caps))
     kind, proof, _ = igtv.read_frame(sock)
-    if kind != igtv.PAIR_PROOF or proof.get("mac") != igtv.pair_proof(code, ctx):
+    if kind != igtv.PAIR_PROOF or proof.get("mac") != igtv.pair_proof(code, bctx):
         sock.sendall(igtv.encode(igtv.ERROR, {"code": "bad_proof", "message": "The pairing code did not match."}))
         raise igtv.ProtocolError("bad proof")
     key = igtv.pair_key(code, ctx)
     session = igtv.random_id()
     sock.sendall(igtv.encode(igtv.WELCOME, {
-        "session": session, "paired": True, "mac": igtv.welcome_mac(key, ctx, session)}))
+        "session": session, "paired": True, "mac": igtv.welcome_mac(key, bctx, session)}))
     nav1 = nav1_offered and igtv.CAP_NAV1 in caps
     allowed = igtv.keys_for(nav1)
     seq = igtv.Sequence()

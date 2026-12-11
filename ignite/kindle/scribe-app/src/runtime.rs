@@ -4899,12 +4899,17 @@ pub fn run_page_session(
     let mut download_job: Option<UpdateDownloadJob> = None;
     // FT.4D.2b: experimental Ignite TV casting, application-scoped so a session outlives each
     // book. Idle until the user opens CAST in the reader; nothing connects at launch. Pairing
-    // keys live beside preferences.json (replica-local, never in the library).
+    // keys live in root-only internal storage (FT.4D RC), never beside preferences.json on
+    // USB-visible storage; a file left there by an earlier build is moved once.
     #[cfg(feature = "experimental_roku_cast")]
-    let mut cast_service = crate::cast::service::CastService::new(
-        prefs_path.parent().unwrap_or(Path::new(".")),
-        ui.experiments,
-    );
+    let mut cast_service = {
+        let state = prefs_path.parent().unwrap_or(Path::new("."));
+        crate::cast::service::CastService::with_storage(
+            crate::cast::pairing::protected_dir_for(state),
+            Some(state),
+            ui.experiments,
+        )
+    };
     let mut input_lag = crate::input_lag::InputLag::default();
     let mut last_stylus_us = 0u64;
     let mut sync_capture_max_us = 0u64;

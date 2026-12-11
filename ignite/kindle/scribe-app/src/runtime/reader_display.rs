@@ -571,6 +571,9 @@ fn handle_ui(
                     }
                     CastRequest::Stop => service.stop(),
                     CastRequest::Close => service.cancel_discovery(),
+                    CastRequest::Forget { receiver } => {
+                        service.forget(&receiver);
+                    }
                 }
                 imm.ui
                     .set_cast(service.enabled().then(|| service.is_active()));
@@ -1154,7 +1157,10 @@ fn sync_cast(
     };
     let now = Instant::now();
     // FT.4D.2d: the TV renders the open book itself, in the reader's current typography.
-    if imm.cast_layout != Some(imm.layout) {
+    // Disabled casting builds nothing for it; the book is offered once casting is on again.
+    if service.dormant() {
+        imm.cast_layout = None;
+    } else if imm.cast_layout != Some(imm.layout) {
         imm.cast_layout = Some(imm.layout);
         service.set_reader_book(tv_book(imm));
     }

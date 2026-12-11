@@ -1,4 +1,5 @@
-"""Reference implementation of the Ignite TV protocol, version 1, with the `nav1` capability
+"""Reference implementation of the Ignite TV protocol: IGTV/1 frames, the IGTV/2 handshake
+(capabilities and receiver limits bound into every handshake MAC), and the `nav1` capability
 (see PROTOCOL.md).
 
 Standard library only. Used by the synthetic sender and the tests, and the model for the Kindle
@@ -23,6 +24,8 @@ from pathlib import Path
 PORT = 8790
 MAGIC = b"IGTV"
 VERSION = 1
+# The handshake version a receiver announces in HELLO `proto` (FT.4D RC: bound negotiation).
+PROTO = 2
 PREFIX = struct.Struct(">4sBBHII")
 MAX_HEADER = 4096
 MAX_BODY = 4 * 1024 * 1024
@@ -47,6 +50,8 @@ KEYS = ("left", "right", "rewind", "fastforward")
 CAP_NAV1 = "nav1"
 NAV1_KEYS = ("up", "down", "ok", "back")
 MAX_CAPS = 8
+# Capability and format names: canonical tokens, so the bound offers are unambiguous.
+TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]{0,15}")
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 PRIVATE = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
@@ -71,20 +76,38 @@ def context(receiver, sender, nonce_r, nonce_s):
     return "|".join((receiver, sender, nonce_r, nonce_s))
 
 
-def auth_mac(key, ctx):
-    return mac(key, "IGTV1|auth|" + ctx).hex()
+def receiver_offer(hello):
+    """The receiver's terms as both sides bind them: its HELLO `proto`, limits, formats, caps."""
+    return "proto={};max_width={};max_height={};max_body={};formats={};caps={}".format(
+        hello["proto"], hello["max_width"], hello["max_height"], hello["max_body"],
+        ",".join(sorted(hello["formats"])), ",".join(sorted(hello.get("caps", []))))
 
 
-def pair_proof(code, ctx):
-    return mac(code.encode("ascii"), "IGTV1|pair|" + ctx).hex()
+def sender_offer(caps):
+    """The sender's terms as both sides bind them: its AUTH or PAIR caps."""
+    return "caps=" + ",".join(sorted(caps))
+
+
+def bound(ctx, offer_r, offer_s):
+    """The handshake context with both offers bound in (IGTV/2)."""
+    return ctx + "|" + offer_r + "|" + offer_s
+
+
+def auth_mac(key, bctx):
+    return mac(key, "IGTV2|auth|" + bctx).hex()
+
+
+def pair_proof(code, bctx):
+    return mac(code.encode("ascii"), "IGTV2|pair|" + bctx).hex()
 
 
 def pair_key(code, ctx):
+    """Unchanged from IGTV/1 (over the plain context), so existing pairings stay valid."""
     return mac(code.encode("ascii"), "IGTV1|key|" + ctx)
 
 
-def welcome_mac(key, ctx, session):
-    return mac(key, "IGTV1|welcome|" + ctx + "|" + session).hex()
+def welcome_mac(key, bctx, session):
+    return mac(key, "IGTV2|welcome|" + bctx + "|" + session).hex()
 
 
 def valid_code(code):
@@ -190,7 +213,7 @@ def caps_field(header):
     if caps is None:
         return []
     if (not isinstance(caps, list) or len(caps) > MAX_CAPS
-            or not all(isinstance(c, str) and 0 < len(c) <= 16 and c.isascii() for c in caps)):
+            or not all(isinstance(c, str) and TOKEN.fullmatch(c) for c in caps)):
         raise ProtocolError("bad caps")
     return caps
 
@@ -303,8 +326,10 @@ class Session:
 
 def read_hello(sock):
     kind, header, _ = read_frame(sock)
-    if kind != HELLO or header.get("proto") != VERSION:
+    if kind != HELLO:
         raise ProtocolError("expected HELLO")
+    if header.get("proto") != PROTO:
+        raise ProtocolError("receiver speaks an older handshake: update Ignite TV")
     hello = {
         "receiver": hex_field(header, "receiver"),
         "name": text_field(header, "name"),
@@ -314,8 +339,13 @@ def read_hello(sock):
         "max_body": int_field(header, "max_body", 1, MAX_BODY),
     }
     formats = header.get("formats")
-    if not isinstance(formats, list) or "png" not in formats:
+    if (not isinstance(formats, list) or len(formats) > MAX_CAPS
+            or not all(isinstance(f, str) and TOKEN.fullmatch(f) for f in formats)):
+        raise ProtocolError("bad formats")
+    if "png" not in formats:
         raise ProtocolError("receiver offers no supported format")
+    hello["proto"] = PROTO
+    hello["formats"] = formats
     hello["caps"] = caps_field(header)
     return hello
 
@@ -335,12 +365,13 @@ def connect(address, store, name, ask_code, *, port=PORT, timeout=HANDSHAKE_TIME
         pairings = store.load()
         nonce = random_id()
         ctx = context(receiver, sender, hello["nonce"], nonce)
+        bctx = bound(ctx, receiver_offer(hello), sender_offer(caps))
         key = None
         paired = pairings.get(receiver)
         if paired:
             key = bytes.fromhex(paired["key"])
             sock.sendall(encode(AUTH, {"sender": sender, "name": name, "nonce": nonce,
-                                       "mac": auth_mac(key, ctx), **extra}))
+                                       "mac": auth_mac(key, bctx), **extra}))
             kind, header, _ = read_frame(sock)
             if kind == ERROR and header.get("code") == "unpaired":
                 key = None
@@ -352,13 +383,13 @@ def connect(address, store, name, ask_code, *, port=PORT, timeout=HANDSHAKE_TIME
             code = ask_code(hello["name"])
             if not valid_code(code):
                 raise ProtocolError("pairing code must be 6 digits")
-            sock.sendall(encode(PAIR_PROOF, {"mac": pair_proof(code, ctx)}))
+            sock.sendall(encode(PAIR_PROOF, {"mac": pair_proof(code, bctx)}))
             key = pair_key(code, ctx)
             kind, header, _ = read_frame(sock)
             if kind != WELCOME:
                 raise ProtocolError("pairing refused: " + str(header.get("code")))
         session_id = hex_field(header, "session")
-        if not hmac.compare_digest(hex_field(header, "mac", HEX64), welcome_mac(key, ctx, session_id)):
+        if not hmac.compare_digest(hex_field(header, "mac", HEX64), welcome_mac(key, bctx, session_id)):
             raise ProtocolError("receiver failed to prove the pairing key")
         pairings.pop(receiver, None)
         pairings[receiver] = {"key": key.hex(), "name": hello["name"]}

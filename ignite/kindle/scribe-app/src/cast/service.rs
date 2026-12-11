@@ -35,6 +35,8 @@ pub enum Phase {
 /// One receiver the user can choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
+    /// The receiver id (its pairing, when paired).
+    pub receiver: String,
     pub name: String,
     pub address: SocketAddrV4,
     /// Paired before: connecting needs no code.
@@ -43,18 +45,41 @@ pub struct Row {
     pub found: bool,
 }
 
+/// A TV this Kindle holds a pairing key for (FT.4D RC: listed so it can be forgotten).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedTv {
+    pub receiver: String,
+    pub name: String,
+}
+
 /// Everything the CAST panel paints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CastView {
     pub phase: Phase,
     pub discovering: bool,
     pub rows: Vec<Row>,
+    /// Every paired TV, most recently used first (with or without a known address).
+    pub paired: Vec<PairedTv>,
     /// A one-line explanation (no Wi-Fi address, nothing found, ...).
     pub note: Option<String>,
 }
 
+/// One session's counters for its closing diagnostics line (FT.4D RC). Bounded (saturating);
+/// never a name, address, title, path or key.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SessionStats {
+    pub frames: u32,
+    pub png: u32,
+    pub jpeg: u32,
+    pub bytes: u64,
+    pub render_failures: u32,
+    pub kindle_turns: u32,
+}
+
 pub struct CastService {
     controller: CastController,
+    /// The connected session's counters and when it connected.
+    stats: Option<(Instant, SessionStats)>,
     experiments: Experiments,
     config: SenderConfig,
     pairings: Pairings,
@@ -70,6 +95,9 @@ pub struct CastService {
     port: u16,
     /// Probe threads of this service's discovery rounds, retiring ones included.
     probes: ProbeThreads,
+    /// False when this setup has no protected storage for pairing keys: casting then refuses
+    /// to connect rather than keep keys anywhere else (FT.4D RC).
+    storage: bool,
     /// The TV's own rendering of the open book (FT.4D.2d).
     #[cfg(feature = "reader")]
     tv: TvLink,
@@ -93,14 +121,42 @@ struct TvLink {
 impl CastService {
     /// Creates the (idle) service. Nothing touches the network until the user asks.
     pub fn new(state_dir: &Path, experiments: Experiments) -> Self {
+        Self::with_storage(Some(state_dir.to_path_buf()), None, experiments)
+    }
+
+    /// The service with pairing keys in `protected` (see [`super::pairing::protected_dir_for`];
+    /// `None`: this setup cannot pair). A pairing file left in `legacy` (the old USB-visible
+    /// location) is moved into protected storage now and deleted; without protected storage it
+    /// is only deleted. One existence check when there is nothing to move; no thread, no network.
+    pub fn with_storage(
+        protected: Option<std::path::PathBuf>,
+        legacy: Option<&Path>,
+        experiments: Experiments,
+    ) -> Self {
+        if let Some(legacy) = legacy {
+            if legacy.join(super::pairing::PAIRINGS_FILE).exists() {
+                let outcome = match &protected {
+                    Some(dir) => PairingStore::new(dir).migrate_from(legacy),
+                    None => std::fs::remove_file(legacy.join(super::pairing::PAIRINGS_FILE))
+                        .map(|()| super::pairing::Migration::Discarded)
+                        .map_err(|e| e.to_string()),
+                };
+                match outcome {
+                    Ok(outcome) => println!("cast_pairings_migrated outcome={outcome:?}"),
+                    Err(error) => println!("cast_pairings_migration_failed detail={error}"),
+                }
+            }
+        }
+        let storage = protected.is_some();
         let config = SenderConfig {
             name: SENDER_NAME.into(),
-            store: state_dir.to_path_buf(),
+            store: protected.unwrap_or_default(),
             #[cfg(test)]
             linger: std::time::Duration::ZERO,
         };
         Self {
             controller: CastController::new(),
+            stats: None,
             experiments,
             pairings: Pairings::default(),
             config,
@@ -113,6 +169,7 @@ impl CastService {
             dropped: None,
             port: super::protocol::PORT,
             probes: ProbeThreads::default(),
+            storage,
             #[cfg(feature = "reader")]
             tv: TvLink::default(),
         }
@@ -145,6 +202,20 @@ impl CastService {
         self.experiments.roku_cast
     }
 
+    /// Off and fully quiet (FT.4D RC): the experiment is off and no session, discovery round or
+    /// TV renderer is still running or ending. Callers then skip every cast step, so disabled
+    /// casting costs no thread, socket, allocation or work in the loops that call it.
+    pub fn dormant(&self) -> bool {
+        if self.experiments.roku_cast || self.controller.threads() > 0 || self.discovery.is_some() {
+            return false;
+        }
+        #[cfg(feature = "reader")]
+        if self.tv.renderer.is_some() || self.tv.retiring.is_some() {
+            return false;
+        }
+        true
+    }
+
     /// A session is starting or running.
     pub fn is_active(&self) -> bool {
         self.controller.is_active()
@@ -171,7 +242,15 @@ impl CastService {
     pub fn set_experiments(&mut self, experiments: Experiments) {
         self.experiments = experiments;
         if !experiments.roku_cast {
+            #[cfg(feature = "reader")]
+            {
+                // The renderer retires on the next poll; the reader offers the book again when
+                // casting is turned back on.
+                self.tv.book = None;
+                self.tv.kindle_steps.clear();
+            }
             self.cancel_discovery();
+            self.close_stats("disabled");
             if self.controller.is_active() {
                 self.controller.stop();
                 println!("cast_stopped_by_experiment");
@@ -193,7 +272,7 @@ impl CastService {
 
     pub(crate) fn refresh_from(&mut self, local: Option<Ipv4Addr>) {
         self.cancel_discovery();
-        self.pairings = PairingStore::new(&self.config.store).load();
+        self.pairings = self.load_pairings();
         self.found.clear();
         self.changed();
         let Some(enabled) = self.enablement() else {
@@ -235,6 +314,11 @@ impl CastService {
             self.changed();
             return;
         }
+        if !self.storage {
+            self.note = Some("Casting isn't available in this setup.".into());
+            self.changed();
+            return;
+        }
         self.cancel_discovery();
         self.dropped = None;
         self.note = None;
@@ -252,6 +336,7 @@ impl CastService {
 
     /// Stop Casting (or cancel a connection or pairing in progress). Never blocks.
     pub fn stop(&mut self) {
+        self.close_stats("stopped");
         self.controller.stop();
         self.target = None;
         self.dropped = None;
@@ -259,8 +344,50 @@ impl CastService {
         self.changed();
     }
 
+    /// Forget this TV (FT.4D RC): deletes its pairing key from this Kindle, so connecting again
+    /// needs the code shown on the TV. A session with it ends, and its closing BYE asks the TV to
+    /// delete its key for this Kindle too. False when the key could not be deleted.
+    pub fn forget(&mut self, receiver: &str) -> bool {
+        if !self.storage {
+            return false;
+        }
+        if self.controller.receiver() == Some(receiver) {
+            self.close_stats("forgotten");
+            self.controller.stop_forgetting();
+            self.target = None;
+            self.dropped = None;
+            self.phase = Phase::Idle;
+        }
+        let name = self
+            .pairings
+            .receivers
+            .iter()
+            .find(|p| p.receiver == receiver)
+            .map(|p| p.name.clone());
+        let result = PairingStore::new(&self.config.store).update(|p| p.forget(receiver));
+        self.pairings = self.load_pairings();
+        let forgotten = result.is_ok() && self.pairings.key_for(receiver).is_none();
+        println!("cast_pairing_forgotten ok={forgotten}");
+        self.note = Some(match (forgotten, name) {
+            (true, Some(name)) => format!("Forgot {name}. Pair it again with its code."),
+            (true, None) => "Forgot that TV.".into(),
+            (false, _) => "That TV couldn't be forgotten. Try again.".into(),
+        });
+        self.changed();
+        forgotten
+    }
+
+    fn load_pairings(&self) -> Pairings {
+        if self.storage {
+            PairingStore::new(&self.config.store).load()
+        } else {
+            Pairings::default()
+        }
+    }
+
     /// Exit: ends any session, waiting (bounded) for BYE so the TV clears before Ignite exits.
     pub fn shutdown(&mut self) {
+        self.close_stats("exit");
         self.cancel_discovery();
         self.controller.shutdown();
     }
@@ -281,6 +408,9 @@ impl CastService {
     /// Processes discovery results and session events, then returns the next admitted remote
     /// navigation (refusals included, for logging). Call until `None`; never blocks.
     pub fn poll(&mut self, now: Instant) -> Option<Result<Navigation, Refusal>> {
+        if self.dormant() {
+            return None;
+        }
         self.poll_discovery();
         let next = self.controller.poll(now);
         self.sync_phase();
@@ -350,7 +480,10 @@ impl CastService {
         }
         if matches!(phase, Phase::Connected { .. }) {
             // A new or refreshed pairing was just saved: the list marks it as paired.
-            self.pairings = PairingStore::new(&self.config.store).load();
+            self.pairings = self.load_pairings();
+            self.stats = Some((Instant::now(), SessionStats::default()));
+        } else {
+            self.close_stats("ended");
         }
         if let Phase::Disconnected { reason } = &phase {
             if matches!(self.phase, Phase::Connected { .. }) {
@@ -362,12 +495,42 @@ impl CastService {
         self.changed();
     }
 
+    /// The connected session's counters so far (tests and diagnostics).
+    pub fn session_stats(&self) -> Option<SessionStats> {
+        self.stats.map(|(_, stats)| stats)
+    }
+
+    fn count(&mut self, change: impl FnOnce(&mut SessionStats)) {
+        if let Some((_, stats)) = &mut self.stats {
+            change(stats);
+        }
+    }
+
+    /// Prints the session's one-line summary (FT.4D RC diagnostics), once. Like every cast line
+    /// it goes to stdout, which the lifecycle keeps in RAM (bounded) and copies to
+    /// `/mnt/us/scribe-app/logs` only after Ignite has stopped, never during a USB transition.
+    fn close_stats(&mut self, end: &str) {
+        if let Some((since, s)) = self.stats.take() {
+            println!(
+                "cast_session_summary end={end} secs={} frames={} png={} jpeg={} bytes={} render_failures={} kindle_turns={}",
+                since.elapsed().as_secs(),
+                s.frames,
+                s.png,
+                s.jpeg,
+                s.bytes,
+                s.render_failures,
+                s.kindle_turns
+            );
+        }
+    }
+
     /// The CAST panel's contents.
     pub fn view(&self) -> CastView {
         let mut rows: Vec<Row> = self
             .found
             .iter()
             .map(|found| Row {
+                receiver: found.receiver.clone(),
                 name: found.name.clone(),
                 address: found.address,
                 paired: self.pairings.key_for(&found.receiver).is_some(),
@@ -386,16 +549,28 @@ impl CastService {
                 continue;
             }
             rows.push(Row {
+                receiver: pairing.receiver.clone(),
                 name: pairing.name.clone(),
                 address,
                 paired: true,
                 found: false,
             });
         }
+        let paired = self
+            .pairings
+            .receivers
+            .iter()
+            .rev()
+            .map(|p| PairedTv {
+                receiver: p.receiver.clone(),
+                name: p.name.clone(),
+            })
+            .collect();
         CastView {
             phase: self.phase.clone(),
             discovering: self.discovery.is_some(),
             rows,
+            paired,
             note: self.note.clone(),
         }
     }
@@ -407,6 +582,8 @@ impl CastService {
     /// The book the reader has open (`None` when it closes). The TV renders it for itself while
     /// a TV is connected; a different book or typography starts a new renderer.
     pub fn set_reader_book(&mut self, book: Option<super::tv::TvBook>) {
+        // Disabled casting keeps no book (and so never starts a renderer).
+        let book = book.filter(|_| self.experiments.roku_cast);
         if self.tv.book != book {
             self.tv.book = book;
             self.tv.kindle_steps.clear();
@@ -495,13 +672,32 @@ impl CastService {
         }
         while let Some(out) = self.tv.renderer.as_ref().and_then(|r| r.poll()) {
             match out {
-                TvOut::Frame(page) => self.controller.publish(page),
+                TvOut::Frame(page) => {
+                    if let Some(encoded) = &page.encoded {
+                        let (len, jpeg) = (
+                            encoded.bytes.len() as u64,
+                            encoded.format == super::transport::ImageFormat::Jpeg,
+                        );
+                        self.count(|s| {
+                            s.frames = s.frames.saturating_add(1);
+                            s.bytes = s.bytes.saturating_add(len);
+                            if jpeg {
+                                s.jpeg = s.jpeg.saturating_add(1);
+                            } else {
+                                s.png = s.png.saturating_add(1);
+                            }
+                        });
+                    }
+                    self.controller.publish(page);
+                }
                 TvOut::KindleStep(step) => {
                     if self.tv.kindle_steps.len() < super::tv::MAX_STEPS {
                         self.tv.kindle_steps.push_back(step);
+                        self.count(|s| s.kindle_turns = s.kindle_turns.saturating_add(1));
                     }
                 }
                 TvOut::Failed(error) => {
+                    self.count(|s| s.render_failures = s.render_failures.saturating_add(1));
                     // Never a grayscale stand-in: the TV shows nothing new, reading goes on.
                     println!("cast_tv_render_failed detail={error}");
                     self.note = Some("The TV could not show this page.".into());
@@ -527,6 +723,8 @@ fn describe_end(reason: &str) -> String {
         "Pairing timed out."
     } else if reason.contains("prove the pairing key") {
         "That TV couldn't prove its pairing. Pair it again."
+    } else if reason.contains("update Ignite TV") {
+        "Update Ignite TV on the Roku, then try again."
     } else if reason.starts_with("protocol") {
         "The TV sent something unexpected."
     } else if reason.contains("connection refused") || reason.contains("timed out") {

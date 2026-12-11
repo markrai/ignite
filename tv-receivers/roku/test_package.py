@@ -95,8 +95,11 @@ class PackageTests(unittest.TestCase):
         self.assertIn(f"return {igtv.PORT}", task)
         self.assertIn(f"return {igtv.MAX_HEADER}", task)
         self.assertIn(f"return {igtv.MAX_BODY}", task)
-        for prefix in ("IGTV1|auth|", "IGTV1|pair|", "IGTV1|key|", "IGTV1|welcome|"):
-            self.assertIn(prefix, task)
+        self.assertIn('"IGTV1|key|"', task)
+        self.assertIn('"IGTV2|" + label + "|"', task)
+        for old in ("IGTV1|auth|", "IGTV1|pair|", "IGTV1|welcome|"):
+            self.assertNotIn(old, task, "no unbound handshake MAC remains")
+        self.assertIn(f"proto: {igtv.PROTO},", task)
 
     def test_launchers(self):
         shell = (ROOT / "generate-ignite-tv.sh").read_text()

@@ -387,7 +387,7 @@ mod tests {
 
     fn hello(id: u8, name: &str) -> Vec<u8> {
         let fields = header([
-            ("proto", 1.into()),
+            ("proto", 2.into()),
             ("receiver", crate::cast::protocol::hex(&[id; 16]).into()),
             ("name", name.into()),
             ("nonce", crate::cast::protocol::hex(&[9; 16]).into()),

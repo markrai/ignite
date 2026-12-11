@@ -5,6 +5,9 @@
 ' and BACK go to the Kindle too, which navigates Ignite itself; the overlay then moves to the
 ' OPTIONS (*) key, and HOME (always the Roku's) leaves the app. Otherwise OK shows or hides the
 ' overlay and BACK leaves the app normally. Nothing on the TV changes the document.
+'
+' While no Kindle is connected, OPTIONS (*) offers "Forget all Kindles" (FT.4D RC): OK confirms,
+' BACK cancels. Every Kindle then needs a new pairing code to cast again.
 
 sub init()
     m.page = m.top.FindNode("page")
@@ -18,7 +21,8 @@ sub init()
     m.overlayHint = m.top.FindNode("overlayHint")
     m.keepAwake = m.top.FindNode("keepAwake")
     m.receiver = m.top.FindNode("receiver")
-    m.status = {state: "starting", name: "", address: "", id: "", code: "", sender: "", message: "", nav1: false}
+    m.status = {state: "starting", name: "", address: "", id: "", code: "", sender: "", message: "", nav1: false, paired: 0}
+    m.confirmForget = false
     m.current = invalid
     m.pending = invalid
     m.shownSeq = 0
@@ -86,13 +90,19 @@ sub render()
         if m.status.message <> "" then m.instruction.text = m.status.message + ". Open a book or notebook on the Kindle."
     else if state = "error"
         m.instruction.text = m.status.message
+    else if state = "idle" and m.confirmForget
+        m.instruction.text = "Forget all paired Kindles? Each one will need a new code to cast to this TV.   OK forget   BACK cancel"
     else if state = "idle"
         m.instruction.text = "On your Kindle, open a book or notebook in Ignite and choose this TV."
     else
         m.instruction.text = "Starting..."
     end if
+    if state <> "idle" then m.confirmForget = false
     if m.status.name <> ""
         m.details.text = m.status.name + "   " + m.status.address + "   ID " + m.status.id
+        if state = "idle" and pairedSenders() > 0
+            m.details.text = m.details.text + "   " + Str(pairedSenders()).Trim() + " paired   * forget"
+        end if
     end if
     if m.current <> invalid
         m.overlayTitle.text = m.current.title
@@ -126,6 +136,19 @@ sub sendKey(key as String)
 end sub
 
 function onKeyEvent(key as String, press as Boolean) as Boolean
+    forget = forgetAction(key, press, m.status.state = "idle", m.confirmForget, pairedSenders())
+    if forget <> "none"
+        if forget = "ask"
+            m.confirmForget = true
+        else if forget = "confirm"
+            m.confirmForget = false
+            m.receiver.forgetAll = true
+        else if forget = "cancel"
+            m.confirmForget = false
+        end if
+        render()
+        return true
+    end if
     action = keyAction(key, press, remoteNavigation(), m.status.state = "active")
     if action = "pass" then return false
     if Left(action, 5) = "send:"
@@ -134,6 +157,27 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
         if m.current <> invalid then m.overlay.visible = not m.overlay.visible
     end if
     return true
+end function
+
+function pairedSenders() as Integer
+    paired = m.status.Lookup("paired")
+    if paired = invalid then return 0
+    return paired
+end function
+
+' "Forget all Kindles" on the waiting screen: "ask" (OPTIONS while idle with pairings), then
+' "confirm" (OK) or "cancel" (BACK, or idle ending); "none" leaves the key to keyAction. While
+' confirming every other key is swallowed ("consume"). Pure, checked by scene_test.brs.
+function forgetAction(key as String, press as Boolean, idle as Boolean, confirming as Boolean, paired as Integer) as String
+    if confirming
+        if not idle then return "cancel"
+        if not press then return "consume"
+        if key = "OK" then return "confirm"
+        if key = "back" then return "cancel"
+        return "consume"
+    end if
+    if press and idle and key = "options" and paired > 0 then return "ask"
+    return "none"
 end function
 
 ' What a remote key does: "pass" (Roku OS handles it), "consume", "overlay" or "send:<key>" (to

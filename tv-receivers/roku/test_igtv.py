@@ -24,11 +24,13 @@ R = bytes(range(0, 16)).hex()
 S = bytes(range(16, 32)).hex()
 NR = bytes(range(32, 48)).hex()
 NS = bytes(range(48, 64)).hex()
+OFFER_R = "proto=2;max_width=1920;max_height=1080;max_body=4194304;formats=jpeg,png;caps=nav1"
+OFFER_S = "caps=nav1"
 VECTORS = {
-    "proof": "164fff06fd1e6bcdff56e76457a93f11d3af6dc0edb1d7a1ff363504b456936f",
+    "proof": "e797cbced333d78f31aaafc61e5817e0d23516660d049d96d13e4b1d21cc3615",
     "key": "b1fe2984755f09792adca496a98596de5c1a438cd7c93c1f7a1c88523c615f52",
-    "auth": "ef2ffd8a28e701f6d0e624b1f14c4e2d87d06414056d8505ba79717625130799",
-    "welcome": "f47d606922d5bc16a18740a8f2af9fd9da2abf80acf3e3b0bf728343afc82fb4",
+    "auth": "b63daada1fa260eb491cc6340fed3f30f4c8f96191b4d173b3a2f8ae37717d31",
+    "welcome": "8f30788e1f4a8e078a0994d848c74f2bd5e7f3aac123daec339b2d42dfd51c00",
     "ping": "494754560109000100000009000000007b22736571223a317d"
             "7734c9bb9dfbca437b4ca1babda23c9df40f6748b919cf47d740e93c55064ea3",
 }
@@ -37,7 +39,8 @@ VECTORS = {
 class FakeReceiver:
     """One-connection-at-a-time receiver on loopback, mirroring ReceiverTask.brs."""
 
-    def __init__(self, code="123456", *, keys=None, prove=True):
+    def __init__(self, code="123456", *, keys=None, prove=True, proto=igtv.PROTO, caps=("nav1",),
+                 hello_on_wire=None):
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(2)
@@ -46,6 +49,10 @@ class FakeReceiver:
         self.code = code
         self.senders = dict(keys or {})
         self.prove = prove
+        self.proto = proto
+        self.caps = caps
+        # What an on-path attacker rewrites in HELLO (the receiver still binds what it sent).
+        self.hello_on_wire = dict(hello_on_wire or {})
         self.events = []
         self.keys_to_send = []
         self.sessions = []
@@ -67,14 +74,19 @@ class FakeReceiver:
 
     def handle(self, sock):
         nonce = igtv.random_id()
-        sock.sendall(igtv.encode(igtv.HELLO, {
-            "proto": 1, "receiver": self.id, "name": "Ignite TV - Test", "nonce": nonce,
+        hello = {
+            "proto": self.proto, "receiver": self.id, "name": "Ignite TV - Test", "nonce": nonce,
             "max_width": 1920, "max_height": 1080, "max_body": igtv.MAX_BODY, "formats": ["png", "jpeg"],
-        }))
+            "caps": list(self.caps),
+        }
+        sock.sendall(igtv.encode(igtv.HELLO, {**hello, **self.hello_on_wire}))
         key = None
         while key is None:
             kind, header, _ = igtv.read_frame(sock)
-            ctx = igtv.context(self.id, header.get("sender", ""), nonce, header.get("nonce", ""))
+            plain = igtv.context(self.id, header.get("sender", ""), nonce, header.get("nonce", ""))
+            # The receiver binds what it offered and what the sender's frame names.
+            ctx = igtv.bound(plain, igtv.receiver_offer(hello),
+                             igtv.sender_offer(igtv.caps_field(header)))
             if kind == igtv.AUTH:
                 known = self.senders.get(header["sender"])
                 if known and igtv.auth_mac(known, ctx) == header["mac"]:
@@ -88,7 +100,7 @@ class FakeReceiver:
                 if kind != igtv.PAIR_PROOF or proof["mac"] != igtv.pair_proof(self.code, pair_ctx):
                     sock.sendall(igtv.encode(igtv.ERROR, {"code": "bad_proof", "message": "no"}))
                     raise igtv.ProtocolError("bad proof")
-                key = igtv.pair_key(self.code, pair_ctx)
+                key = igtv.pair_key(self.code, plain)
                 self.senders[header["sender"]] = key
                 ctx = pair_ctx
             else:
@@ -137,13 +149,61 @@ def connect(receiver, store, code="123456"):
 class ProtocolTests(unittest.TestCase):
     def test_vectors(self):
         ctx = igtv.context(R, S, NR, NS)
+        hello = {"proto": 2, "max_width": 1920, "max_height": 1080, "max_body": igtv.MAX_BODY,
+                 "formats": ["png", "jpeg"], "caps": ["nav1"]}
+        self.assertEqual(igtv.receiver_offer(hello), OFFER_R)
+        self.assertEqual(igtv.sender_offer(["nav1"]), OFFER_S)
+        bctx = igtv.bound(ctx, OFFER_R, OFFER_S)
         key = igtv.pair_key("123456", ctx)
-        self.assertEqual(igtv.pair_proof("123456", ctx), VECTORS["proof"])
-        self.assertEqual(key.hex(), VECTORS["key"])
-        self.assertEqual(igtv.auth_mac(key, ctx), VECTORS["auth"])
-        self.assertEqual(igtv.welcome_mac(key, ctx, "ab" * 16), VECTORS["welcome"])
+        self.assertEqual(igtv.pair_proof("123456", bctx), VECTORS["proof"])
+        self.assertEqual(key.hex(), VECTORS["key"], "keys derive as in IGTV/1")
+        self.assertEqual(igtv.auth_mac(key, bctx), VECTORS["auth"])
+        self.assertEqual(igtv.welcome_mac(key, bctx, "ab" * 16), VECTORS["welcome"])
         self.assertEqual(igtv.encode(igtv.PING, {"seq": 1}, key=key, session="ab" * 16).hex(),
                          VECTORS["ping"])
+
+    def test_every_negotiated_term_is_bound_into_the_handshake(self):
+        ctx = igtv.context(R, S, NR, NS)
+        key = igtv.pair_key("123456", ctx)
+        base = {"proto": 2, "max_width": 1920, "max_height": 1080, "max_body": igtv.MAX_BODY,
+                "formats": ["png", "jpeg"], "caps": ["nav1"]}
+        good = igtv.auth_mac(key, igtv.bound(ctx, igtv.receiver_offer(base), OFFER_S))
+        for change in ({"caps": []}, {"caps": ["nav1", "x"]}, {"formats": ["png"]},
+                       {"max_body": 1024}, {"max_width": 1280}, {"proto": 1}):
+            offer = igtv.receiver_offer({**base, **change})
+            self.assertNotEqual(igtv.auth_mac(key, igtv.bound(ctx, offer, OFFER_S)), good, change)
+        stripped = igtv.bound(ctx, igtv.receiver_offer(base), igtv.sender_offer([]))
+        self.assertNotEqual(igtv.auth_mac(key, stripped), good)
+        # Order never matters; spelling does.
+        self.assertEqual(igtv.sender_offer(["b", "a"]), igtv.sender_offer(["a", "b"]))
+        for bad in (["NAV1"], ["a,b"], ["a|b"], [""], ["x" * 17]):
+            with self.assertRaises(igtv.ProtocolError):
+                igtv.caps_field({"caps": bad})
+
+    def test_tampered_negotiation_fails_the_handshake(self):
+        store = Store()
+        # An on-path attacker strips the receiver's caps from HELLO: the WELCOME MAC no longer
+        # matches what the sender saw, so no content is ever sent.
+        receiver = FakeReceiver(hello_on_wire={"caps": []})
+        try:
+            with self.assertRaises(igtv.ProtocolError):
+                connect(receiver, store)
+        finally:
+            receiver.close()
+        receiver = FakeReceiver(hello_on_wire={"max_body": 1024})
+        try:
+            with self.assertRaises(igtv.ProtocolError):
+                connect(receiver, store)
+        finally:
+            receiver.close()
+
+    def test_an_igtv1_receiver_is_refused_not_downgraded(self):
+        receiver = FakeReceiver(proto=1)
+        try:
+            with self.assertRaisesRegex(igtv.ProtocolError, "update Ignite TV"):
+                connect(receiver, Store())
+        finally:
+            receiver.close()
 
     def frames(self, data, **kw):
         a, b = socket.socketpair()
@@ -383,9 +443,17 @@ class NavigationCapabilityTests(unittest.TestCase):
         here = Path(__file__).resolve().parent
         task = (here / "components" / "ReceiverTask.brs").read_text()
         scene = (here / "components" / "IgniteTvScene.brs").read_text()
-        self.assertIn('caps: ["nav1"]', task)
-        self.assertIn('nav1 = namesNav1(header.Lookup("caps"))', task)
-        self.assertIn("conn.nav1 = nav1", task)
+        self.assertIn('caps: ["nav1"]}', task)
+        self.assertIn("proto: t.proto,", task)
+        self.assertIn("proto: 2,", task)
+        self.assertIn('caps = senderCaps(header.Lookup("caps"))', task)
+        self.assertIn("conn.nav1 = namesNav1(caps)", task)
+        # IGTV/2: every handshake MAC goes through macInput (checked in the interpreter).
+        for label in ("auth", "pair", "key", "welcome"):
+            self.assertIn(f'macInput("{label}", conn)', task)
+        # Revocation: a MAC-verified BYE "forgotten" deletes that sender only.
+        self.assertIn('if revokes(header.Lookup("reason"))', task)
+        self.assertIn("forgetSenders(conn.sender)", task)
         self.assertIn('return nav1 and (key = "up" or key = "down" or key = "ok" or key = "back")', task)
         self.assertIn("if not forwardableKey(key, conn.nav1) then return", task)
         self.assertIn('if key = "back" and not nav then return "pass"', scene)

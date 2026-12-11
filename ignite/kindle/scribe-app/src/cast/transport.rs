@@ -43,6 +43,9 @@ const READ_SLICE: Duration = Duration::from_millis(100);
 const EVENT_QUEUE: usize = 32;
 /// Session threads alive at once, the active one and those still retiring included.
 pub const MAX_WORKERS: usize = 3;
+/// The BYE reason with which a sender revokes its own pairing on the receiver (FT.4D RC).
+pub const BYE_FORGOTTEN: &str = "forgotten";
+
 /// The reason a connection ends with when [`MAX_WORKERS`] are still alive.
 pub const STILL_CLOSING: &str = "still closing the previous connection";
 /// The receiver forwards at most 10 keys per second; more is a misbehaving peer.
@@ -112,6 +115,8 @@ pub enum CastEvent {
     },
     Connected {
         session: u64,
+        /// The receiver id its HELLO announced (the pairing it used).
+        receiver: String,
         receiver_name: String,
         paired: bool,
         nav1: bool,
@@ -142,6 +147,9 @@ struct Outbox {
 
 struct Shared {
     stop: AtomicBool,
+    /// The user forgot this TV (FT.4D RC): the closing BYE asks the receiver to delete the
+    /// pairing too. Only a session holding the key can send it (BYE is MAC-authenticated).
+    forget: AtomicBool,
     /// Bumped whenever a page taken from the outbox must no longer go out (cleared, stopped):
     /// the worker checks it again after encoding, which takes a while on the Kindle.
     generation: AtomicU64,
@@ -221,6 +229,7 @@ impl CastLink {
         let session = SESSIONS.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            forget: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             outbox: Mutex::new(Outbox::default()),
             socket: Mutex::new(None),
@@ -342,6 +351,11 @@ impl CastLink {
         })
     }
 
+    /// Marks the session's closing BYE as a revocation ([`BYE_FORGOTTEN`]).
+    pub fn forget_on_close(&self) {
+        self.shared.forget.store(true, Ordering::SeqCst);
+    }
+
     /// Tells the worker to stop; nothing taken from the outbox goes out after this.
     fn halt(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -441,6 +455,7 @@ impl Worker {
         let nav1 = hello.offers(CAP_NAV1);
         self.emit(CastEvent::Connected {
             session: self.session,
+            receiver: hello.receiver.clone(),
             receiver_name: hello.name.clone(),
             paired,
             nav1,
@@ -510,7 +525,11 @@ impl Worker {
         let nonce = super::random_id().map_err(|e| ProtocolError::Io(e.to_string()))?;
         let ctx = p::context(&hello.receiver, &sender, &hello.nonce, &nonce);
         let name: String = self.config.name.chars().take(64).collect();
-        let caps = Value::from(vec![CAP_NAV1]);
+        let offered = [CAP_NAV1];
+        let caps = Value::from(offered.to_vec());
+        // IGTV/2: what both sides offered is inside every handshake MAC, so a change to HELLO or
+        // to these caps on the way fails the handshake instead of silently changing the session.
+        let bctx = p::bound(&ctx, &p::receiver_offer(&hello), &p::sender_offer(&offered));
         let mut key = pairings.key_for(&hello.receiver);
         let mut paired = false;
         let mut answer = None;
@@ -519,7 +538,7 @@ impl Worker {
                 ("sender", sender.clone().into()),
                 ("name", name.clone().into()),
                 ("nonce", nonce.clone().into()),
-                ("mac", p::auth_mac(&k, &ctx).into()),
+                ("mac", p::auth_mac(&k, &bctx).into()),
                 ("caps", caps.clone()),
             ]);
             Self::send(conn, &p::encode(Kind::Auth, &auth, &[], None)?)?;
@@ -546,7 +565,7 @@ impl Worker {
                 receiver_name: hello.name.clone(),
             });
             let code = self.wait_for_code(conn)?;
-            let proof = header([("mac", p::pair_proof(&code, &ctx).into())]);
+            let proof = header([("mac", p::pair_proof(&code, &bctx).into())]);
             Self::send(conn, &p::encode(Kind::PairProof, &proof, &[], None)?)?;
             key = Some(p::pair_key(&code, &ctx));
             let reply = self.read_required(conn, Instant::now() + HANDSHAKE_TIMEOUT)?;
@@ -564,7 +583,7 @@ impl Worker {
         let proof = p::hex_field(&welcome.header, "mac", 64)?;
         if !p::same(
             proof.as_bytes(),
-            p::welcome_mac(&key, &ctx, &session).as_bytes(),
+            p::welcome_mac(&key, &bctx, &session).as_bytes(),
         ) {
             return Err(ProtocolError::Violation(
                 "receiver failed to prove the pairing key",
@@ -642,11 +661,16 @@ impl Worker {
         };
         loop {
             if self.stopping() {
+                let reason = if self.shared.forget.load(Ordering::SeqCst) {
+                    BYE_FORGOTTEN
+                } else {
+                    "stopped"
+                };
                 let _ = send(
                     conn,
                     &mut seq,
                     Kind::Bye,
-                    header([("reason", "stopped".into())]),
+                    header([("reason", reason.into())]),
                     &[],
                 );
                 return Ok(());

@@ -447,6 +447,12 @@ struct State {
 const KINDLE_TURN_WAIT: Duration = Duration::from_secs(3);
 
 fn run(meta: TvBook, screen: TvScreen, shared: &Shared) {
+    render_loop(meta, screen, shared);
+    // The TV's copy of the book is dropped by now: hand its memory back to the system (FT.4D RC).
+    crate::reader_engine::release_free_memory();
+}
+
+fn render_loop(meta: TvBook, screen: TvScreen, shared: &Shared) {
     let mut state = match open(meta, screen) {
         Ok(state) => state,
         Err(error) => {
@@ -772,5 +778,7 @@ pub fn encode(rgb: &Rgb, screen: &TvScreen, artwork: bool) -> Result<Encoded, St
     Ok(encoded)
 }
 
+#[cfg(test)]
+mod bench;
 #[cfg(test)]
 pub(crate) mod tests;

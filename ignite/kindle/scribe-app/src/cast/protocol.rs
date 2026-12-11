@@ -1,4 +1,8 @@
-//! IGTV/1 wire format and handshake cryptography (tv-receivers/roku/PROTOCOL.md).
+//! IGTV/1 wire format and the IGTV/2 handshake cryptography (tv-receivers/roku/PROTOCOL.md).
+//!
+//! IGTV/2 (FT.4D RC) binds everything negotiated into the handshake MACs: the receiver's HELLO
+//! terms ([`receiver_offer`]) and the sender's capabilities ([`sender_offer`]). A receiver still
+//! announcing `proto` 1 is refused, never downgraded to unbound negotiation.
 //!
 //! Pure functions and an incremental frame reader: nothing here opens a socket. The Kindle is
 //! always the sender. The `nav1` capability (FT.4D.2a) is negotiated, never assumed: a receiver
@@ -10,6 +14,8 @@ use sha2::{Digest, Sha256};
 pub const PORT: u16 = 8790;
 pub const MAGIC: &[u8; 4] = b"IGTV";
 pub const VERSION: u8 = 1;
+/// The handshake version HELLO must announce (`proto`).
+pub const PROTO: i64 = 2;
 pub const PREFIX_LEN: usize = 16;
 pub const MAX_HEADER: usize = 4096;
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -128,22 +134,54 @@ pub fn context(receiver: &str, sender: &str, nonce_r: &str, nonce_s: &str) -> St
     [receiver, sender, nonce_r, nonce_s].join("|")
 }
 
-pub fn auth_mac(key: &[u8], ctx: &str) -> String {
-    hex(&hmac(key, &[b"IGTV1|auth|", ctx.as_bytes()]))
+/// The receiver's HELLO terms as both sides bind them (sorted lists, decimal numbers).
+pub fn receiver_offer(hello: &Hello) -> String {
+    let mut formats = hello.formats.clone();
+    formats.sort();
+    let mut caps = hello.caps.clone();
+    caps.sort();
+    format!(
+        "proto={PROTO};max_width={};max_height={};max_body={};formats={};caps={}",
+        hello.max_width,
+        hello.max_height,
+        hello.max_body,
+        formats.join(","),
+        caps.join(",")
+    )
 }
 
-pub fn pair_proof(code: &str, ctx: &str) -> String {
-    hex(&hmac(code.as_bytes(), &[b"IGTV1|pair|", ctx.as_bytes()]))
+/// The sender's AUTH or PAIR capabilities as both sides bind them.
+pub fn sender_offer(caps: &[&str]) -> String {
+    let mut caps = caps.to_vec();
+    caps.sort_unstable();
+    format!("caps={}", caps.join(","))
 }
 
+/// The handshake context with both offers bound in.
+pub fn bound(ctx: &str, receiver_offer: &str, sender_offer: &str) -> String {
+    [ctx, receiver_offer, sender_offer].join("|")
+}
+
+/// Over the [`bound`] context.
+pub fn auth_mac(key: &[u8], bctx: &str) -> String {
+    hex(&hmac(key, &[b"IGTV2|auth|", bctx.as_bytes()]))
+}
+
+/// Over the [`bound`] context.
+pub fn pair_proof(code: &str, bctx: &str) -> String {
+    hex(&hmac(code.as_bytes(), &[b"IGTV2|pair|", bctx.as_bytes()]))
+}
+
+/// Over the plain [`context`], unchanged from IGTV/1, so existing pairings stay valid.
 pub fn pair_key(code: &str, ctx: &str) -> [u8; 32] {
     hmac(code.as_bytes(), &[b"IGTV1|key|", ctx.as_bytes()])
 }
 
-pub fn welcome_mac(key: &[u8], ctx: &str, session: &str) -> String {
+/// Over the [`bound`] context.
+pub fn welcome_mac(key: &[u8], bctx: &str, session: &str) -> String {
     hex(&hmac(
         key,
-        &[b"IGTV1|welcome|", ctx.as_bytes(), b"|", session.as_bytes()],
+        &[b"IGTV2|welcome|", bctx.as_bytes(), b"|", session.as_bytes()],
     ))
 }
 
@@ -376,19 +414,34 @@ pub fn int_field(header: &Map<String, Value>, name: &str, low: i64, high: i64) -
     }
 }
 
-/// Capabilities named by a peer. Absent is the IGTV/1 baseline; a malformed list is a violation.
-pub fn caps_field(header: &Map<String, Value>) -> Result<Vec<String>> {
-    match header.get("caps") {
-        None => Ok(Vec::new()),
+/// A capability or format name: `[a-z0-9][a-z0-9._-]{0,15}`, so bound offers are unambiguous.
+pub fn is_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (1..=16).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase() | bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn token_list(header: &Map<String, Value>, name: &str) -> Result<Option<Vec<String>>> {
+    match header.get(name) {
+        None => Ok(None),
         Some(Value::Array(items)) if items.len() <= MAX_CAPS => items
             .iter()
             .map(|item| match item {
-                Value::String(s) if !s.is_empty() && s.len() <= 16 && s.is_ascii() => Ok(s.clone()),
-                _ => violation("bad capability"),
+                Value::String(s) if is_token(s) => Ok(s.clone()),
+                _ => violation("bad capability or format name"),
             })
-            .collect(),
-        Some(_) => violation("bad capabilities"),
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(_) => violation("bad capability or format list"),
     }
+}
+
+/// Capabilities named by a peer. Absent is the baseline; a malformed list is a violation.
+pub fn caps_field(header: &Map<String, Value>) -> Result<Vec<String>> {
+    Ok(token_list(header, "caps")?.unwrap_or_default())
 }
 
 /// Builds a header from `(name, value)` pairs.
@@ -406,19 +459,26 @@ pub struct Hello {
     pub max_height: u32,
     pub max_body: usize,
     pub caps: Vec<String>,
+    /// The page formats offered (bound into the handshake as sent).
+    pub formats: Vec<String>,
     /// The receiver also takes JPEG pages (PNG is required of every receiver).
     pub jpeg: bool,
 }
 
+/// Why a receiver was refused: it announced the unbound IGTV/1 handshake.
+pub const OLDER_RECEIVER: &str = "receiver speaks an older handshake: update Ignite TV";
+
 impl Hello {
     pub fn parse(frame: &Frame) -> Result<Self> {
-        if frame.kind != Kind::Hello || frame.header.get("proto") != Some(&Value::from(1)) {
+        if frame.kind != Kind::Hello {
             return violation("expected HELLO");
         }
+        if frame.header.get("proto") != Some(&Value::from(PROTO)) {
+            return violation(OLDER_RECEIVER);
+        }
         let h = &frame.header;
-        let formats = match h.get("formats") {
-            Some(Value::Array(items)) => items,
-            _ => return violation("bad formats"),
+        let Some(formats) = token_list(h, "formats")? else {
+            return violation("bad formats");
         };
         if !formats.iter().any(|f| f == "png") {
             return violation("receiver offers no supported format");
@@ -432,6 +492,7 @@ impl Hello {
             max_body: int_field(h, "max_body", 1, MAX_BODY as i64)? as usize,
             caps: caps_field(h)?,
             jpeg: formats.iter().any(|f| f == "jpeg"),
+            formats,
         })
     }
 
@@ -477,23 +538,47 @@ mod tests {
     fn reproduces_the_protocol_vectors() {
         let (r, s, nr, ns) = ids();
         let ctx = context(&r, &s, &nr, &ns);
+        let hello = Hello {
+            receiver: r.clone(),
+            name: "x".into(),
+            nonce: nr.clone(),
+            max_width: 1920,
+            max_height: 1080,
+            max_body: MAX_BODY,
+            caps: vec!["nav1".into()],
+            formats: vec!["png".into(), "jpeg".into()],
+            jpeg: true,
+        };
+        let offer_r = receiver_offer(&hello);
         assert_eq!(
-            pair_proof("123456", &ctx),
-            "164fff06fd1e6bcdff56e76457a93f11d3af6dc0edb1d7a1ff363504b456936f"
+            offer_r,
+            "proto=2;max_width=1920;max_height=1080;max_body=4194304;formats=jpeg,png;caps=nav1"
+        );
+        assert_eq!(sender_offer(&["nav1"]), "caps=nav1");
+        let bctx = bound(&ctx, &offer_r, &sender_offer(&["nav1"]));
+        assert_eq!(
+            pair_proof("123456", &bctx),
+            "e797cbced333d78f31aaafc61e5817e0d23516660d049d96d13e4b1d21cc3615"
         );
         let key = pair_key("123456", &ctx);
         assert_eq!(
             hex(&key),
-            "b1fe2984755f09792adca496a98596de5c1a438cd7c93c1f7a1c88523c615f52"
+            "b1fe2984755f09792adca496a98596de5c1a438cd7c93c1f7a1c88523c615f52",
+            "keys derive as in IGTV/1"
         );
         assert_eq!(
-            auth_mac(&key, &ctx),
-            "ef2ffd8a28e701f6d0e624b1f14c4e2d87d06414056d8505ba79717625130799"
+            auth_mac(&key, &bctx),
+            "b63daada1fa260eb491cc6340fed3f30f4c8f96191b4d173b3a2f8ae37717d31"
+        );
+        assert_eq!(
+            auth_mac(&key, &bound(&ctx, &offer_r, &sender_offer(&[]))),
+            "30682bfa34f6362bb9241edf9d73b3e44768ee618227c85f9fba457b3451242e",
+            "stripping the sender's caps changes the proof"
         );
         let session = "ab".repeat(16);
         assert_eq!(
-            welcome_mac(&key, &ctx, &session),
-            "f47d606922d5bc16a18740a8f2af9fd9da2abf80acf3e3b0bf728343afc82fb4"
+            welcome_mac(&key, &bctx, &session),
+            "8f30788e1f4a8e078a0994d848c74f2bd5e7f3aac123daec339b2d42dfd51c00"
         );
         let auth = SessionKey { key, session };
         let ping = encode(Kind::Ping, &header([("seq", 1.into())]), &[], Some(&auth)).unwrap();
@@ -605,7 +690,7 @@ mod tests {
     #[test]
     fn hello_parses_baseline_and_nav1_receivers() {
         let mut h = header([
-            ("proto", 1.into()),
+            ("proto", 2.into()),
             ("receiver", "0a".repeat(16).into()),
             ("name", "Ignite TV - Den".into()),
             ("nonce", "0b".repeat(16).into()),
@@ -625,8 +710,24 @@ mod tests {
         assert!(Hello::parse(&frame(&h)).unwrap().offers(CAP_NAV1));
         h.insert("caps".into(), serde_json::json!("nav1"));
         assert!(Hello::parse(&frame(&h)).is_err());
+        h.insert("caps".into(), serde_json::json!(["NAV1"]));
+        assert!(
+            Hello::parse(&frame(&h)).is_err(),
+            "names are canonical tokens"
+        );
+        h.insert("caps".into(), serde_json::json!(["a,b"]));
+        assert!(Hello::parse(&frame(&h)).is_err());
         h.remove("caps");
         h.insert("formats".into(), serde_json::json!(["jpeg"]));
         assert!(Hello::parse(&frame(&h)).is_err());
+        h.insert("formats".into(), serde_json::json!(["png", "p|g"]));
+        assert!(Hello::parse(&frame(&h)).is_err());
+        // An IGTV/1 receiver is refused with a reason the Kindle can explain, not downgraded.
+        h.insert("formats".into(), serde_json::json!(["png"]));
+        h.insert("proto".into(), 1.into());
+        assert_eq!(
+            Hello::parse(&frame(&h)),
+            Err(ProtocolError::Violation(OLDER_RECEIVER))
+        );
     }
 }

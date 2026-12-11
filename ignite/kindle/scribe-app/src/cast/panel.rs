@@ -12,6 +12,8 @@
 //! - Address: a keypad for a private IPv4 address (the TV shows its address).
 //! - Code: a keypad for the six-digit code the TV shows while pairing. Opens by itself when the
 //!   receiver asks for a code, and closes by itself when pairing ends either way.
+//! - Forget (FT.4D RC): FORGET TV lists every paired TV; choosing one asks for confirmation, then
+//!   its key is deleted (and a TV being cast to is asked to delete its key too).
 
 use std::net::SocketAddrV4;
 
@@ -37,6 +39,10 @@ pub enum CastHit {
     Key(Key),
     Cancel,
     Confirm,
+    /// FORGET TV: list the paired TVs.
+    Forget,
+    /// A paired TV in the FORGET TV list.
+    Paired(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +66,10 @@ pub enum CastRequest {
     Stop,
     /// The panel closed: stop discovering (a session keeps running).
     Close,
+    /// Delete the pairing with this receiver id (FT.4D RC).
+    Forget {
+        receiver: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +84,8 @@ enum Mode {
     List { first: usize },
     Address { typed: String },
     Code { typed: String },
+    Forget { first: usize },
+    ConfirmForget { index: usize },
 }
 
 const ADDRESS_KEYS: [Key; 12] = [
@@ -207,6 +219,7 @@ impl CastPanel {
                 phase: Phase::Idle,
                 discovering: false,
                 rows: Vec::new(),
+                paired: Vec::new(),
                 note: None,
             },
             mode: Mode::List { first: 0 },
@@ -222,25 +235,42 @@ impl CastPanel {
         let pairing = matches!(view.phase, Phase::Pairing { .. });
         match &self.mode {
             Mode::Code { .. } if !pairing => self.mode = Mode::List { first: 0 },
-            Mode::List { .. } | Mode::Address { .. } if pairing => {
+            Mode::List { .. }
+            | Mode::Address { .. }
+            | Mode::Forget { .. }
+            | Mode::ConfirmForget { .. }
+                if pairing =>
+            {
                 self.mode = Mode::Code {
                     typed: String::new(),
                 }
             }
             _ => {}
         }
-        if let Mode::List { first } = &mut self.mode {
-            if *first >= view.rows.len() {
-                *first = 0;
+        match &mut self.mode {
+            Mode::List { first } if *first >= view.rows.len() => *first = 0,
+            Mode::Forget { .. } if view.paired.is_empty() => self.mode = Mode::List { first: 0 },
+            Mode::Forget { first } if *first >= view.paired.len() => *first = 0,
+            // The TV being confirmed changed (forgotten, or the list moved): start again.
+            Mode::ConfirmForget { index }
+                if view.paired.get(*index).map(|p| &p.receiver)
+                    != self.view.paired.get(*index).map(|p| &p.receiver) =>
+            {
+                self.mode = Mode::List { first: 0 }
             }
+            _ => {}
         }
         self.view = view;
         before != (self.view.clone(), self.mode.clone())
     }
 
     fn rows_shown(&self) -> (usize, bool) {
+        let count = match self.mode {
+            Mode::Forget { .. } => self.view.paired.len(),
+            _ => self.view.rows.len(),
+        };
         let room = self.metrics.rows();
-        if self.view.rows.len() <= room {
+        if count <= room {
             (room, false)
         } else {
             // The last slot becomes MORE.
@@ -269,6 +299,9 @@ impl CastPanel {
                 if inside(m.footer(0)) {
                     return Some(CastHit::EnterAddress);
                 }
+                if inside(m.footer(1)) && !self.view.paired.is_empty() {
+                    return Some(CastHit::Forget);
+                }
                 if inside(m.footer(2)) && self.active() {
                     return Some(CastHit::Stop);
                 }
@@ -283,6 +316,28 @@ impl CastPanel {
                     }
                 }
                 (more && inside(m.row(shown))).then_some(CastHit::MoreRows)
+            }
+            Mode::Forget { first } => {
+                if inside(m.header(0)) {
+                    return Some(CastHit::Cancel);
+                }
+                let (shown, more) = self.rows_shown();
+                for slot in 0..shown {
+                    let index = first + slot;
+                    if index >= self.view.paired.len() {
+                        break;
+                    }
+                    if inside(m.row(slot)) {
+                        return Some(CastHit::Paired(index));
+                    }
+                }
+                (more && inside(m.row(shown))).then_some(CastHit::MoreRows)
+            }
+            Mode::ConfirmForget { .. } => {
+                if inside(m.header(0)) {
+                    return Some(CastHit::Cancel);
+                }
+                inside(m.header(2)).then_some(CastHit::Confirm)
             }
             Mode::Address { .. } | Mode::Code { .. } => {
                 if inside(m.header(0)) {
@@ -334,12 +389,29 @@ impl CastPanel {
             },
             CastHit::MoreRows => {
                 let (shown, _) = self.rows_shown();
-                if let Mode::List { first } = &mut self.mode {
-                    *first += shown;
-                    if *first >= self.view.rows.len() {
-                        *first = 0;
-                    }
+                let (first, count) = match &mut self.mode {
+                    Mode::List { first } => (first, self.view.rows.len()),
+                    Mode::Forget { first } => (first, self.view.paired.len()),
+                    _ => return Outcome::None,
+                };
+                *first += shown;
+                if *first >= count {
+                    *first = 0;
                 }
+                Outcome::Repaint
+            }
+            CastHit::Forget => {
+                if self.view.paired.is_empty() {
+                    return Outcome::None;
+                }
+                self.mode = Mode::Forget { first: 0 };
+                Outcome::Repaint
+            }
+            CastHit::Paired(index) => {
+                if index >= self.view.paired.len() {
+                    return Outcome::None;
+                }
+                self.mode = Mode::ConfirmForget { index };
                 Outcome::Repaint
             }
             CastHit::EnterAddress => {
@@ -358,6 +430,15 @@ impl CastPanel {
                 }
             }
             CastHit::Confirm => {
+                if let Mode::ConfirmForget { index } = self.mode {
+                    self.mode = Mode::List { first: 0 };
+                    return match self.view.paired.get(index) {
+                        Some(tv) => Outcome::Request(CastRequest::Forget {
+                            receiver: tv.receiver.clone(),
+                        }),
+                        None => Outcome::Repaint,
+                    };
+                }
                 if let Some(address) = self.typed_address() {
                     self.mode = Mode::List { first: 0 };
                     return Outcome::Request(CastRequest::Connect {
@@ -379,7 +460,9 @@ impl CastPanel {
                 let (typed, limit) = match &mut self.mode {
                     Mode::Address { typed } => (typed, MAX_ADDRESS),
                     Mode::Code { typed } => (typed, CODE_DIGITS),
-                    Mode::List { .. } => return Outcome::None,
+                    Mode::List { .. } | Mode::Forget { .. } | Mode::ConfirmForget { .. } => {
+                        return Outcome::None
+                    }
                 };
                 match key {
                     Key::Digit(d) if typed.len() < limit => typed.push(char::from(b'0' + d)),
@@ -433,6 +516,8 @@ impl CastPanel {
                     &format!("Enter the code shown on {}.", printable(name)),
                 );
             }
+            Mode::Forget { first } => self.paint_forget(canvas, *first),
+            Mode::ConfirmForget { index } => self.paint_confirm_forget(canvas, *index),
         }
         vec![Rect::new(0, 0, m.width, m.height)]
     }
@@ -554,12 +639,119 @@ impl CastPanel {
         }
 
         self.button(canvas, m.footer(0), "ENTER ADDRESS", true);
+        if !self.view.paired.is_empty() {
+            self.button(canvas, m.footer(1), "FORGET TV", true);
+        }
         let stop = match &self.view.phase {
             Phase::Connected { .. } => "STOP CASTING",
             _ => "CANCEL",
         };
         if self.active() {
             self.button(canvas, m.footer(2), stop, true);
+        }
+    }
+
+    fn paint_forget(&self, canvas: &mut Canvas<'_>, first: usize) {
+        let m = &self.metrics;
+        self.button(canvas, m.header(0), "BACK", true);
+        canvas.text_centered(
+            m.header(1),
+            m.unit.saturating_sub(2).max(1),
+            "FORGET A TV",
+            BLACK,
+        );
+        let status = m.status();
+        let big = m.unit.saturating_sub(3).max(1);
+        let small = m.unit.saturating_sub(4).max(1);
+        let half = status.h / 2;
+        self.line(
+            canvas,
+            Rect::new(status.x, status.y, status.w, half),
+            big,
+            "Choose a TV to forget",
+            BLACK,
+        );
+        self.line(
+            canvas,
+            Rect::new(status.x, status.y + half, status.w, half),
+            small,
+            "Its pairing key is deleted from this Kindle.",
+            GRAY,
+        );
+        canvas.fill(Rect::new(status.x, status.bottom(), status.w, 2), BLACK);
+        let (shown, more) = self.rows_shown();
+        for slot in 0..shown {
+            let Some(tv) = self.view.paired.get(first + slot) else {
+                break;
+            };
+            let rect = m.row(slot);
+            let half = rect.h / 2;
+            self.line(
+                canvas,
+                Rect::new(rect.x + 12, rect.y, rect.w - 24, half),
+                big,
+                &printable(&tv.name),
+                BLACK,
+            );
+            self.line(
+                canvas,
+                Rect::new(rect.x + 12, rect.y + half, rect.w - 24, half),
+                small,
+                "PAIRED · TAP TO FORGET",
+                GRAY,
+            );
+            canvas.fill(Rect::new(rect.x, rect.bottom() - 1, rect.w, 1), GRAY);
+        }
+        if more {
+            let pages = self.view.paired.len().div_ceil(shown.max(1));
+            let page = first / shown.max(1) + 1;
+            self.button(
+                canvas,
+                m.row(shown),
+                &format!("MORE TVS ({page}/{pages})"),
+                true,
+            );
+        }
+    }
+
+    fn paint_confirm_forget(&self, canvas: &mut Canvas<'_>, index: usize) {
+        let m = &self.metrics;
+        self.header(canvas, "CANCEL", "FORGET TV", ("FORGET", true));
+        let name = self
+            .view
+            .paired
+            .get(index)
+            .map_or_else(String::new, |tv| printable(&tv.name));
+        let body = m.body();
+        let big = m.unit.saturating_sub(3).max(1);
+        let small = m.unit.saturating_sub(4).max(1);
+        let lines = [
+            (format!("Forget {name}?"), big, BLACK),
+            (
+                "This Kindle deletes its pairing key for this TV.".to_owned(),
+                small,
+                GRAY,
+            ),
+            (
+                "Casting to it again needs the code shown on the TV.".to_owned(),
+                small,
+                GRAY,
+            ),
+            (
+                "If you are casting to it now, casting stops and the TV deletes its key too."
+                    .to_owned(),
+                small,
+                GRAY,
+            ),
+        ];
+        for (n, (text, scale, ink)) in lines.iter().enumerate() {
+            self.line(
+                canvas,
+                Rect::new(body.x, body.y + n as u32 * m.bar, body.w, m.bar),
+                *scale,
+                text,
+                *ink,
+            );
         }
     }
 
@@ -647,7 +839,7 @@ fn printable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cast::service::Row;
+    use crate::cast::service::{PairedTv, Row};
 
     fn geo() -> FbGeometry {
         FbGeometry {
@@ -669,10 +861,18 @@ mod tests {
             discovering: false,
             rows: (0..rows)
                 .map(|n| Row {
+                    receiver: format!("{n:032x}"),
                     name: format!("TV {n}"),
                     address: SocketAddrV4::new([192, 168, 1, 10 + n as u8].into(), 8790),
                     paired: n % 2 == 0,
                     found: true,
+                })
+                .collect(),
+            paired: (0..rows)
+                .filter(|n| n % 2 == 0)
+                .map(|n| PairedTv {
+                    receiver: format!("{n:032x}"),
+                    name: format!("TV {n}"),
                 })
                 .collect(),
             note: None,
@@ -867,5 +1067,81 @@ mod tests {
             panel.paint(&mut canvas);
         }
         assert_eq!(printable("Den\u{7}TV\u{e9}"), "DenTV");
+    }
+
+    #[test]
+    fn forget_lists_paired_tvs_and_asks_before_deleting_a_key() {
+        let panel = CastPanel::new(&geo(), view(Phase::Idle, 0));
+        let m = &panel.metrics;
+        assert_eq!(panel.hit(center(m.footer(1))), None, "nothing to forget");
+
+        let mut panel = CastPanel::new(&geo(), view(Phase::Idle, 4));
+        let m = &panel.metrics;
+        assert_eq!(panel.hit(center(m.footer(1))), Some(CastHit::Forget));
+        assert_eq!(panel.activate(CastHit::Forget), Outcome::Repaint);
+        let m = &panel.metrics;
+        // TVs 0 and 2 are paired; the list shows exactly those.
+        assert_eq!(panel.hit(center(m.row(0))), Some(CastHit::Paired(0)));
+        assert_eq!(panel.hit(center(m.row(1))), Some(CastHit::Paired(1)));
+        assert_eq!(panel.hit(center(m.row(2))), None);
+        assert_eq!(
+            panel.hit(center(m.header(2))),
+            None,
+            "no action without a choice"
+        );
+        // BACK returns to the list without deleting anything.
+        assert_eq!(panel.activate(CastHit::Cancel), Outcome::Repaint);
+        assert_eq!(panel.mode, Mode::List { first: 0 });
+
+        panel.activate(CastHit::Forget);
+        assert_eq!(panel.activate(CastHit::Paired(1)), Outcome::Repaint);
+        let m = &panel.metrics;
+        assert_eq!(panel.hit(center(m.header(2))), Some(CastHit::Confirm));
+        assert_eq!(
+            panel.hit(center(m.row(0))),
+            None,
+            "only CANCEL or FORGET now"
+        );
+        assert_eq!(
+            panel.activate(CastHit::Confirm),
+            Outcome::Request(CastRequest::Forget {
+                receiver: format!("{:032x}", 2)
+            })
+        );
+        assert_eq!(panel.mode, Mode::List { first: 0 });
+
+        // CANCEL on the confirmation deletes nothing.
+        panel.activate(CastHit::Forget);
+        panel.activate(CastHit::Paired(0));
+        assert_eq!(panel.activate(CastHit::Cancel), Outcome::Repaint);
+        assert_eq!(panel.mode, Mode::List { first: 0 });
+
+        // The TV being confirmed disappears (forgotten elsewhere): start again, never forget
+        // whichever TV moved into its place.
+        panel.activate(CastHit::Forget);
+        panel.activate(CastHit::Paired(0));
+        let mut changed = view(Phase::Idle, 4);
+        changed.paired.remove(0);
+        assert!(panel.sync(changed));
+        assert_eq!(panel.mode, Mode::List { first: 0 });
+
+        // A pairing request interrupts: the code keypad opens.
+        panel.activate(CastHit::Forget);
+        panel.sync(view(Phase::Pairing { name: "TV".into() }, 4));
+        assert!(matches!(panel.mode, Mode::Code { .. }));
+
+        // It paints in every forget state.
+        let g = geo();
+        let mut fb = vec![0u8; (g.xres * g.yres) as usize];
+        // Enough paired TVs to need MORE in the forget list.
+        let mut panel = CastPanel::new(&g, view(Phase::Idle, 40));
+        for hit in [CastHit::Forget, CastHit::MoreRows, CastHit::Paired(0)] {
+            panel.activate(hit);
+            let mut canvas = Canvas::new(&mut fb, &g).unwrap();
+            assert_eq!(
+                panel.paint(&mut canvas),
+                vec![Rect::new(0, 0, g.xres, g.yres)]
+            );
+        }
     }
 }

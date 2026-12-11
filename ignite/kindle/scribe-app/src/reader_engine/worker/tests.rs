@@ -451,3 +451,61 @@ fn rapid_navigation_across_pages_saves_only_the_displayed_page() {
     ));
     worker.shutdown().unwrap();
 }
+
+/// FT.4D RC: closing a book hands its memory back (run alone with `--test-threads=1`).
+#[test]
+#[ignore = "investigation: needs IGNITE_TV_FIXTURES"]
+fn closing_a_book_returns_its_memory() {
+    let Some(fixtures) = std::env::var_os("IGNITE_TV_FIXTURES").map(PathBuf::from) else {
+        return;
+    };
+    let rss = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<i64>().ok())
+            })
+            .unwrap_or(0)
+    };
+    let files = TempDocumentDir::new("worker-memory");
+    let layout = PageLayout {
+        width: 819.0,
+        height: 1137.0,
+        em: 20.0,
+        style: crate::reader_engine::typography::TextStyle::BOOK,
+    };
+    for round in 0..3 {
+        let before = rss();
+        let mut worker = ReaderWorker::start().unwrap();
+        call(
+            &mut worker,
+            Command::Open {
+                path: fixtures.join("War & Peace.epub"),
+                store_root: files.0.join("positions"),
+                layout,
+            },
+        )
+        .unwrap();
+        for page in [0u32, 200, 700, 1300] {
+            call(&mut worker, Command::Navigate(page)).unwrap();
+            let _ = call(
+                &mut worker,
+                Command::Render {
+                    width: 1638,
+                    height: 2274,
+                },
+            );
+        }
+        let open = rss();
+        call(&mut worker, Command::Close).unwrap();
+        let closed = rss();
+        drop(worker);
+        let ended = rss();
+        println!(
+            "round={round} rss_kib before={before} open={open} closed={closed} worker_ended={ended} retained_after_close={}",
+            closed - before
+        );
+    }
+}

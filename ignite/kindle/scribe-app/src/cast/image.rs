@@ -76,18 +76,32 @@ pub fn downscale(src: &Gray<'_>, out_w: u32, out_h: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn crc32(chunks: &[&[u8]]) -> u32 {
+/// CRC-32 (IEEE, reflected), one table lookup per byte.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut crc = n as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[n] = crc;
+        n += 1;
+    }
+    table
+};
+
+pub(crate) fn crc32(chunks: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for chunk in chunks {
         for &byte in *chunk {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
+            crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
         }
     }
     !crc
@@ -105,10 +119,37 @@ pub fn png_gray(width: u32, height: u32, rows: &[u8]) -> Option<Vec<u8>> {
     png(width, height, 1, rows)
 }
 
-/// An 8-bit RGB PNG of tightly packed rows (FT.4D.2d: colour pages for the TV).
+/// An 8-bit RGB PNG of tightly packed rows (FT.4D.2d: colour pages for the TV). A frame with
+/// no colour at all (every EPUB text spread, in either theme) is written as the equivalent 8-bit
+/// grayscale PNG instead: the same pixels exactly, a third of the data to compress (FT.4D RC:
+/// about 3x faster and half the size on real spreads).
 pub fn png_rgb(width: u32, height: u32, rows: &[u8]) -> Option<Vec<u8>> {
-    png(width, height, 3, rows)
+    match colourless(rows) {
+        Some(gray) => png(width, height, 1, &gray),
+        None => png(width, height, 3, rows),
+    }
 }
+
+/// The gray channel of RGB rows in which every pixel has R = G = B; `None` at the first
+/// coloured pixel (or for a length that is not whole pixels).
+fn colourless(rows: &[u8]) -> Option<Vec<u8>> {
+    let (pixels, rest) = rows.as_chunks::<3>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut gray = Vec::with_capacity(pixels.len());
+    for &[r, g, b] in pixels {
+        if r != g || g != b {
+            return None;
+        }
+        gray.push(r);
+    }
+    Some(gray)
+}
+
+/// zlib level for TV pages (FT.4D RC benchmarks, `cast/tv/bench.rs`): level 2 is within about
+/// 4% of level 3's size on text spreads at a fifth less time, and far faster than level 6.
+const PNG_LEVEL: u32 = 2;
 
 fn png(width: u32, height: u32, channels: usize, rows: &[u8]) -> Option<Vec<u8>> {
     let row_bytes = (width as usize).checked_mul(channels)?;
@@ -118,11 +159,12 @@ fn png(width: u32, height: u32, channels: usize, rows: &[u8]) -> Option<Vec<u8>>
     let mut raw = Vec::with_capacity(rows.len() + height as usize);
     if channels == 1 {
         for row in rows.chunks_exact(row_bytes) {
-            raw.push(0); // filter: none
+            raw.push(0); // filter: none (sharp text on flat backgrounds compresses best as is)
             raw.extend_from_slice(row);
         }
     } else {
-        // Sub filter: flat page backgrounds and text compress far better than unfiltered RGB.
+        // Sub filter: robust on colour content (photographs 20-28% smaller than unfiltered; flat
+        // PDF pages within about 10%), at the cost of one subtraction per byte.
         for row in rows.chunks_exact(row_bytes) {
             raw.push(1);
             raw.extend_from_slice(&row[..channels]);
@@ -134,7 +176,10 @@ fn png(width: u32, height: u32, channels: usize, rows: &[u8]) -> Option<Vec<u8>>
             );
         }
     }
-    let mut z = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    let mut z = ZlibEncoder::new(
+        Vec::with_capacity(raw.len() / 8),
+        Compression::new(PNG_LEVEL),
+    );
     z.write_all(&raw).ok()?;
     drop(raw);
     let compressed = z.finish().ok()?;
@@ -200,6 +245,13 @@ mod tests {
     }
 
     #[test]
+    fn crc_matches_the_standard_check_value() {
+        assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
+        assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+        assert_eq!(crc32(&[]), 0);
+    }
+
+    #[test]
     fn png_is_well_formed_and_decodes_to_the_rows() {
         let rows: Vec<u8> = (0..=255u8).cycle().take(37 * 5).collect();
         let png = png_gray(37, 5, &rows).unwrap();
@@ -242,5 +294,22 @@ mod tests {
             encode_page(&src, 1920, 1080, 16).is_none(),
             "max_body is enforced"
         );
+    }
+
+    #[test]
+    fn colourless_rgb_frames_are_written_as_the_same_gray_pixels() {
+        let (w, h) = (31u32, 7u32);
+        let gray: Vec<u8> = (0..w * h).map(|i| (i * 37 % 256) as u8).collect();
+        let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
+        let png = png_rgb(w, h, &rgb).unwrap();
+        assert_eq!(png[25], 0, "colour type 0: grayscale");
+        assert_eq!(png, png_gray(w, h, &gray).unwrap());
+        // One coloured pixel anywhere keeps the frame RGB.
+        let mut tinted = rgb.clone();
+        let last = tinted.len() - 1;
+        tinted[last] ^= 1;
+        let png = png_rgb(w, h, &tinted).unwrap();
+        assert_eq!(png[25], 2, "colour type 2: RGB");
+        assert_eq!(colourless(&[1, 1]), None, "partial pixels are never gray");
     }
 }

@@ -102,6 +102,8 @@ pub struct CastController {
     retiring: Vec<Retiring>,
     /// The connected receiver's page limits.
     limits: Option<transport::ReceiverLimits>,
+    /// The receiver id of the connected session.
+    receiver: Option<String>,
 }
 
 /// How long a request to present the page again may go unanswered before it is repeated.
@@ -123,6 +125,7 @@ impl CastController {
             page_asked: None,
             retiring: Vec::new(),
             limits: None,
+            receiver: None,
         }
     }
 
@@ -211,8 +214,23 @@ impl CastController {
         self.reap(Instant::now());
     }
 
+    /// The receiver id of the connected session.
+    pub fn receiver(&self) -> Option<&str> {
+        self.receiver.as_deref().filter(|_| self.is_connected())
+    }
+
+    /// Forget this TV (FT.4D RC): ends the session like [`Self::stop`], with a closing BYE that
+    /// asks the receiver to delete its pairing with this Kindle.
+    pub fn stop_forgetting(&mut self) {
+        if let Some(link) = &self.link {
+            link.forget_on_close();
+        }
+        self.stop();
+    }
+
     fn take_link(&mut self) -> Option<CastLink> {
         self.gate.end();
+        self.receiver = None;
         self.page_due = false;
         self.page_asked = None;
         let link = self.link.take()?;
@@ -335,12 +353,14 @@ impl CastController {
                     }
                     CastEvent::Connected {
                         session,
+                        receiver,
                         receiver_name,
                         nav1,
                         limits,
                         ..
                     } => {
                         self.limits = Some(limits);
+                        self.receiver = Some(receiver);
                         self.gate.begin(session);
                         self.page_due = true;
                         self.page_asked = None;

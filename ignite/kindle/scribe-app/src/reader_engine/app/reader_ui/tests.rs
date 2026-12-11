@@ -705,6 +705,7 @@ fn cast_is_offered_only_when_enabled_and_its_panel_covers_the_page() {
         phase: Phase::Idle,
         discovering: false,
         rows: Vec::new(),
+        paired: Vec::new(),
         note: None,
     };
     ui.open_cast(view.clone());
@@ -725,6 +726,7 @@ fn cast_is_offered_only_when_enabled_and_its_panel_covers_the_page() {
         phase: Phase::Idle,
         discovering: false,
         rows: Vec::new(),
+        paired: Vec::new(),
         note: None,
     });
     assert!(!ui.is_open(), "never opens while hidden");

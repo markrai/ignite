@@ -1,5 +1,7 @@
-' Ignite TV receiver task: the IGTV/1 protocol (PROTOCOL.md) on TCP 8790, with the nav1
-' capability (FT.4D.2a): when the sender also names nav1, UP, DOWN, OK and BACK go to it too.
+' Ignite TV receiver task: IGTV/1 frames with the IGTV/2 handshake (PROTOCOL.md) on TCP 8790,
+' with the nav1 capability (FT.4D.2a): when the sender also names nav1, UP, DOWN, OK and BACK go
+' to it too. IGTV/2 (FT.4D RC) binds what both sides offered into every handshake MAC, and a
+' paired sender can revoke its own pairing (BYE "forgotten"); "Forget all Kindles" clears them.
 '
 ' One task thread owns the listening socket and every connection. It authenticates senders
 ' (pairing with a code shown on the TV), verifies every session frame, stores the current page
@@ -40,6 +42,7 @@ sub runReceiver()
     m.top.ObserveField("shown", m.port)
     m.top.ObserveField("failed", m.port)
     m.top.ObserveField("quit", m.port)
+    m.top.ObserveField("forgetAll", m.port)
     m.clock = CreateObject("roTimespan")
     m.clock.Mark()
     m.device = CreateObject("roDeviceInfo")
@@ -86,6 +89,15 @@ sub runReceiver()
                 reportShown(message.GetData())
             else if field = "failed"
                 if m.active <> invalid then endConnection(m.active, "protocol", "The page could not be shown.")
+            else if field = "forgetAll"
+                ' Only offered while no Kindle is connected; a pairing in progress is ended too.
+                if message.GetData() = true and m.active = invalid
+                    for each id in m.conns.Keys()
+                        endConnection(m.conns[id], "unpaired", "This TV forgot its Kindles.")
+                    end for
+                    forgetSenders("")
+                    publishIdle()
+                end if
             end if
         end if
         checkTimers()
@@ -183,6 +195,23 @@ sub saveSender(sender as String, name as String, keyHex as String)
     m.registry.Flush()
 end sub
 
+' Deletes one sender's pairing (it revoked it) or, with sender "", every pairing.
+sub forgetSenders(sender as String)
+    if sender = ""
+        m.registry.Delete("senders")
+    else
+        senders = loadSenders()
+        if not senders.DoesExist(sender) then return
+        senders.Delete(sender)
+        m.registry.Write("senders", FormatJson(senders))
+    end if
+    m.registry.Flush()
+end sub
+
+function pairedCount() as Integer
+    return loadSenders().Count()
+end function
+
 function useCounter() as Integer
     value = m.registry.Read("use_counter")
     if value = "" then return 0
@@ -220,6 +249,50 @@ function context(conn as Object) as String
     return m.receiverId + "|" + conn.sender + "|" + conn.nonce + "|" + conn.senderNonce
 end function
 
+' What HELLO offers. receiverOffer() binds exactly these values.
+function helloTerms() as Object
+    return {proto: 2, maxWidth: 1920, maxHeight: 1080, maxBody: maxBody(), formats: ["png", "jpeg"], caps: ["nav1"]}
+end function
+
+' The receiver's terms as both sides bind them (PROTOCOL.md, IGTV/2): sorted lists, decimals.
+function receiverOffer() as String
+    t = helloTerms()
+    return "proto=" + Str(t.proto).Trim() + ";max_width=" + Str(t.maxWidth).Trim() + ";max_height=" + Str(t.maxHeight).Trim() + ";max_body=" + Str(t.maxBody).Trim() + ";formats=" + joinSorted(t.formats) + ";caps=" + joinSorted(t.caps)
+end function
+
+' The sender's caps as both sides bind them.
+function senderOffer(caps as Object) as String
+    return "caps=" + joinSorted(caps)
+end function
+
+function joinSorted(items as Object) as String
+    sorted = []
+    for each item in items
+        sorted.Push(item)
+    end for
+    sorted.Sort()
+    text = ""
+    for each item in sorted
+        if text <> "" then text = text + ","
+        text = text + item
+    end for
+    return text
+end function
+
+' The handshake context with both offers bound in; every IGTV2 MAC covers it.
+function boundContext(ctx as String, offerR as String, offerS as String) as String
+    return ctx + "|" + offerR + "|" + offerS
+end function
+
+' The exact text each handshake MAC covers (pure: checked by receiver_task_test.brs against the
+' PROTOCOL.md vectors' inputs). The pairing key keeps the IGTV/1 derivation over the plain context.
+function macInput(label as String, conn as Object) as String
+    if label = "key" then return "IGTV1|key|" + context(conn)
+    text = "IGTV2|" + label + "|" + boundContext(context(conn), receiverOffer(), senderOffer(conn.caps))
+    if label = "welcome" then text = text + "|" + conn.session
+    return text
+end function
+
 function pairingCode() as String
     value = Val(Left(randomHex(), 5), 16) mod 1000000
     code = Str(value).Trim()
@@ -242,17 +315,18 @@ sub acceptConnection()
     sock.NotifyReadable(true)
     conn = {
         sock: sock, id: Str(sock.GetID()).Trim(), phase: "hello", nonce: randomHex(),
-        sender: "", senderName: "", senderNonce: "", key: "", session: "", code: "", nav1: false,
+        sender: "", senderName: "", senderNonce: "", key: "", session: "", code: "", nav1: false, caps: [],
         seqIn: 0, seqOut: 0, deadline: now() + 30000, lastIn: now(), lastOut: now(),
         stage: "prefix", need: 16, got: 0, buffer: invalid, prefix: invalid, header: invalid,
         body: invalid, kind: 0, flags: 0, bodyLength: 0, open: true
     }
     conn.buffer = sized(16)
     m.conns[conn.id] = conn
+    t = helloTerms()
     sendFrame(conn, 1, {
-        proto: 1, receiver: m.receiverId, name: m.name, nonce: conn.nonce,
-        max_width: 1920, max_height: 1080, max_body: maxBody(), formats: ["png", "jpeg"],
-        caps: ["nav1"]
+        proto: t.proto, receiver: m.receiverId, name: m.name, nonce: conn.nonce,
+        max_width: t.maxWidth, max_height: t.maxHeight, max_body: t.maxBody, formats: t.formats,
+        caps: t.caps
     })
 end sub
 
@@ -398,21 +472,22 @@ sub handleHandshake(conn as Object, kind as Integer, header as Object)
             endConnection(conn, "protocol", "Invalid handshake.")
             return
         end if
-        nav1 = namesNav1(header.Lookup("caps"))
-        if nav1 = invalid
+        caps = senderCaps(header.Lookup("caps"))
+        if caps = invalid
             endConnection(conn, "protocol", "Invalid handshake.")
             return
         end if
         conn.sender = sender
         conn.senderName = asciiText(name, 64)
         conn.senderNonce = nonce
-        conn.nav1 = nav1
+        conn.caps = caps
+        conn.nav1 = namesNav1(caps)
         if kind = 2
             known = loadSenders().Lookup(sender)
             proof = header.Lookup("mac")
             valid = known <> invalid and isHexField(proof, 64)
             if valid then valid = type(known) = "roAssociativeArray" and isHexField(known.Lookup("key"), 64)
-            if valid then valid = hmacHex(keyBytes(known.key), ["IGTV1|auth|" + context(conn)]) = proof
+            if valid then valid = hmacHex(keyBytes(known.key), [macInput("auth", conn)]) = proof
             if not valid
                 ' Unknown sender or stale key: the sender may pair on this connection.
                 sendFrame(conn, 12, {code: "unpaired", message: "Pair this sender first."})
@@ -437,11 +512,11 @@ sub handleHandshake(conn as Object, kind as Integer, header as Object)
         code = conn.code
         conn.code = ""
         proof = header.Lookup("mac")
-        if not isHexField(proof, 64) or hmacHex(bytesOf(code), ["IGTV1|pair|" + context(conn)]) <> proof
+        if not isHexField(proof, 64) or hmacHex(bytesOf(code), [macInput("pair", conn)]) <> proof
             endConnection(conn, "bad_proof", "The pairing code did not match.")
             return
         end if
-        conn.key = hmacHex(bytesOf(code), ["IGTV1|key|" + context(conn)])
+        conn.key = hmacHex(bytesOf(code), [macInput("key", conn)])
         saveSender(conn.sender, conn.senderName, conn.key)
         welcome(conn, true)
     else if kind = 9 or kind = 10
@@ -455,7 +530,7 @@ sub welcome(conn as Object, paired as Boolean)
     conn.session = randomHex()
     sendFrame(conn, 5, {
         session: conn.session, paired: paired,
-        mac: hmacHex(keyBytes(conn.key), ["IGTV1|welcome|" + context(conn) + "|" + conn.session])
+        mac: hmacHex(keyBytes(conn.key), [macInput("welcome", conn)])
     })
     conn.phase = "active"
     conn.deadline = 0
@@ -475,6 +550,10 @@ sub handleSession(conn as Object, kind as Integer, header as Object, body as Obj
     else if kind = 9
         ' Liveness only.
     else if kind = 10
+        ' A MAC-verified BYE: only this paired sender can revoke its own pairing.
+        if revokes(header.Lookup("reason"))
+            forgetSenders(conn.sender)
+        end if
         endConnection(conn, "", "")
     else
         endConnection(conn, "protocol", "Unexpected frame.")
@@ -547,20 +626,47 @@ function forwardableKey(key as String, nav1 as Boolean) as Boolean
     return nav1 and (key = "up" or key = "down" or key = "ok" or key = "back")
 end function
 
-' A sender's optional caps: invalid when malformed (PROTOCOL.md: an array of at most 8 ASCII
-' strings of 1 to 16 characters; anything else ends the handshake), otherwise whether it names
-' nav1. Unknown names are ignored. Pure, like forwardableKey.
-function namesNav1(caps as Dynamic) as Dynamic
-    if caps = invalid then return false
+' A sender's optional caps (PROTOCOL.md): missing is none; otherwise an array of at most 8
+' tokens ([a-z0-9][a-z0-9._-]{0,15}), or invalid, which ends the handshake. Unknown names are
+' kept (they are bound into the MACs) and ignored. Pure, like forwardableKey.
+function senderCaps(caps as Dynamic) as Dynamic
+    if caps = invalid then return []
     if type(caps) <> "roArray" then return invalid
     if caps.Count() > 8 then return invalid
-    nav1 = false
+    names = []
     for each cap in caps
         if type(cap) <> "String" and type(cap) <> "roString" then return invalid
-        if Len(cap) < 1 or Len(cap) > 16 or asciiText(cap, 16) <> cap then return invalid
-        if cap = "nav1" then nav1 = true
+        if not isToken(cap) then return invalid
+        names.Push(cap)
     end for
-    return nav1
+    return names
+end function
+
+function isToken(text as String) as Boolean
+    if Len(text) < 1 or Len(text) > 16 then return false
+    for i = 1 to Len(text)
+        c = Asc(Mid(text, i, 1))
+        lower = c >= 97 and c <= 122
+        digit = c >= 48 and c <= 57
+        if i = 1 and not (lower or digit) then return false
+        if not (lower or digit or c = 46 or c = 95 or c = 45) then return false
+    end for
+    return true
+end function
+
+' True when a sender's caps (validated by senderCaps) name nav1; invalid for a malformed list.
+function namesNav1(caps as Dynamic) as Dynamic
+    names = senderCaps(caps)
+    if names = invalid then return invalid
+    for each cap in names
+        if cap = "nav1" then return true
+    end for
+    return false
+end function
+
+' True when a BYE's reason revokes the sender's pairing (PROTOCOL.md, Pairing revocation).
+function revokes(reason as Dynamic) as Boolean
+    return isText(reason, "forgotten")
 end function
 
 ' ---------------------------------------------------------------------------------- output
@@ -681,13 +787,14 @@ sub publishStatus(state as String, message as String)
     if m.active <> invalid then nav1 = m.active.nav1
     m.top.status = {
         state: state, message: message, name: m.name, address: lanAddress(),
-        id: Left(m.receiverId, 6), code: "", sender: "", nav1: nav1
+        id: Left(m.receiverId, 6), code: "", sender: "", nav1: nav1, paired: pairedCount()
     }
 end sub
 
 sub publishPairing(conn as Object)
     m.top.status = {
         state: "pairing", message: "", name: m.name, address: lanAddress(),
-        id: Left(m.receiverId, 6), code: conn.code, sender: conn.senderName, nav1: false
+        id: Left(m.receiverId, 6), code: conn.code, sender: conn.senderName, nav1: false,
+        paired: pairedCount()
     }
 end sub

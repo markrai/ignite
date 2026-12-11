@@ -8,8 +8,9 @@
    SceneGraph validation) and fails on any diagnostic.
 3. Runs receiver_task_test.brs and scene_test.brs in the @rokucommunity/brs interpreter: caps
    (nav1) negotiation, which keys reach which sender, and the scene's remote-key actions.
-4. Proves the gate is live: a staged copy with a syntax error must fail to compile, and a staged
-   copy that leaks nav1 keys to baseline senders must fail the interpreter tests.
+4. Proves the gate is live: a staged copy with a syntax error must fail to compile, and staged
+   copies that leak nav1 keys to baseline senders or leave the offers out of the IGTV/2
+   handshake MACs must fail the interpreter tests.
 
 Needs Node.js 18+ and npm; the network only on the first install (registry.npmjs.org).
 """
@@ -135,7 +136,16 @@ def main():
         task.write_text(source.replace(gate, 'return (key = "up"'))
         if not run_logic(leaky, quiet=True):
             raise CheckError("negative control: interpreter tests missed nav1 keys leaking")
-        print("negative controls: a syntax error and a nav1 key leak are both caught")
+        unbound = stage(root / "unbound-macs")
+        task = unbound / "components/ReceiverTask.brs"
+        source = task.read_text()
+        binding = 'boundContext(context(conn), receiverOffer(), senderOffer(conn.caps))'
+        if source.count(binding) != 1:
+            raise CheckError("negative control: the IGTV/2 binding in macInput not found")
+        task.write_text(source.replace(binding, "context(conn)"))
+        if not run_logic(unbound, quiet=True):
+            raise CheckError("negative control: interpreter tests missed unbound handshake MACs")
+        print("negative controls: a syntax error, a nav1 key leak and unbound MACs are all caught")
     print("brightscript: ok")
     return 0
 
