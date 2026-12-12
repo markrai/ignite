@@ -191,10 +191,7 @@ mod tests {
             Err(FolderHierarchyError::Cycle(id(1)))
         );
         assert_eq!(
-            FolderHierarchy::from_parents([
-                (id(1), Some(id(2))),
-                (id(2), Some(id(1))),
-            ]),
+            FolderHierarchy::from_parents([(id(1), Some(id(2))), (id(2), Some(id(1))),]),
             Err(FolderHierarchyError::Cycle(id(1)))
         );
         assert_eq!(
