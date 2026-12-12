@@ -26,9 +26,7 @@ fn hierarchy_error(error: FolderHierarchyError) -> SemanticError {
 }
 
 impl LibraryStateV2 {
-    fn split(
-        snapshot: SyncSnapshotV2,
-    ) -> Result<(SyncSnapshotV1, FolderHierarchy), SemanticError> {
+    fn split(snapshot: SyncSnapshotV2) -> Result<(SyncSnapshotV1, FolderHierarchy), SemanticError> {
         snapshot
             .validate()
             .map_err(|e| SemanticError::new(C::InvalidState, e))?;
@@ -60,10 +58,7 @@ impl LibraryStateV2 {
         })
     }
 
-    pub fn from_parts(
-        snapshot: SyncSnapshotV2,
-        history: HistoryV1,
-    ) -> Result<Self, SemanticError> {
+    pub fn from_parts(snapshot: SyncSnapshotV2, history: HistoryV1) -> Result<Self, SemanticError> {
         let (snapshot, hierarchy) = Self::split(snapshot)?;
         let base = LibraryState { snapshot, history };
         base.validate()?;
@@ -113,9 +108,7 @@ impl LibraryStateV2 {
         }
 
         match &env.operation {
-            SyncOperationV2::Legacy { operation } => {
-                self.apply_legacy(env, operation.clone())
-            }
+            SyncOperationV2::Legacy { operation } => self.apply_legacy(env, operation.clone()),
             SyncOperationV2::CreateNestedFolder {
                 folder_id,
                 title,
@@ -159,10 +152,7 @@ impl LibraryStateV2 {
         self.hierarchy
             .insert(folder_id, parent)
             .map_err(hierarchy_error)?;
-        self.base_apply(
-            env,
-            SyncOperationV1::CreateFolder { folder_id, title },
-        )
+        self.base_apply(env, SyncOperationV1::CreateFolder { folder_id, title })
     }
 
     fn move_folder(
