@@ -20,6 +20,7 @@ mod error;
 pub mod binding;
 pub mod canonical;
 pub mod content;
+pub mod folder_hierarchy;
 pub mod geometry;
 pub mod ids;
 pub mod ops;
@@ -39,6 +40,7 @@ pub use content::{
     MAX_TEXT_FONT_SIZE, MIN_TEXT_FONT_SIZE,
 };
 pub use error::{ProtocolError, Result};
+pub use folder_hierarchy::{FolderHierarchy, FolderHierarchyError, MAX_FOLDER_DEPTH};
 pub use geometry::{PageSpace, SyncPoint, CANONICAL_PAGE_HEIGHT, CANONICAL_PAGE_WIDTH};
 pub use ids::{
     FolderId, LibraryId, LinkId, NotebookId, OperationId, PageId, ReplicaId, StrokeId, TextId,
