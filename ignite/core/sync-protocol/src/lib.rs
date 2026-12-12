@@ -51,8 +51,8 @@ pub use ops::{
 };
 pub use replica::{ReplicaStateV1, REPLICA_STATE_FILE, REPLICA_STATE_VERSION};
 pub use snapshot::{
-    snapshot_sha256, SnapshotFolder, SnapshotNotebook, SnapshotPage, SyncSnapshotV1,
-    SNAPSHOT_VERSION,
+    snapshot_sha256, snapshot_v2_sha256, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook,
+    SnapshotPage, SyncSnapshotV1, SyncSnapshotV2, NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 pub use stroke_ids::{
     classify_local_stroke_id, global_stroke_id, uuid_backed_local_stroke_id, LocalStrokeIdKind,
