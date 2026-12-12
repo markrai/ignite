@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2a snapshot contract. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.1 operation and replay contract. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing endpoints, histories, on-device storage and UI continue to use V1.
 
@@ -64,6 +64,29 @@ confirmed snapshot, backup manifest or endpoints. V2 publication, history replay
 negotiation and downgrade barriers must be implemented before any nested state can be
 persisted or sent. The old flat behavior remains the only active product behavior.
 
+### NF.2b.1 operation and replay contract
+
+V2 envelopes carry the same identity and client sequence fields as V1, with `v = 2`.
+The `legacy` variant carries a V1 operation as a typed payload; `create_nested_folder`
+and `move_folder` add an optional parent. A V1 create produces a top-level folder;
+a V1 delete interpreted in V2 promotes directly filed notebooks and child folders to the
+deleted folder's parent. Other V1 operations keep their existing meaning.
+
+`LibraryStateV2` reuses the existing content reducer and identity history. Its internal
+flat content projection is never exported as V1; the hierarchy is retained separately and
+included in every exported V2 snapshot. Canonical V2 replay preserves IDs and tombstones.
+A move to an already deleted destination, or a move of a deleted source, is a no-op.
+Creation under a missing or deleted parent is refused (never silently created at Home).
+Reusing a live or retired folder ID is refused. Unknown targets, cycles and over-depth
+subtrees are refused without changing the caller's state. Valid competing moves follow
+canonical server order; a later move that would introduce a cycle is refused.
+
+V1-to-V2 envelope conversion is for explicit in-memory replay of the flat history, not a
+rewrite of stored or submitted envelopes. The bytes and deduplication identity of a previously
+accepted envelope must remain immutable. Server sequencing, per-replica client sequence
+enforcement, capability negotiation, projection integration and ledger migration remain
+outside this pure reducer contract. No live endpoint accepts V2 yet.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -78,7 +101,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 ## Remaining implementation
 
 - NF.2a: versioned snapshot contract and explicit flat migration (this checkpoint).
-- NF.2b: nested operation/reducer and history contract, conflict semantics and activation gates.
+- NF.2b.1: versioned envelope, nested reducer, replay and conflict semantics (this checkpoint).
+- NF.2b.2: ledger activation, capability negotiation and pending projection integration.
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
