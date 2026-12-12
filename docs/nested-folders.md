@@ -1,7 +1,8 @@
 # Nested notebook folders
 
-Status: NF.1 foundation. This change introduces the shared, deterministic hierarchy rules in
-`sync-engine`. It does not yet change the persisted folder format, sync protocol, or user interface.
+Status: NF.2a snapshot contract. The shared hierarchy rules live in `sync-protocol` and are
+re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
+conversion; existing endpoints, histories, on-device storage and UI continue to use V1.
 
 ## Structure
 
@@ -44,8 +45,24 @@ Before enabling any nested-folder writes:
   materialization, server restore, portable backups and re-keying. Do not invalidate old flat
   histories merely by upgrading the client. Define downgrade behavior before release.
 
-The hierarchy module intentionally has no serialization or protocol side effects at this
-checkpoint. Old clients and data retain existing behavior.
+### NF.2a snapshot contract
+
+`SyncSnapshotV2` has `v = 2` and uses `SnapshotFolderV2` with an optional
+`parent_folder_id` (absent means Home). Canonical folder and notebook array order is unchanged.
+V1 types and `SNAPSHOT_VERSION` remain unchanged; the V2 constant is separate. Both versions
+share validation of notebooks, pages, backgrounds, strokes, text and links. V2 also validates
+the complete hierarchy before canonical serialization or hashing.
+
+`SyncSnapshotV2::from_v1` validates and converts a flat snapshot without changing identities,
+content or membership. `into_v1` permits conversion only when every folder is top-level; it
+refuses nested data rather than flattening it. A flat round trip preserves V1 canonical bytes
+and hash. A V2 snapshot is a new version and has its own canonical hash. Neither parser
+implicitly upgrades or downgrades the other version.
+
+This is a typed contract, not a server rollout. Do not use V2 with the current V1 ledger,
+confirmed snapshot, backup manifest or endpoints. V2 publication, history replay, version
+negotiation and downgrade barriers must be implemented before any nested state can be
+persisted or sent. The old flat behavior remains the only active product behavior.
 
 ## Interface
 
@@ -60,8 +77,9 @@ existing sort modes applied within each parent, and preserve selection by identi
 
 ## Remaining implementation
 
-- NF.2: versioned storage and sync contracts, migration, shared reducer and projection,
-  materialization and backup/restore coverage.
+- NF.2a: versioned snapshot contract and explicit flat migration (this checkpoint).
+- NF.2b: nested operation/reducer and history contract, conflict semantics and activation gates.
+- NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.

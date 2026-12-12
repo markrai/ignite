@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use sync_protocol::FolderId;
+use crate::ids::FolderId;
 
 pub const MAX_FOLDER_DEPTH: usize = 3;
 
