@@ -146,7 +146,10 @@ pub fn snapshot_sha256(snapshot: &SyncSnapshotV1) -> Result<Sha256Hex> {
 
 impl SyncSnapshotV2 {
     pub fn hierarchy(&self) -> Result<FolderHierarchy> {
-        let entries = self.folders.iter().map(|f| (f.folder_id, f.parent_folder_id));
+        let entries = self
+            .folders
+            .iter()
+            .map(|f| (f.folder_id, f.parent_folder_id));
         FolderHierarchy::from_parents(entries).map_err(|e| ProtocolError::new(e.to_string()))
     }
 
@@ -349,7 +352,10 @@ mod nested_tests {
         let upgraded = SyncSnapshotV2::from_v1(original.clone()).unwrap();
         assert_eq!(upgraded.v, NESTED_SNAPSHOT_VERSION);
         assert_eq!(upgraded.notebooks, original.notebooks);
-        assert!(upgraded.folders.iter().all(|f| f.parent_folder_id.is_none()));
+        assert!(upgraded
+            .folders
+            .iter()
+            .all(|f| f.parent_folder_id.is_none()));
         let converted = upgraded.into_v1().unwrap();
         assert_eq!(converted, original);
         assert_eq!(converted.to_canonical_bytes().unwrap(), bytes);
