@@ -20,10 +20,12 @@ use crate::content::{
     SyncStroke, SyncText,
 };
 use crate::error::{refuse, ProtocolError, Result};
+use crate::folder_hierarchy::FolderHierarchy;
 use crate::geometry::PageSpace;
 use crate::ids::{FolderId, LibraryId, NotebookId, PageId};
 
 pub const SNAPSHOT_VERSION: u32 = 1;
+pub const NESTED_SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +46,26 @@ pub struct SyncSnapshotV1 {
 pub struct SnapshotFolder {
     pub folder_id: FolderId,
     pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncSnapshotV2 {
+    pub v: u32,
+    pub library_id: LibraryId,
+    pub page_space: PageSpace,
+    pub notebooks: Vec<SnapshotNotebook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<SnapshotFolderV2>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotFolderV2 {
+    pub folder_id: FolderId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_folder_id: Option<FolderId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,69 +115,7 @@ impl SyncSnapshotV1 {
             validate_title(&f.title)
                 .map_err(|e| ProtocolError::new(format!("folder {}: {e}", f.folder_id)))?;
         }
-        let mut notebooks = HashSet::new();
-        let mut pages = HashSet::new();
-        let mut strokes = HashSet::new();
-        let mut texts = HashSet::new();
-        let mut links = HashSet::new();
-        for nb in &self.notebooks {
-            if !notebooks.insert(nb.notebook_id) {
-                refuse!("duplicate notebook {}", nb.notebook_id);
-            }
-            validate_title(&nb.title)
-                .map_err(|e| ProtocolError::new(format!("notebook {}: {e}", nb.notebook_id)))?;
-            if let Some(f) = nb.folder_id {
-                if !folders.contains(&f) {
-                    refuse!("notebook {} is in unknown folder {f}", nb.notebook_id);
-                }
-            }
-            if nb.pages.is_empty() {
-                refuse!("notebook {} has no pages", nb.notebook_id);
-            }
-            for page in &nb.pages {
-                if !pages.insert(page.page_id) {
-                    refuse!("duplicate page {}", page.page_id);
-                }
-                page.background.validate()?;
-                page.render.validate()?;
-                for s in &page.strokes {
-                    if !strokes.insert(s.stroke_id) {
-                        refuse!("duplicate stroke {} (page {})", s.stroke_id, page.page_id);
-                    }
-                    s.validate()?;
-                    if s.style == StrokeStyle::PressureWidthV1 && page.render.pressure.is_none() {
-                        refuse!(
-                            "pressure stroke {} on page {} whose profile has no pressure curve",
-                            s.stroke_id,
-                            page.page_id
-                        );
-                    }
-                }
-                for t in &page.texts {
-                    if !texts.insert(t.text_id) {
-                        refuse!("duplicate text {} (page {})", t.text_id, page.page_id);
-                    }
-                    t.validate()?;
-                }
-                for l in &page.links {
-                    if !links.insert(l.link_id) {
-                        refuse!("duplicate link {} (page {})", l.link_id, page.page_id);
-                    }
-                    l.validate()?;
-                    if l.source_notebook_id != nb.notebook_id || l.source_page_id != page.page_id {
-                        refuse!(
-                            "link {} source {}/{} does not match page {}/{}",
-                            l.link_id,
-                            l.source_notebook_id,
-                            l.source_page_id,
-                            nb.notebook_id,
-                            page.page_id
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
+        validate_notebooks(&self.notebooks, &folders)
     }
 
     /// Validated canonical bytes (see [`crate::canonical`]).
@@ -182,4 +142,159 @@ impl SyncSnapshotV1 {
 pub fn snapshot_sha256(snapshot: &SyncSnapshotV1) -> Result<Sha256Hex> {
     snapshot.validate()?;
     crate::canonical::canonical_sha256(snapshot)
+}
+
+impl SyncSnapshotV2 {
+    pub fn hierarchy(&self) -> Result<FolderHierarchy> {
+        FolderHierarchy::from_parents(
+            self.folders
+                .iter()
+                .map(|f| (f.folder_id, f.parent_folder_id)),
+        )
+        .map_err(|e| ProtocolError::new(e.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.v != NESTED_SNAPSHOT_VERSION {
+            refuse!(
+                "unsupported nested snapshot version {} (need {NESTED_SNAPSHOT_VERSION})",
+                self.v
+            );
+        }
+        self.page_space.validate()?;
+        self.hierarchy()?;
+        let mut folders = HashSet::new();
+        for f in &self.folders {
+            folders.insert(f.folder_id);
+            validate_title(&f.title)
+                .map_err(|e| ProtocolError::new(format!("folder {}: {e}", f.folder_id)))?;
+        }
+        validate_notebooks(&self.notebooks, &folders)
+    }
+
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        to_canonical_json(self)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let snapshot: Self = from_json(bytes)?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    pub fn from_v1(snapshot: SyncSnapshotV1) -> Result<Self> {
+        snapshot.validate()?;
+        Ok(Self {
+            v: NESTED_SNAPSHOT_VERSION,
+            library_id: snapshot.library_id,
+            page_space: snapshot.page_space,
+            notebooks: snapshot.notebooks,
+            folders: snapshot
+                .folders
+                .into_iter()
+                .map(|f| SnapshotFolderV2 {
+                    folder_id: f.folder_id,
+                    title: f.title,
+                    parent_folder_id: None,
+                })
+                .collect(),
+        })
+    }
+
+    pub fn into_v1(self) -> Result<SyncSnapshotV1> {
+        self.validate()?;
+        if self.folders.iter().any(|f| f.parent_folder_id.is_some()) {
+            refuse!("nested folders cannot be represented in a V1 snapshot");
+        }
+        Ok(SyncSnapshotV1 {
+            v: SNAPSHOT_VERSION,
+            library_id: self.library_id,
+            page_space: self.page_space,
+            notebooks: self.notebooks,
+            folders: self
+                .folders
+                .into_iter()
+                .map(|f| SnapshotFolder {
+                    folder_id: f.folder_id,
+                    title: f.title,
+                })
+                .collect(),
+        })
+    }
+}
+
+pub fn snapshot_v2_sha256(snapshot: &SyncSnapshotV2) -> Result<Sha256Hex> {
+    snapshot.validate()?;
+    crate::canonical::canonical_sha256(snapshot)
+}
+
+fn validate_notebooks(
+    notebooks_slice: &[SnapshotNotebook],
+    folders: &HashSet<FolderId>,
+) -> Result<()> {
+    let mut notebooks = HashSet::new();
+    let mut pages = HashSet::new();
+    let mut strokes = HashSet::new();
+    let mut texts = HashSet::new();
+    let mut links = HashSet::new();
+    for nb in notebooks_slice {
+        if !notebooks.insert(nb.notebook_id) {
+            refuse!("duplicate notebook {}", nb.notebook_id);
+        }
+        validate_title(&nb.title)
+            .map_err(|e| ProtocolError::new(format!("notebook {}: {e}", nb.notebook_id)))?;
+        if let Some(f) = nb.folder_id {
+            if !folders.contains(&f) {
+                refuse!("notebook {} is in unknown folder {f}", nb.notebook_id);
+            }
+        }
+        if nb.pages.is_empty() {
+            refuse!("notebook {} has no pages", nb.notebook_id);
+        }
+        for page in &nb.pages {
+            if !pages.insert(page.page_id) {
+                refuse!("duplicate page {}", page.page_id);
+            }
+            page.background.validate()?;
+            page.render.validate()?;
+            for s in &page.strokes {
+                if !strokes.insert(s.stroke_id) {
+                    refuse!("duplicate stroke {} (page {})", s.stroke_id, page.page_id);
+                }
+                s.validate()?;
+                if s.style == StrokeStyle::PressureWidthV1 && page.render.pressure.is_none() {
+                    refuse!(
+                        "pressure stroke {} on page {} whose profile has no pressure curve",
+                        s.stroke_id,
+                        page.page_id
+                    );
+                }
+            }
+            for t in &page.texts {
+                if !texts.insert(t.text_id) {
+                    refuse!("duplicate text {} (page {})", t.text_id, page.page_id);
+                }
+                t.validate()?;
+            }
+            for l in &page.links {
+                if !links.insert(l.link_id) {
+                    refuse!("duplicate link {} (page {})", l.link_id, page.page_id);
+                }
+                l.validate()?;
+                if l.source_notebook_id != nb.notebook_id || l.source_page_id != page.page_id {
+                    refuse!(
+                        "link {} source {}/{} does not match page {}/{}",
+                        l.link_id,
+                        l.source_notebook_id,
+                        l.source_page_id,
+                        nb.notebook_id,
+                        page.page_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+
 }
