@@ -146,12 +146,8 @@ pub fn snapshot_sha256(snapshot: &SyncSnapshotV1) -> Result<Sha256Hex> {
 
 impl SyncSnapshotV2 {
     pub fn hierarchy(&self) -> Result<FolderHierarchy> {
-        FolderHierarchy::from_parents(
-            self.folders
-                .iter()
-                .map(|f| (f.folder_id, f.parent_folder_id)),
-        )
-        .map_err(|e| ProtocolError::new(e.to_string()))
+        let entries = self.folders.iter().map(|f| (f.folder_id, f.parent_folder_id));
+        FolderHierarchy::from_parents(entries).map_err(|e| ProtocolError::new(e.to_string()))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -229,16 +225,13 @@ pub fn snapshot_v2_sha256(snapshot: &SyncSnapshotV2) -> Result<Sha256Hex> {
     crate::canonical::canonical_sha256(snapshot)
 }
 
-fn validate_notebooks(
-    notebooks_slice: &[SnapshotNotebook],
-    folders: &HashSet<FolderId>,
-) -> Result<()> {
+fn validate_notebooks(items: &[SnapshotNotebook], folders: &HashSet<FolderId>) -> Result<()> {
     let mut notebooks = HashSet::new();
     let mut pages = HashSet::new();
     let mut strokes = HashSet::new();
     let mut texts = HashSet::new();
     let mut links = HashSet::new();
-    for nb in notebooks_slice {
+    for nb in items {
         if !notebooks.insert(nb.notebook_id) {
             refuse!("duplicate notebook {}", nb.notebook_id);
         }
@@ -296,5 +289,134 @@ fn validate_notebooks(
         }
     }
     Ok(())
+}
 
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+    use crate::canonical::sha256_hex;
+
+    fn id(n: u64) -> FolderId {
+        FolderId::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap()
+    }
+
+    fn flat() -> SyncSnapshotV1 {
+        SyncSnapshotV1 {
+            v: SNAPSHOT_VERSION,
+            library_id: LibraryId::parse("10000000-0000-4000-8000-000000000001").unwrap(),
+            page_space: PageSpace::CANONICAL,
+            notebooks: vec![SnapshotNotebook {
+                notebook_id: NotebookId::parse("20000000-0000-4000-8000-000000000001").unwrap(),
+                title: "Notes".into(),
+                pages: vec![SnapshotPage {
+                    page_id: PageId::parse("30000000-0000-4000-8000-000000000001").unwrap(),
+                    background: BackgroundRef::Blank,
+                    render: RenderProfileRef {
+                        profile_version: 1,
+                        ink_byte: 0,
+                        legacy_fixed_radius: 2,
+                        transform_id: "scribe-portrait-8.4-v1".into(),
+                        rasterizer_id: "disc-stamp-v1".into(),
+                        pressure: None,
+                    },
+                    strokes: Vec::new(),
+                    texts: Vec::new(),
+                    links: Vec::new(),
+                }],
+                folder_id: Some(id(3)),
+            }],
+            folders: (1..=4)
+                .map(|n| SnapshotFolder {
+                    folder_id: id(n),
+                    title: format!("Folder {n}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn nested() -> SyncSnapshotV2 {
+        let mut snapshot = SyncSnapshotV2::from_v1(flat()).unwrap();
+        snapshot.folders[1].parent_folder_id = Some(id(1));
+        snapshot.folders[2].parent_folder_id = Some(id(2));
+        snapshot
+    }
+
+    #[test]
+    fn flat_upgrade_and_downgrade_preserve_v1_bytes() {
+        let original = flat();
+        let bytes = original.to_canonical_bytes().unwrap();
+        let hash = snapshot_sha256(&original).unwrap();
+        let upgraded = SyncSnapshotV2::from_v1(original.clone()).unwrap();
+        assert_eq!(upgraded.v, NESTED_SNAPSHOT_VERSION);
+        assert_eq!(upgraded.notebooks, original.notebooks);
+        assert!(upgraded.folders.iter().all(|f| f.parent_folder_id.is_none()));
+        let converted = upgraded.into_v1().unwrap();
+        assert_eq!(converted, original);
+        assert_eq!(converted.to_canonical_bytes().unwrap(), bytes);
+        assert_eq!(snapshot_sha256(&converted).unwrap(), hash);
+    }
+
+    #[test]
+    fn nested_roundtrip_preserves_order_and_parent_links() {
+        let snapshot = nested();
+        let bytes = snapshot.to_canonical_bytes().unwrap();
+        assert_eq!(SyncSnapshotV2::parse(&bytes).unwrap(), snapshot);
+        assert_eq!(snapshot_v2_sha256(&snapshot).unwrap(), sha256_hex(&bytes));
+        assert_eq!(snapshot.hierarchy().unwrap().depth(id(3)), Ok(3));
+        assert_eq!(snapshot.notebooks[0].folder_id, Some(id(3)));
+        assert!(SyncSnapshotV1::parse(&bytes).is_err());
+        assert!(snapshot.into_v1().is_err());
+    }
+
+    #[test]
+    fn parent_changes_affect_canonical_hash() {
+        let mut snapshot = nested();
+        let hash = snapshot_v2_sha256(&snapshot).unwrap();
+        snapshot.folders[2].parent_folder_id = Some(id(4));
+        assert_ne!(snapshot_v2_sha256(&snapshot).unwrap(), hash);
+    }
+
+    #[test]
+    fn invalid_hierarchies_cannot_be_parsed_or_hashed() {
+        for (index, parent) in [(0, id(3)), (1, id(99)), (3, id(3)), (0, id(1))] {
+            let mut snapshot = nested();
+            snapshot.folders[index].parent_folder_id = Some(parent);
+            assert!(snapshot.validate().is_err());
+            assert!(snapshot.to_canonical_bytes().is_err());
+            assert!(snapshot_v2_sha256(&snapshot).is_err());
+            let raw = to_canonical_json(&snapshot).unwrap();
+            assert!(SyncSnapshotV2::parse(&raw).is_err());
+        }
+        let mut snapshot = nested();
+        snapshot.folders.push(snapshot.folders[0].clone());
+        assert!(snapshot.validate().is_err());
+    }
+
+    #[test]
+    fn v2_keeps_notebook_and_page_validation() {
+        let mut snapshot = nested();
+        snapshot.notebooks[0].folder_id = Some(id(99));
+        assert!(snapshot.validate().is_err());
+        snapshot.notebooks[0].folder_id = Some(id(3));
+        snapshot.notebooks[0].pages.clear();
+        assert!(snapshot.validate().is_err());
+    }
+
+    #[test]
+    fn versions_and_unknown_fields_fail_closed() {
+        let flat = flat();
+        assert!(SyncSnapshotV2::parse(&flat.to_canonical_bytes().unwrap()).is_err());
+        let upgraded = SyncSnapshotV2::from_v1(flat).unwrap();
+        assert!(SyncSnapshotV1::parse(&upgraded.to_canonical_bytes().unwrap()).is_err());
+        let mut json = serde_json::to_value(nested()).unwrap();
+        json["folders"][0]["unknown"] = serde_json::json!(true);
+        assert!(SyncSnapshotV2::parse(&serde_json::to_vec(&json).unwrap()).is_err());
+    }
+
+    #[test]
+    fn invalid_legacy_snapshot_is_not_migrated() {
+        let mut snapshot = flat();
+        snapshot.notebooks[0].folder_id = Some(id(99));
+        assert!(SyncSnapshotV2::from_v1(snapshot).is_err());
+    }
 }
