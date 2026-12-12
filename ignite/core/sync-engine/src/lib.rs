@@ -15,7 +15,6 @@
 
 mod apply;
 mod erase;
-mod folder_hierarchy;
 mod folders;
 mod state;
 #[cfg(feature = "testkit")]
@@ -23,6 +22,6 @@ pub mod testkit;
 
 pub use apply::{Outcome, SemanticError, SemanticErrorCode};
 pub use erase::{erase_page_strokes, fragment_id, sweep_segments, EraseResult};
-pub use folder_hierarchy::{FolderHierarchy, FolderHierarchyError, MAX_FOLDER_DEPTH};
 pub use folders::{apply_folder_operation, FolderHost, FolderProjection, NotebookSlot};
 pub use state::{replay, HistoryV1, LibraryState, HISTORY_VERSION};
+pub use sync_protocol::{FolderHierarchy, FolderHierarchyError, MAX_FOLDER_DEPTH};

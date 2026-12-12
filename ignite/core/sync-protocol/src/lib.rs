@@ -20,6 +20,7 @@ mod error;
 pub mod binding;
 pub mod canonical;
 pub mod content;
+pub mod folder_hierarchy;
 pub mod geometry;
 pub mod ids;
 pub mod ops;
@@ -39,6 +40,7 @@ pub use content::{
     MAX_TEXT_FONT_SIZE, MIN_TEXT_FONT_SIZE,
 };
 pub use error::{ProtocolError, Result};
+pub use folder_hierarchy::{FolderHierarchy, FolderHierarchyError, MAX_FOLDER_DEPTH};
 pub use geometry::{PageSpace, SyncPoint, CANONICAL_PAGE_HEIGHT, CANONICAL_PAGE_WIDTH};
 pub use ids::{
     FolderId, LibraryId, LinkId, NotebookId, OperationId, PageId, ReplicaId, StrokeId, TextId,
@@ -49,8 +51,8 @@ pub use ops::{
 };
 pub use replica::{ReplicaStateV1, REPLICA_STATE_FILE, REPLICA_STATE_VERSION};
 pub use snapshot::{
-    snapshot_sha256, SnapshotFolder, SnapshotNotebook, SnapshotPage, SyncSnapshotV1,
-    SNAPSHOT_VERSION,
+    snapshot_sha256, snapshot_v2_sha256, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook,
+    SnapshotPage, SyncSnapshotV1, SyncSnapshotV2, NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 pub use stroke_ids::{
     classify_local_stroke_id, global_stroke_id, uuid_backed_local_stroke_id, LocalStrokeIdKind,
