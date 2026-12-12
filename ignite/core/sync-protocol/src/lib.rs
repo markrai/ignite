@@ -23,6 +23,7 @@ pub mod content;
 pub mod folder_hierarchy;
 pub mod geometry;
 pub mod ids;
+pub mod nested_ops;
 pub mod ops;
 pub mod replica;
 pub mod snapshot;
@@ -45,6 +46,7 @@ pub use geometry::{PageSpace, SyncPoint, CANONICAL_PAGE_HEIGHT, CANONICAL_PAGE_W
 pub use ids::{
     FolderId, LibraryId, LinkId, NotebookId, OperationId, PageId, ReplicaId, StrokeId, TextId,
 };
+pub use nested_ops::{SyncEnvelopeV2, SyncOperationV2, NESTED_ENVELOPE_VERSION};
 pub use ops::{
     check_client_seq, LineageReplacement, PageSpec, SyncEnvelopeV1, SyncOperationV1,
     ENVELOPE_VERSION, MAX_ERASE_PATH_POINTS, MAX_REPLACE_AFTER_STROKES, MAX_REPLACE_LINEAGE_ROOTS,
