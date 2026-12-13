@@ -319,7 +319,12 @@ fn http_negotiation_keeps_v1_compatible_and_activation_disabled_by_default() {
     assert_eq!(head["snapshot_sha256"], old["snapshot_sha256"]);
     assert_eq!(head["head_server_seq"], old["head_server_seq"]);
 
-    for suffix in ["protocol=3", "protocol=", "protocol", "protocol=1&protocol=2"] {
+    for suffix in [
+        "protocol=3",
+        "protocol=",
+        "protocol",
+        "protocol=1&protocol=2",
+    ] {
         let invalid = route(&store, "GET", &format!("{base}?{suffix}"), &[]);
         assert_eq!(invalid.status, 400);
     }
