@@ -295,3 +295,124 @@ fn activation_on_noop_is_still_durable_and_other_flat_libraries_remain_flat() {
     assert!(SyncSnapshotV1::parse(&other_snapshot.snapshot_bytes).is_ok());
     assert!(store.verify_replay(&other_lib).unwrap());
 }
+
+#[test]
+fn http_negotiation_keeps_v1_compatible_and_activation_disabled_by_default() {
+    use scribe_sync_server::http::route;
+
+    let dir = TempDir::new();
+    let (store, lib, _) = bootstrap(&dir);
+    let base = format!("/v1/libraries/{lib}");
+    let old = route(&store, "GET", &base, &[]);
+    assert_eq!(old.status, 200);
+    let old: serde_json::Value = serde_json::from_slice(&old.body).unwrap();
+    assert!(old.get("protocol_version").is_none());
+    assert!(old.get("accept_nested_folders").is_none());
+
+    let head = route(&store, "GET", &format!("{base}?protocol=2"), &[]);
+    assert_eq!(head.status, 200);
+    let head: serde_json::Value = serde_json::from_slice(&head.body).unwrap();
+    assert_eq!(head["protocol_version"], 2);
+    assert_eq!(head["snapshot_version"], 1);
+    assert_eq!(head["nested_folders_active"], false);
+    assert_eq!(head["accept_nested_folders"], false);
+    assert_eq!(head["snapshot_sha256"], old["snapshot_sha256"]);
+    assert_eq!(head["head_server_seq"], old["head_server_seq"]);
+
+    for suffix in ["protocol=3", "protocol=", "protocol", "protocol=1&protocol=2"] {
+        let invalid = route(&store, "GET", &format!("{base}?{suffix}"), &[]);
+        assert_eq!(invalid.status, 400);
+    }
+
+    let mut author = Author::new(replica(1));
+    let envelope = nested(&mut author, 1, None).to_canonical_bytes().unwrap();
+    let body = format!(
+        r#"{{"envelopes":[{}]}}"#,
+        std::str::from_utf8(&envelope).unwrap()
+    );
+    let refused = route(
+        &store,
+        "POST",
+        &format!("{base}/operations?protocol=2"),
+        body.as_bytes(),
+    );
+    assert_eq!(refused.status, 400);
+    assert_eq!(store.snapshot(&lib).unwrap().through_server_seq, 0);
+    assert!(!store.nested_folders_active(&lib).unwrap());
+    assert_eq!(dir.schema(), SCHEMA_VERSION);
+}
+
+#[test]
+fn http_v2_activation_preserves_mixed_tail_and_fences_old_clients() {
+    use scribe_sync_server::http::route;
+
+    let dir = TempDir::new();
+    let (store, lib, genesis_bytes) = bootstrap(&dir);
+    let base = format!("/v1/libraries/{lib}");
+    let mut author = Author::new(replica(1));
+    let root = legacy(
+        &mut author,
+        SyncOperationV1::CreateFolder {
+            folder_id: fd(1),
+            title: "Root".into(),
+        },
+    );
+    store.submit(&lib, std::slice::from_ref(&root)).unwrap();
+    let child = nested(&mut author, 2, Some(fd(1)));
+    let bytes = child.to_canonical_bytes().unwrap();
+    let body = format!(
+        r#"{{"envelopes":[{}]}}"#,
+        std::str::from_utf8(&bytes).unwrap()
+    );
+
+    store.accept_nested_folders.store(true, Ordering::SeqCst);
+    let submit_url = format!("{base}/operations?protocol=2");
+    let accepted = route(&store, "POST", &submit_url, body.as_bytes());
+    assert_eq!(accepted.status, 200);
+    let current = store.snapshot_v2(&lib).unwrap();
+    let head = route(&store, "GET", &format!("{base}?protocol=2"), &[]);
+    let head: serde_json::Value = serde_json::from_slice(&head.body).unwrap();
+    assert_eq!(head["snapshot_version"], 2);
+    assert_eq!(head["nested_folders_active"], true);
+    assert_eq!(head["head_server_seq"], 2);
+    assert_eq!(head["snapshot_sha256"], current.snapshot_sha256);
+
+    let list = route(&store, "GET", "/v1/libraries?protocol=2", &[]);
+    assert_eq!(list.status, 200);
+    let list: serde_json::Value = serde_json::from_slice(&list.body).unwrap();
+    assert_eq!(list["v"], 2);
+    assert_eq!(list["libraries"][0]["snapshot_version"], 2);
+    assert_eq!(list["libraries"][0]["library_id"], lib);
+
+    for (suffix, expected) in [
+        ("genesis", genesis_bytes.as_slice()),
+        ("snapshot", current.snapshot_bytes.as_slice()),
+    ] {
+        let reply = route(&store, "GET", &format!("{base}/{suffix}?protocol=2"), &[]);
+        assert_eq!(reply.status, 200);
+        let body = std::str::from_utf8(&reply.body).unwrap();
+        assert!(body.contains(std::str::from_utf8(expected).unwrap()));
+    }
+    let tail = route(
+        &store,
+        "GET",
+        &format!("{base}/operations?after=0&limit=2&protocol=2"),
+        &[],
+    );
+    assert_eq!(tail.status, 200);
+    let tail = std::str::from_utf8(&tail.body).unwrap();
+    assert!(tail.contains(std::str::from_utf8(&root).unwrap()));
+    assert!(tail.contains(std::str::from_utf8(&bytes).unwrap()));
+
+    for suffix in ["", "/genesis", "/snapshot", "/operations"] {
+        let old = route(&store, "GET", &format!("{base}{suffix}"), &[]);
+        assert_eq!(old.status, 409);
+    }
+    assert_eq!(route(&store, "GET", "/v1/libraries", &[]).status, 409);
+    store.accept_nested_folders.store(false, Ordering::SeqCst);
+    let retry = route(&store, "POST", &submit_url, body.as_bytes());
+    assert_eq!(retry.status, 200);
+    let retry: serde_json::Value = serde_json::from_slice(&retry.body).unwrap();
+    assert_eq!(retry["results"][0]["duplicate"], true);
+    assert!(store.verify_replay(&lib).unwrap());
+}
