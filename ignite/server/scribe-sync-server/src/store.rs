@@ -365,13 +365,14 @@ impl Store {
                 )))
             }
         }
-        let nested: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM nested_libraries)",
-            [],
-            |r| r.get(0),
-        )?;
+        let nested: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM nested_libraries)", [], |r| {
+                r.get(0)
+            })?;
         if nested != (v == Some(NESTED_SCHEMA_VERSION)) {
-            return Err(StoreError::Internal("nested ledger schema marker mismatch".into()));
+            return Err(StoreError::Internal(
+                "nested ledger schema marker mismatch".into(),
+            ));
         }
         tx.commit()?;
         drop(conn);
@@ -747,11 +748,10 @@ impl Store {
     pub fn list_libraries(&self) -> R<Vec<LibrarySummary>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
-        let nested: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM nested_libraries)",
-            [],
-            |r| r.get(0),
-        )?;
+        let nested: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM nested_libraries)", [], |r| {
+                r.get(0)
+            })?;
         if nested {
             return Err(upgrade_required());
         }
@@ -1191,10 +1191,9 @@ impl Store {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let genesis = read_genesis(&tx, lib)?;
-        let snap = SyncSnapshotV1::parse(&genesis)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let state = LibraryState::genesis(snap)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let snap =
+            SyncSnapshotV1::parse(&genesis).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let state = LibraryState::genesis(snap).map_err(|e| StoreError::Internal(e.to_string()))?;
         let mut state = LedgerState::Flat(state);
         let (head, entries) = read_tail(&tx, lib, 0, i64::MAX)?;
         for (expect, entry) in (1..).zip(&entries) {
@@ -1593,10 +1592,9 @@ impl LedgerState {
         if !nested {
             return Ok(Self::Flat(load_state(snapshot, history)?));
         }
-        let snapshot = SyncSnapshotV2::parse(snapshot)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let history =
-            HistoryV1::parse(history).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let snapshot =
+            SyncSnapshotV2::parse(snapshot).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let history = HistoryV1::parse(history).map_err(|e| StoreError::Internal(e.to_string()))?;
         let state = LibraryStateV2::from_parts(snapshot, history)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(Self::Nested(state))
@@ -1684,7 +1682,12 @@ fn read_genesis(conn: &Connection, lib: LibraryId) -> R<Vec<u8>> {
     .ok_or_else(|| StoreError::not_found("unknown_library", lib))
 }
 
-fn read_tail(conn: &Connection, lib: LibraryId, after: i64, limit: i64) -> R<(i64, Vec<TailEntry>)> {
+fn read_tail(
+    conn: &Connection,
+    lib: LibraryId,
+    after: i64,
+    limit: i64,
+) -> R<(i64, Vec<TailEntry>)> {
     let info = read_library(conn, lib)?;
     let mut stmt = conn.prepare(
         "SELECT server_seq, envelope_bytes FROM operations
