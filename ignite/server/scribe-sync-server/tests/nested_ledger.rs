@@ -101,7 +101,10 @@ fn activation_preserves_original_bytes_and_fences_v1_after_restart() {
             title: "Work".into(),
         },
     );
-    assert_eq!(store.submit(&lib, std::slice::from_ref(&root)).unwrap().0, 1);
+    assert_eq!(
+        store.submit(&lib, std::slice::from_ref(&root)).unwrap().0,
+        1
+    );
     let child = nested(&mut author, 2, Some(fd(1)));
     let bytes = child.to_canonical_bytes().unwrap();
     assert!(store.submit_v2(&lib, std::slice::from_ref(&bytes)).is_err());
@@ -111,7 +114,13 @@ fn activation_preserves_original_bytes_and_fences_v1_after_restart() {
     assert!(store.verify_replay(&lib).unwrap());
 
     store.accept_nested_folders.store(true, Ordering::SeqCst);
-    assert_eq!(store.submit_v2(&lib, std::slice::from_ref(&bytes)).unwrap().0, 2);
+    assert_eq!(
+        store
+            .submit_v2(&lib, std::slice::from_ref(&bytes))
+            .unwrap()
+            .0,
+        2
+    );
     assert!(store.nested_folders_active(&lib).unwrap());
     assert!(dir.schema() > SCHEMA_VERSION);
     assert_eq!(store.genesis_v2(&lib).unwrap(), genesis_bytes);
@@ -122,7 +131,10 @@ fn activation_preserves_original_bytes_and_fences_v1_after_restart() {
     let current = store.snapshot_v2(&lib).unwrap();
     let snapshot = SyncSnapshotV2::parse(&current.snapshot_bytes).unwrap();
     assert_eq!(snapshot.folders[1].parent_folder_id, Some(fd(1)));
-    assert_eq!(current.snapshot_sha256, sha256_hex(&current.snapshot_bytes).to_string());
+    assert_eq!(
+        current.snapshot_sha256,
+        sha256_hex(&current.snapshot_bytes).to_string()
+    );
     assert!(store.verify_replay(&lib).unwrap());
 
     assert_upgrade(store.library(&lib));
@@ -155,7 +167,9 @@ fn activation_preserves_original_bytes_and_fences_v1_after_restart() {
             ..
         })
     ));
-    let later = nested(&mut author, 3, Some(fd(2))).to_canonical_bytes().unwrap();
+    let later = nested(&mut author, 3, Some(fd(2)))
+        .to_canonical_bytes()
+        .unwrap();
     assert!(store.submit_v2(&lib, &[later]).is_err());
     drop(store);
 
@@ -188,13 +202,19 @@ fn invalid_batch_and_commit_failure_do_not_activate_or_consume_sequences() {
         parent_folder_id: Some(fd(1)),
     };
     let batch = [root, child.to_canonical_bytes().unwrap()];
-    store.hooks.fail_submit_before_commit.store(true, Ordering::SeqCst);
+    store
+        .hooks
+        .fail_submit_before_commit
+        .store(true, Ordering::SeqCst);
     assert!(store.submit_v2(&lib, &batch).is_err());
     assert_eq!(dir.schema(), SCHEMA_VERSION);
     assert!(!store.nested_folders_active(&lib).unwrap());
     assert!(store.tail(&lib, 0, 10).unwrap().1.is_empty());
 
-    store.hooks.fail_submit_before_commit.store(false, Ordering::SeqCst);
+    store
+        .hooks
+        .fail_submit_before_commit
+        .store(false, Ordering::SeqCst);
     assert_eq!(store.submit_v2(&lib, &batch).unwrap().0, 2);
     assert!(store.verify_replay(&lib).unwrap());
     assert!(store.nested_folders_active(&lib).unwrap());
@@ -222,7 +242,9 @@ fn nested_wrapped_operations_still_obey_existing_server_gates() {
         })
     ));
     assert!(!store.nested_folders_active(&lib).unwrap());
-    store.accept_set_page_background.store(true, Ordering::SeqCst);
+    store
+        .accept_set_page_background
+        .store(true, Ordering::SeqCst);
     assert_eq!(store.submit_v2(&lib, &[bytes]).unwrap().0, 1);
     assert!(store.verify_replay(&lib).unwrap());
 }
@@ -245,18 +267,22 @@ fn activation_on_noop_is_still_durable_and_other_flat_libraries_remain_flat() {
             title: "Work".into(),
         },
     );
-    let delete = legacy(&mut author, SyncOperationV1::DeleteFolder { folder_id: fd(1) });
+    let delete = legacy(
+        &mut author,
+        SyncOperationV1::DeleteFolder { folder_id: fd(1) },
+    );
     store.submit(&lib, &[root, delete]).unwrap();
-    let mut env = SyncEnvelopeV2::from_v1(
-        author.env(SyncOperationV1::DeleteFolder { folder_id: fd(1) }),
-    )
-    .unwrap();
+    let mut env =
+        SyncEnvelopeV2::from_v1(author.env(SyncOperationV1::DeleteFolder { folder_id: fd(1) }))
+            .unwrap();
     env.operation = SyncOperationV2::MoveFolder {
         folder_id: fd(1),
         parent_folder_id: None,
     };
     store.accept_nested_folders.store(true, Ordering::SeqCst);
-    let (head, results) = store.submit_v2(&lib, &[env.to_canonical_bytes().unwrap()]).unwrap();
+    let (head, results) = store
+        .submit_v2(&lib, &[env.to_canonical_bytes().unwrap()])
+        .unwrap();
     assert_eq!(head, 3);
     assert_eq!(results[0].outcome, "noop");
     assert!(store.nested_folders_active(&lib).unwrap());
