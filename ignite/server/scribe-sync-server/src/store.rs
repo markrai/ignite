@@ -26,14 +26,18 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sync_engine::{HistoryV1, LibraryState, Outcome, SemanticError, SemanticErrorCode};
+use sync_engine::{
+    HistoryV1, LibraryState, LibraryStateV2, Outcome, SemanticError, SemanticErrorCode,
+};
 use sync_protocol::{
     check_client_seq, from_json, sha256_hex, to_canonical_json, BackgroundRef, LibraryId,
-    Sha256Hex, SyncEnvelopeV1, SyncOperationV1, SyncSnapshotV1, ENVELOPE_VERSION, SNAPSHOT_VERSION,
+    Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
+    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_ENVELOPE_VERSION, SNAPSHOT_VERSION,
 };
 
 /// v2: `client_seq` / `last_client_seq` stored as 20-digit decimal TEXT (full u64 range).
 pub const SCHEMA_VERSION: i64 = 2;
+const NESTED_SCHEMA_VERSION: i64 = 3;
 pub const DB_FILE: &str = "ledger.sqlite3";
 pub const BLOB_DIR: &str = "blobs";
 /// Held exclusively for the lifetime of a [`Store`] (one server process per ledger).
@@ -53,6 +57,9 @@ CREATE TABLE IF NOT EXISTS libraries (
     genesis_bytes    BLOB NOT NULL,
     genesis_sha256   TEXT NOT NULL,
     head_server_seq  INTEGER NOT NULL CHECK (head_server_seq >= 0)
+);
+CREATE TABLE IF NOT EXISTS nested_libraries (
+    library_id TEXT PRIMARY KEY REFERENCES libraries(library_id)
 );
 CREATE TABLE IF NOT EXISTS replicas (
     library_id       TEXT NOT NULL REFERENCES libraries(library_id),
@@ -247,6 +254,7 @@ pub struct Store {
     /// history that older clients cannot decode. Already-accepted envelopes still retry as
     /// duplicates. Advertised on `GET /v1/libraries/{id}` so authors can refuse before journaling.
     pub accept_set_page_background: AtomicBool,
+    pub accept_nested_folders: AtomicBool,
 }
 
 /// `client_seq` storage: SQLite INTEGER is signed i64, but the S1 contract is the full u64
@@ -331,6 +339,7 @@ impl Store {
             hooks: FaultHooks::default(),
             accept_replace_stroke_lineages: AtomicBool::new(false),
             accept_set_page_background: AtomicBool::new(false),
+            accept_nested_folders: AtomicBool::new(false),
         };
         let mut conn = store.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -349,12 +358,21 @@ impl Store {
                     [SCHEMA_VERSION],
                 )?;
             }
-            Some(SCHEMA_VERSION) => {}
+            Some(SCHEMA_VERSION) | Some(NESTED_SCHEMA_VERSION) => {}
             Some(other) => {
                 return Err(StoreError::Internal(format!(
                     "unsupported ledger schema version {other}"
                 )))
             }
+        }
+        let nested: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM nested_libraries)", [], |r| {
+                r.get(0)
+            })?;
+        if nested != (v == Some(NESTED_SCHEMA_VERSION)) {
+            return Err(StoreError::Internal(
+                "nested ledger schema marker mismatch".into(),
+            ));
         }
         tx.commit()?;
         drop(conn);
@@ -404,6 +422,7 @@ impl Store {
             )
             .optional()?;
         if let Some((bytes, head)) = existing {
+            require_flat(&tx, &lib)?;
             if bytes != raw {
                 return Err(StoreError::conflict(
                     "genesis_conflict",
@@ -711,28 +730,32 @@ impl Store {
 
     pub fn library(&self, library_id: &str) -> R<LibraryInfo> {
         let lib = parse_library(library_id)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        require_flat(&tx, &lib.to_string())?;
+        read_library(&tx, lib)
+    }
+
+    pub fn nested_folders_active(&self, library_id: &str) -> R<bool> {
+        let lib = parse_library(library_id)?;
         let conn = self.conn()?;
-        let row: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT genesis_sha256, head_server_seq FROM libraries WHERE library_id = ?1",
-                [lib.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (genesis_sha256, head_server_seq) =
-            row.ok_or_else(|| StoreError::not_found("unknown_library", library_id))?;
-        Ok(LibraryInfo {
-            library_id: lib,
-            genesis_sha256,
-            head_server_seq,
-        })
+        read_library(&conn, lib)?;
+        is_nested(&conn, &lib.to_string())
     }
 
     /// Every library, ordered by `LibraryId` (S3A read-only discovery). Counts come from the
     /// current canonical snapshot, read in the same statement as the head (one consistent row).
     pub fn list_libraries(&self) -> R<Vec<LibrarySummary>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let nested: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM nested_libraries)", [], |r| {
+                r.get(0)
+            })?;
+        if nested {
+            return Err(upgrade_required());
+        }
+        let mut stmt = tx.prepare(
             "SELECT l.library_id, l.head_server_seq, c.snapshot_sha256, c.snapshot_bytes
              FROM libraries l JOIN current_state c ON c.library_id = l.library_id
              ORDER BY l.library_id",
@@ -764,41 +787,82 @@ impl Store {
 
     pub fn genesis(&self, library_id: &str) -> R<Vec<u8>> {
         let lib = parse_library(library_id)?;
-        self.conn()?
-            .query_row(
-                "SELECT genesis_bytes FROM libraries WHERE library_id = ?1",
-                [lib.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::not_found("unknown_library", library_id))
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        require_flat(&tx, &lib.to_string())?;
+        read_genesis(&tx, lib)
+    }
+
+    pub fn genesis_v2(&self, library_id: &str) -> R<Vec<u8>> {
+        let lib = parse_library(library_id)?;
+        read_genesis(&self.conn()?, lib)
     }
 
     // ------------------------------------------------------------------ operations
 
     /// Accept a batch of canonical envelopes atomically (all or nothing), in order.
     pub fn submit(&self, library_id: &str, raw_envelopes: &[Vec<u8>]) -> R<(i64, Vec<Accepted>)> {
+        self.submit_versioned(library_id, raw_envelopes, false)
+    }
+
+    pub fn submit_v2(
+        &self,
+        library_id: &str,
+        raw_envelopes: &[Vec<u8>],
+    ) -> R<(i64, Vec<Accepted>)> {
+        self.submit_versioned(library_id, raw_envelopes, true)
+    }
+
+    fn submit_versioned(
+        &self,
+        library_id: &str,
+        raw_envelopes: &[Vec<u8>],
+        nested_submission: bool,
+    ) -> R<(i64, Vec<Accepted>)> {
         let lib = parse_library(library_id)?;
         let lib_s = lib.to_string();
         // Stateless validation first (cheap, no transaction).
         let mut envs = Vec::with_capacity(raw_envelopes.len());
         for (i, raw) in raw_envelopes.iter().enumerate() {
-            let env: SyncEnvelopeV1 = from_json(raw)
-                .map_err(|e| StoreError::bad("invalid_envelope", format!("envelope {i}: {e}")))?;
-            if env.v != ENVELOPE_VERSION {
-                return Err(StoreError::bad(
-                    "unsupported_version",
-                    format!("envelope {i}: version {}", env.v),
-                ));
-            }
-            let canonical =
-                to_canonical_json(&env).map_err(|e| StoreError::Internal(e.to_string()))?;
-            if &canonical != raw {
-                return Err(StoreError::bad(
-                    "non_canonical",
-                    format!("envelope {i} is not canonical SyncEnvelopeV1 bytes"),
-                ));
-            }
+            let env = if nested_submission {
+                let env: SyncEnvelopeV2 = from_json(raw).map_err(|e| {
+                    StoreError::bad("invalid_envelope", format!("envelope {i}: {e}"))
+                })?;
+                if env.v != NESTED_ENVELOPE_VERSION {
+                    return Err(StoreError::bad(
+                        "unsupported_version",
+                        format!("envelope {i}: version {}", env.v),
+                    ));
+                }
+                let canonical =
+                    to_canonical_json(&env).map_err(|e| StoreError::Internal(e.to_string()))?;
+                if &canonical != raw {
+                    return Err(StoreError::bad(
+                        "non_canonical",
+                        format!("envelope {i} is not canonical SyncEnvelopeV2 bytes"),
+                    ));
+                }
+                env
+            } else {
+                let env: SyncEnvelopeV1 = from_json(raw).map_err(|e| {
+                    StoreError::bad("invalid_envelope", format!("envelope {i}: {e}"))
+                })?;
+                if env.v != ENVELOPE_VERSION {
+                    return Err(StoreError::bad(
+                        "unsupported_version",
+                        format!("envelope {i}: version {}", env.v),
+                    ));
+                }
+                let canonical =
+                    to_canonical_json(&env).map_err(|e| StoreError::Internal(e.to_string()))?;
+                if &canonical != raw {
+                    return Err(StoreError::bad(
+                        "non_canonical",
+                        format!("envelope {i} is not canonical SyncEnvelopeV1 bytes"),
+                    ));
+                }
+                wrap_legacy(env)
+            };
             if env.library_id != lib {
                 return Err(StoreError::bad(
                     "wrong_library",
@@ -827,7 +891,11 @@ impl Store {
             [&lib_s],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut state = load_state(&snap_bytes, &hist_bytes)?;
+        let nested_active = is_nested(&tx, &lib_s)?;
+        if nested_active && !nested_submission {
+            return Err(upgrade_required());
+        }
+        let mut state = LedgerState::load(&snap_bytes, &hist_bytes, nested_active)?;
         let mut changed = false;
         let mut results = Vec::with_capacity(envs.len());
 
@@ -858,10 +926,20 @@ impl Store {
                 });
                 continue;
             }
+            if nested_submission && !self.accept_nested_folders.load(Ordering::SeqCst) {
+                return Err(StoreError::bad(
+                    "unsupported_version",
+                    "nested folder ledger activation is disabled",
+                ));
+            }
+            let legacy = match &env.operation {
+                SyncOperationV2::Legacy { operation } => Some(operation),
+                _ => None,
+            };
             // New ReplaceStrokeLineages / SetPageBackground only when the matching operator/test
             // gate is on. Dedup above still returns an already-accepted envelope so a later
             // disable cannot strand retries.
-            if matches!(env.operation, SyncOperationV1::ReplaceStrokeLineages { .. })
+            if matches!(legacy, Some(SyncOperationV1::ReplaceStrokeLineages { .. }))
                 && !self.accept_replace_stroke_lineages.load(Ordering::SeqCst)
             {
                 return Err(StoreError::bad(
@@ -869,7 +947,7 @@ impl Store {
                     format!("envelope {i}: ReplaceStrokeLineages is not accepted on this server"),
                 ));
             }
-            if matches!(env.operation, SyncOperationV1::SetPageBackground { .. })
+            if matches!(legacy, Some(SyncOperationV1::SetPageBackground { .. }))
                 && !self.accept_set_page_background.load(Ordering::SeqCst)
             {
                 return Err(StoreError::bad(
@@ -907,7 +985,7 @@ impl Store {
             check_client_seq(last, env.client_seq)
                 .map_err(|e| StoreError::conflict("client_seq_out_of_order", e))?;
             // 4. Referenced background blobs must already exist (fail closed).
-            if let Some(b) = op_blob(&env.operation) {
+            if let Some(b) = legacy.and_then(op_blob) {
                 let missing = missing_blobs(&tx, vec![b])?;
                 if !missing.is_empty() {
                     return Err(StoreError::MissingBlobs(missing));
@@ -918,9 +996,9 @@ impl Store {
             // must not be accepted as a successful repair (replay of an already-ledgered
             // envelope still NoOps in the engine).
             let (next, outcome) = state
-                .apply(env)
+                .apply(env, nested_submission)
                 .map_err(|error| StoreError::Semantic { index: i, error })?;
-            if matches!(env.operation, SyncOperationV1::ReplaceStrokeLineages { .. })
+            if matches!(legacy, Some(SyncOperationV1::ReplaceStrokeLineages { .. }))
                 && matches!(outcome, Outcome::NoOp("page or notebook deleted"))
             {
                 return Err(StoreError::Semantic {
@@ -965,21 +1043,22 @@ impl Store {
 
         let accepted_new = results.iter().any(|r| !r.duplicate);
         if accepted_new {
+            if nested_submission && !nested_active {
+                tx.execute(
+                    "INSERT INTO nested_libraries (library_id) VALUES (?1)",
+                    [&lib_s],
+                )?;
+                tx.execute(
+                    "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
+                    [NESTED_SCHEMA_VERSION],
+                )?;
+            }
             tx.execute(
                 "UPDATE libraries SET head_server_seq = ?2 WHERE library_id = ?1",
                 params![lib_s, head],
             )?;
             let (sb, sh, hb) = if changed {
-                let sb = state
-                    .snapshot
-                    .to_canonical_bytes()
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                let sh = sha256_hex(&sb).to_string();
-                let hb = state
-                    .history
-                    .to_canonical_bytes()
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                (sb, sh, hb)
+                state.canonical_state()?
             } else {
                 let sh = sha256_hex(&snap_bytes).to_string();
                 (snap_bytes, sh, hist_bytes)
@@ -1005,7 +1084,7 @@ impl Store {
     /// in-transaction checks would also refuse as `client_seq_out_of_order`. Everything else
     /// (dedup, conflicts, exhaustion after `u64::MAX`) is decided inside the serialized
     /// transaction; if `expected` cannot be computed without overflow, nothing is refused here.
-    fn precheck_sequences(&self, lib: &str, envs: &[SyncEnvelopeV1]) -> R<()> {
+    fn precheck_sequences(&self, lib: &str, envs: &[SyncEnvelopeV2]) -> R<()> {
         let conn = self.conn()?;
         // replica → next expected client_seq (`None` = exhausted; leave it to the transaction).
         let mut expected: HashMap<String, Option<u64>> = HashMap::new();
@@ -1079,78 +1158,87 @@ impl Store {
 
     /// Operations with `server_seq > after`, ascending, at most `limit`.
     pub fn tail(&self, library_id: &str, after: i64, limit: i64) -> R<(i64, Vec<TailEntry>)> {
-        let info = self.library(library_id)?;
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT server_seq, envelope_bytes FROM operations
-             WHERE library_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![info.library_id.to_string(), after, limit], |r| {
-                Ok(TailEntry {
-                    server_seq: r.get(0)?,
-                    envelope_bytes: r.get(1)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((info.head_server_seq, rows))
+        let lib = parse_library(library_id)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        require_flat(&tx, &lib.to_string())?;
+        read_tail(&tx, lib, after, limit)
+    }
+
+    pub fn tail_v2(&self, library_id: &str, after: i64, limit: i64) -> R<(i64, Vec<TailEntry>)> {
+        let lib = parse_library(library_id)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        read_tail(&tx, lib, after, limit)
     }
 
     pub fn snapshot(&self, library_id: &str) -> R<CurrentSnapshot> {
         let lib = parse_library(library_id)?;
-        self.conn()?
-            .query_row(
-                "SELECT through_server_seq, snapshot_bytes, snapshot_sha256
-                 FROM current_state WHERE library_id = ?1",
-                [lib.to_string()],
-                |r| {
-                    Ok(CurrentSnapshot {
-                        through_server_seq: r.get(0)?,
-                        snapshot_bytes: r.get(1)?,
-                        snapshot_sha256: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::not_found("unknown_library", library_id))
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        require_flat(&tx, &lib.to_string())?;
+        read_snapshot(&tx, lib)
+    }
+
+    pub fn snapshot_v2(&self, library_id: &str) -> R<CurrentSnapshot> {
+        read_snapshot(&self.conn()?, parse_library(library_id)?)
     }
 
     /// Rebuild the current state from genesis + the full ledger and compare it with the stored
     /// current snapshot/history. `Ok(true)` when bit-identical.
     pub fn verify_replay(&self, library_id: &str) -> R<bool> {
-        let genesis = self.genesis(library_id)?;
-        let snap: SyncSnapshotV1 =
-            from_json(&genesis).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut state =
-            LibraryState::genesis(snap).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let (_, entries) = self.tail(library_id, 0, i64::MAX)?;
-        for (expect, e) in (1..).zip(&entries) {
-            if e.server_seq != expect {
+        let lib = parse_library(library_id)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let genesis = read_genesis(&tx, lib)?;
+        let snap =
+            SyncSnapshotV1::parse(&genesis).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let state = LibraryState::genesis(snap).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut state = LedgerState::Flat(state);
+        let (head, entries) = read_tail(&tx, lib, 0, i64::MAX)?;
+        for (expect, entry) in (1..).zip(&entries) {
+            if entry.server_seq != expect {
                 return Ok(false);
             }
-            let env: SyncEnvelopeV1 =
-                from_json(&e.envelope_bytes).map_err(|x| StoreError::Internal(x.to_string()))?;
+            let (env, nested) = if let Ok(env) = SyncEnvelopeV1::parse(&entry.envelope_bytes) {
+                let canonical = env
+                    .to_canonical_bytes()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                if canonical != entry.envelope_bytes {
+                    return Ok(false);
+                }
+                (wrap_legacy(env), false)
+            } else {
+                let env = SyncEnvelopeV2::parse(&entry.envelope_bytes)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let canonical = env
+                    .to_canonical_bytes()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                if canonical != entry.envelope_bytes {
+                    return Ok(false);
+                }
+                (env, true)
+            };
             state = state
-                .apply(&env)
-                .map_err(|x| StoreError::Internal(x.to_string()))?
+                .apply(&env, nested)
+                .map_err(|e| StoreError::Internal(e.to_string()))?
                 .0;
         }
-        let conn = self.conn()?;
-        let (through, sb, hb): (i64, Vec<u8>, Vec<u8>) = conn.query_row(
-            "SELECT through_server_seq, snapshot_bytes, history_bytes FROM current_state
-             WHERE library_id = ?1",
-            [parse_library(library_id)?.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        if matches!(&state, LedgerState::Nested(_)) != is_nested(&tx, library_id)? {
+            return Ok(false);
+        }
+        let (through, sb, sha, hb): (i64, Vec<u8>, String, Vec<u8>) = tx.query_row(
+            "SELECT through_server_seq, snapshot_bytes, snapshot_sha256, history_bytes
+             FROM current_state WHERE library_id = ?1",
+            [lib.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let replay_sb = state
-            .snapshot
-            .to_canonical_bytes()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let replay_hb = state
-            .history
-            .to_canonical_bytes()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(through == entries.len() as i64 && sb == replay_sb && hb == replay_hb)
+        let (replay_sb, replay_sha, replay_hb) = state.canonical_state()?;
+        Ok(through == entries.len() as i64
+            && through == head
+            && sb == replay_sb
+            && sha == replay_sha
+            && hb == replay_hb)
     }
 
     // ------------------------------------------------------------------ blobs
@@ -1456,4 +1544,179 @@ fn load_state(snapshot_bytes: &[u8], history_bytes: &[u8]) -> R<LibraryState> {
         .validate()
         .map_err(|e| StoreError::Internal(format!("stored state invalid: {e}")))?;
     Ok(state)
+}
+
+fn wrap_legacy(env: SyncEnvelopeV1) -> SyncEnvelopeV2 {
+    SyncEnvelopeV2 {
+        v: NESTED_ENVELOPE_VERSION,
+        operation_id: env.operation_id,
+        library_id: env.library_id,
+        replica_id: env.replica_id,
+        client_seq: env.client_seq,
+        operation: SyncOperationV2::Legacy {
+            operation: env.operation,
+        },
+    }
+}
+
+fn is_nested(conn: &Connection, library_id: &str) -> R<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nested_libraries WHERE library_id = ?1)",
+        [library_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn upgrade_required() -> StoreError {
+    StoreError::conflict(
+        "upgrade_required",
+        "nested folder library requires a V2 client",
+    )
+}
+
+fn require_flat(conn: &Connection, library_id: &str) -> R<()> {
+    if is_nested(conn, library_id)? {
+        return Err(upgrade_required());
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+enum LedgerState {
+    Flat(LibraryState),
+    Nested(LibraryStateV2),
+}
+
+impl LedgerState {
+    fn load(snapshot: &[u8], history: &[u8], nested: bool) -> R<Self> {
+        if !nested {
+            return Ok(Self::Flat(load_state(snapshot, history)?));
+        }
+        let snapshot =
+            SyncSnapshotV2::parse(snapshot).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let history = HistoryV1::parse(history).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let state = LibraryStateV2::from_parts(snapshot, history)
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(Self::Nested(state))
+    }
+
+    fn apply(&self, env: &SyncEnvelopeV2, nested: bool) -> Result<(Self, Outcome), SemanticError> {
+        match (self, nested) {
+            (Self::Flat(state), false) => {
+                let SyncOperationV2::Legacy { operation } = &env.operation else {
+                    return Err(SemanticError::new(
+                        SemanticErrorCode::InvalidOperation,
+                        "nested operation on V1 ledger",
+                    ));
+                };
+                let (next, outcome) = state.apply(&SyncEnvelopeV1 {
+                    v: ENVELOPE_VERSION,
+                    operation_id: env.operation_id,
+                    library_id: env.library_id,
+                    replica_id: env.replica_id,
+                    client_seq: env.client_seq,
+                    operation: operation.clone(),
+                })?;
+                Ok((Self::Flat(next), outcome))
+            }
+            (Self::Flat(state), true) => {
+                let upgraded = LibraryStateV2::from_v1(state.clone())?;
+                let (next, outcome) = upgraded.apply(env)?;
+                Ok((Self::Nested(next), outcome))
+            }
+            (Self::Nested(state), true) => {
+                let (next, outcome) = state.apply(env)?;
+                Ok((Self::Nested(next), outcome))
+            }
+            (Self::Nested(_), false) => Err(SemanticError::new(
+                SemanticErrorCode::InvalidOperation,
+                "V1 envelope after nested activation",
+            )),
+        }
+    }
+
+    fn canonical_state(&self) -> R<(Vec<u8>, String, Vec<u8>)> {
+        let (bytes, history) = match self {
+            Self::Flat(state) => (state.snapshot.to_canonical_bytes(), &state.history),
+            Self::Nested(state) => (
+                state
+                    .snapshot()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    .to_canonical_bytes(),
+                state.history(),
+            ),
+        };
+        let bytes = bytes.map_err(|e| StoreError::Internal(e.to_string()))?;
+        let sha = sha256_hex(&bytes).to_string();
+        let history = history
+            .to_canonical_bytes()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok((bytes, sha, history))
+    }
+}
+
+fn read_library(conn: &Connection, lib: LibraryId) -> R<LibraryInfo> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT genesis_sha256, head_server_seq FROM libraries WHERE library_id = ?1",
+            [lib.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (genesis_sha256, head_server_seq) =
+        row.ok_or_else(|| StoreError::not_found("unknown_library", lib))?;
+    Ok(LibraryInfo {
+        library_id: lib,
+        genesis_sha256,
+        head_server_seq,
+    })
+}
+
+fn read_genesis(conn: &Connection, lib: LibraryId) -> R<Vec<u8>> {
+    conn.query_row(
+        "SELECT genesis_bytes FROM libraries WHERE library_id = ?1",
+        [lib.to_string()],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::not_found("unknown_library", lib))
+}
+
+fn read_tail(
+    conn: &Connection,
+    lib: LibraryId,
+    after: i64,
+    limit: i64,
+) -> R<(i64, Vec<TailEntry>)> {
+    let info = read_library(conn, lib)?;
+    let mut stmt = conn.prepare(
+        "SELECT server_seq, envelope_bytes FROM operations
+         WHERE library_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![lib.to_string(), after, limit], |r| {
+            Ok(TailEntry {
+                server_seq: r.get(0)?,
+                envelope_bytes: r.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((info.head_server_seq, rows))
+}
+
+fn read_snapshot(conn: &Connection, lib: LibraryId) -> R<CurrentSnapshot> {
+    conn.query_row(
+        "SELECT through_server_seq, snapshot_bytes, snapshot_sha256
+         FROM current_state WHERE library_id = ?1",
+        [lib.to_string()],
+        |r| {
+            Ok(CurrentSnapshot {
+                through_server_seq: r.get(0)?,
+                snapshot_bytes: r.get(1)?,
+                snapshot_sha256: r.get(2)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::not_found("unknown_library", lib))
 }
