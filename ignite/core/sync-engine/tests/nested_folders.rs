@@ -1,8 +1,8 @@
 use sync_engine::testkit::{fd, genesis, nb, replica, Author};
 use sync_engine::{replay, replay_v2, LibraryState, LibraryStateV2, Outcome, SemanticErrorCode};
 use sync_protocol::{
-    snapshot_v2_sha256, FolderId, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1,
-    SyncOperationV2, SyncSnapshotV2,
+    snapshot_v2_sha256, FolderId, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2,
+    SyncSnapshotV2,
 };
 
 fn legacy(author: &mut Author, operation: SyncOperationV1) -> SyncEnvelopeV2 {
@@ -26,10 +26,7 @@ fn create(author: &mut Author, id: u64, parent: Option<FolderId>) -> SyncEnvelop
 }
 
 fn move_to(author: &mut Author, id: u64, parent: Option<FolderId>) -> SyncEnvelopeV2 {
-    let mut env = legacy(
-        author,
-        SyncOperationV1::DeleteFolder { folder_id: fd(id) },
-    );
+    let mut env = legacy(author, SyncOperationV1::DeleteFolder { folder_id: fd(id) });
     env.operation = SyncOperationV2::MoveFolder {
         folder_id: fd(id),
         parent_folder_id: parent,
@@ -48,10 +45,7 @@ fn file(author: &mut Author, notebook: u64, folder: u64) -> SyncEnvelopeV2 {
 }
 
 fn delete(author: &mut Author, id: u64) -> SyncEnvelopeV2 {
-    legacy(
-        author,
-        SyncOperationV1::DeleteFolder { folder_id: fd(id) },
-    )
+    legacy(author, SyncOperationV1::DeleteFolder { folder_id: fd(id) })
 }
 
 fn initial() -> SyncSnapshotV2 {
