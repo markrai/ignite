@@ -26,7 +26,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sync_engine::{HistoryV1, LibraryState, LibraryStateV2, Outcome, SemanticError, SemanticErrorCode};
+use sync_engine::{
+    HistoryV1, LibraryState, LibraryStateV2, Outcome, SemanticError, SemanticErrorCode,
+};
 use sync_protocol::{
     check_client_seq, from_json, sha256_hex, to_canonical_json, BackgroundRef, LibraryId,
     Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
@@ -803,7 +805,11 @@ impl Store {
         self.submit_versioned(library_id, raw_envelopes, false)
     }
 
-    pub fn submit_v2(&self, library_id: &str, raw_envelopes: &[Vec<u8>]) -> R<(i64, Vec<Accepted>)> {
+    pub fn submit_v2(
+        &self,
+        library_id: &str,
+        raw_envelopes: &[Vec<u8>],
+    ) -> R<(i64, Vec<Accepted>)> {
         self.submit_versioned(library_id, raw_envelopes, true)
     }
 
@@ -838,8 +844,9 @@ impl Store {
                 }
                 env
             } else {
-                let env: SyncEnvelopeV1 = from_json(raw)
-                    .map_err(|e| StoreError::bad("invalid_envelope", format!("envelope {i}: {e}")))?;
+                let env: SyncEnvelopeV1 = from_json(raw).map_err(|e| {
+                    StoreError::bad("invalid_envelope", format!("envelope {i}: {e}"))
+                })?;
                 if env.v != ENVELOPE_VERSION {
                     return Err(StoreError::bad(
                         "unsupported_version",
@@ -1595,11 +1602,7 @@ impl LedgerState {
         Ok(Self::Nested(state))
     }
 
-    fn apply(
-        &self,
-        env: &SyncEnvelopeV2,
-        nested: bool,
-    ) -> Result<(Self, Outcome), SemanticError> {
+    fn apply(&self, env: &SyncEnvelopeV2, nested: bool) -> Result<(Self, Outcome), SemanticError> {
         match (self, nested) {
             (Self::Flat(state), false) => {
                 let SyncOperationV2::Legacy { operation } = &env.operation else {
@@ -1636,10 +1639,7 @@ impl LedgerState {
 
     fn canonical_state(&self) -> R<(Vec<u8>, String, Vec<u8>)> {
         let (bytes, history) = match self {
-            Self::Flat(state) => (
-                state.snapshot.to_canonical_bytes(),
-                &state.history,
-            ),
+            Self::Flat(state) => (state.snapshot.to_canonical_bytes(), &state.history),
             Self::Nested(state) => (
                 state
                     .snapshot()
@@ -1684,12 +1684,7 @@ fn read_genesis(conn: &Connection, lib: LibraryId) -> R<Vec<u8>> {
     .ok_or_else(|| StoreError::not_found("unknown_library", lib))
 }
 
-fn read_tail(
-    conn: &Connection,
-    lib: LibraryId,
-    after: i64,
-    limit: i64,
-) -> R<(i64, Vec<TailEntry>)> {
+fn read_tail(conn: &Connection, lib: LibraryId, after: i64, limit: i64) -> R<(i64, Vec<TailEntry>)> {
     let info = read_library(conn, lib)?;
     let mut stmt = conn.prepare(
         "SELECT server_seq, envelope_bytes FROM operations
