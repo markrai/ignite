@@ -26,14 +26,16 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sync_engine::{HistoryV1, LibraryState, Outcome, SemanticError, SemanticErrorCode};
+use sync_engine::{HistoryV1, LibraryState, LibraryStateV2, Outcome, SemanticError, SemanticErrorCode};
 use sync_protocol::{
     check_client_seq, from_json, sha256_hex, to_canonical_json, BackgroundRef, LibraryId,
-    Sha256Hex, SyncEnvelopeV1, SyncOperationV1, SyncSnapshotV1, ENVELOPE_VERSION, SNAPSHOT_VERSION,
+    Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
+    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_ENVELOPE_VERSION, SNAPSHOT_VERSION,
 };
 
 /// v2: `client_seq` / `last_client_seq` stored as 20-digit decimal TEXT (full u64 range).
 pub const SCHEMA_VERSION: i64 = 2;
+const NESTED_SCHEMA_VERSION: i64 = 3;
 pub const DB_FILE: &str = "ledger.sqlite3";
 pub const BLOB_DIR: &str = "blobs";
 /// Held exclusively for the lifetime of a [`Store`] (one server process per ledger).
@@ -53,6 +55,9 @@ CREATE TABLE IF NOT EXISTS libraries (
     genesis_bytes    BLOB NOT NULL,
     genesis_sha256   TEXT NOT NULL,
     head_server_seq  INTEGER NOT NULL CHECK (head_server_seq >= 0)
+);
+CREATE TABLE IF NOT EXISTS nested_libraries (
+    library_id TEXT PRIMARY KEY REFERENCES libraries(library_id)
 );
 CREATE TABLE IF NOT EXISTS replicas (
     library_id       TEXT NOT NULL REFERENCES libraries(library_id),
@@ -247,6 +252,7 @@ pub struct Store {
     /// history that older clients cannot decode. Already-accepted envelopes still retry as
     /// duplicates. Advertised on `GET /v1/libraries/{id}` so authors can refuse before journaling.
     pub accept_set_page_background: AtomicBool,
+    pub accept_nested_folders: AtomicBool,
 }
 
 /// `client_seq` storage: SQLite INTEGER is signed i64, but the S1 contract is the full u64
@@ -331,6 +337,7 @@ impl Store {
             hooks: FaultHooks::default(),
             accept_replace_stroke_lineages: AtomicBool::new(false),
             accept_set_page_background: AtomicBool::new(false),
+            accept_nested_folders: AtomicBool::new(false),
         };
         let mut conn = store.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -349,12 +356,20 @@ impl Store {
                     [SCHEMA_VERSION],
                 )?;
             }
-            Some(SCHEMA_VERSION) => {}
+            Some(SCHEMA_VERSION) | Some(NESTED_SCHEMA_VERSION) => {}
             Some(other) => {
                 return Err(StoreError::Internal(format!(
                     "unsupported ledger schema version {other}"
                 )))
             }
+        }
+        let nested: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nested_libraries)",
+            [],
+            |r| r.get(0),
+        )?;
+        if nested != (v == Some(NESTED_SCHEMA_VERSION)) {
+            return Err(StoreError::Internal("nested ledger schema marker mismatch".into()));
         }
         tx.commit()?;
         drop(conn);
@@ -404,6 +419,7 @@ impl Store {
             )
             .optional()?;
         if let Some((bytes, head)) = existing {
+            require_flat(&tx, &lib)?;
             if bytes != raw {
                 return Err(StoreError::conflict(
                     "genesis_conflict",
@@ -778,27 +794,62 @@ impl Store {
 
     /// Accept a batch of canonical envelopes atomically (all or nothing), in order.
     pub fn submit(&self, library_id: &str, raw_envelopes: &[Vec<u8>]) -> R<(i64, Vec<Accepted>)> {
+        self.submit_versioned(library_id, raw_envelopes, false)
+    }
+
+    pub fn submit_v2(&self, library_id: &str, raw_envelopes: &[Vec<u8>]) -> R<(i64, Vec<Accepted>)> {
+        self.submit_versioned(library_id, raw_envelopes, true)
+    }
+
+    fn submit_versioned(
+        &self,
+        library_id: &str,
+        raw_envelopes: &[Vec<u8>],
+        nested_submission: bool,
+    ) -> R<(i64, Vec<Accepted>)> {
         let lib = parse_library(library_id)?;
         let lib_s = lib.to_string();
         // Stateless validation first (cheap, no transaction).
         let mut envs = Vec::with_capacity(raw_envelopes.len());
         for (i, raw) in raw_envelopes.iter().enumerate() {
-            let env: SyncEnvelopeV1 = from_json(raw)
-                .map_err(|e| StoreError::bad("invalid_envelope", format!("envelope {i}: {e}")))?;
-            if env.v != ENVELOPE_VERSION {
-                return Err(StoreError::bad(
-                    "unsupported_version",
-                    format!("envelope {i}: version {}", env.v),
-                ));
-            }
-            let canonical =
-                to_canonical_json(&env).map_err(|e| StoreError::Internal(e.to_string()))?;
-            if &canonical != raw {
-                return Err(StoreError::bad(
-                    "non_canonical",
-                    format!("envelope {i} is not canonical SyncEnvelopeV1 bytes"),
-                ));
-            }
+            let env = if nested_submission {
+                let env: SyncEnvelopeV2 = from_json(raw).map_err(|e| {
+                    StoreError::bad("invalid_envelope", format!("envelope {i}: {e}"))
+                })?;
+                if env.v != NESTED_ENVELOPE_VERSION {
+                    return Err(StoreError::bad(
+                        "unsupported_version",
+                        format!("envelope {i}: version {}", env.v),
+                    ));
+                }
+                let canonical =
+                    to_canonical_json(&env).map_err(|e| StoreError::Internal(e.to_string()))?;
+                if &canonical != raw {
+                    return Err(StoreError::bad(
+                        "non_canonical",
+                        format!("envelope {i} is not canonical SyncEnvelopeV2 bytes"),
+                    ));
+                }
+                env
+            } else {
+                let env: SyncEnvelopeV1 = from_json(raw)
+                    .map_err(|e| StoreError::bad("invalid_envelope", format!("envelope {i}: {e}")))?;
+                if env.v != ENVELOPE_VERSION {
+                    return Err(StoreError::bad(
+                        "unsupported_version",
+                        format!("envelope {i}: version {}", env.v),
+                    ));
+                }
+                let canonical =
+                    to_canonical_json(&env).map_err(|e| StoreError::Internal(e.to_string()))?;
+                if &canonical != raw {
+                    return Err(StoreError::bad(
+                        "non_canonical",
+                        format!("envelope {i} is not canonical SyncEnvelopeV1 bytes"),
+                    ));
+                }
+                wrap_legacy(env)
+            };
             if env.library_id != lib {
                 return Err(StoreError::bad(
                     "wrong_library",
@@ -827,7 +878,11 @@ impl Store {
             [&lib_s],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut state = load_state(&snap_bytes, &hist_bytes)?;
+        let nested_active = is_nested(&tx, &lib_s)?;
+        if nested_active && !nested_submission {
+            return Err(upgrade_required());
+        }
+        let mut state = LedgerState::load(&snap_bytes, &hist_bytes, nested_active)?;
         let mut changed = false;
         let mut results = Vec::with_capacity(envs.len());
 
@@ -858,10 +913,20 @@ impl Store {
                 });
                 continue;
             }
+            if nested_submission && !self.accept_nested_folders.load(Ordering::SeqCst) {
+                return Err(StoreError::bad(
+                    "unsupported_version",
+                    "nested folder ledger activation is disabled",
+                ));
+            }
+            let legacy = match &env.operation {
+                SyncOperationV2::Legacy { operation } => Some(operation),
+                _ => None,
+            };
             // New ReplaceStrokeLineages / SetPageBackground only when the matching operator/test
             // gate is on. Dedup above still returns an already-accepted envelope so a later
             // disable cannot strand retries.
-            if matches!(env.operation, SyncOperationV1::ReplaceStrokeLineages { .. })
+            if matches!(legacy, Some(SyncOperationV1::ReplaceStrokeLineages { .. }))
                 && !self.accept_replace_stroke_lineages.load(Ordering::SeqCst)
             {
                 return Err(StoreError::bad(
@@ -869,7 +934,7 @@ impl Store {
                     format!("envelope {i}: ReplaceStrokeLineages is not accepted on this server"),
                 ));
             }
-            if matches!(env.operation, SyncOperationV1::SetPageBackground { .. })
+            if matches!(legacy, Some(SyncOperationV1::SetPageBackground { .. }))
                 && !self.accept_set_page_background.load(Ordering::SeqCst)
             {
                 return Err(StoreError::bad(
@@ -907,7 +972,7 @@ impl Store {
             check_client_seq(last, env.client_seq)
                 .map_err(|e| StoreError::conflict("client_seq_out_of_order", e))?;
             // 4. Referenced background blobs must already exist (fail closed).
-            if let Some(b) = op_blob(&env.operation) {
+            if let Some(b) = legacy.and_then(op_blob) {
                 let missing = missing_blobs(&tx, vec![b])?;
                 if !missing.is_empty() {
                     return Err(StoreError::MissingBlobs(missing));
@@ -918,9 +983,9 @@ impl Store {
             // must not be accepted as a successful repair (replay of an already-ledgered
             // envelope still NoOps in the engine).
             let (next, outcome) = state
-                .apply(env)
+                .apply(env, nested_submission)
                 .map_err(|error| StoreError::Semantic { index: i, error })?;
-            if matches!(env.operation, SyncOperationV1::ReplaceStrokeLineages { .. })
+            if matches!(legacy, Some(SyncOperationV1::ReplaceStrokeLineages { .. }))
                 && matches!(outcome, Outcome::NoOp("page or notebook deleted"))
             {
                 return Err(StoreError::Semantic {
@@ -965,21 +1030,22 @@ impl Store {
 
         let accepted_new = results.iter().any(|r| !r.duplicate);
         if accepted_new {
+            if nested_submission && !nested_active {
+                tx.execute(
+                    "INSERT INTO nested_libraries (library_id) VALUES (?1)",
+                    [&lib_s],
+                )?;
+                tx.execute(
+                    "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
+                    [NESTED_SCHEMA_VERSION],
+                )?;
+            }
             tx.execute(
                 "UPDATE libraries SET head_server_seq = ?2 WHERE library_id = ?1",
                 params![lib_s, head],
             )?;
             let (sb, sh, hb) = if changed {
-                let sb = state
-                    .snapshot
-                    .to_canonical_bytes()
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                let sh = sha256_hex(&sb).to_string();
-                let hb = state
-                    .history
-                    .to_canonical_bytes()
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                (sb, sh, hb)
+                state.canonical_state()?
             } else {
                 let sh = sha256_hex(&snap_bytes).to_string();
                 (snap_bytes, sh, hist_bytes)
@@ -1005,7 +1071,7 @@ impl Store {
     /// in-transaction checks would also refuse as `client_seq_out_of_order`. Everything else
     /// (dedup, conflicts, exhaustion after `u64::MAX`) is decided inside the serialized
     /// transaction; if `expected` cannot be computed without overflow, nothing is refused here.
-    fn precheck_sequences(&self, lib: &str, envs: &[SyncEnvelopeV1]) -> R<()> {
+    fn precheck_sequences(&self, lib: &str, envs: &[SyncEnvelopeV2]) -> R<()> {
         let conn = self.conn()?;
         // replica → next expected client_seq (`None` = exhausted; leave it to the transaction).
         let mut expected: HashMap<String, Option<u64>> = HashMap::new();
@@ -1456,4 +1522,121 @@ fn load_state(snapshot_bytes: &[u8], history_bytes: &[u8]) -> R<LibraryState> {
         .validate()
         .map_err(|e| StoreError::Internal(format!("stored state invalid: {e}")))?;
     Ok(state)
+}
+
+fn wrap_legacy(env: SyncEnvelopeV1) -> SyncEnvelopeV2 {
+    SyncEnvelopeV2 {
+        v: NESTED_ENVELOPE_VERSION,
+        operation_id: env.operation_id,
+        library_id: env.library_id,
+        replica_id: env.replica_id,
+        client_seq: env.client_seq,
+        operation: SyncOperationV2::Legacy {
+            operation: env.operation,
+        },
+    }
+}
+
+fn is_nested(conn: &Connection, library_id: &str) -> R<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nested_libraries WHERE library_id = ?1)",
+        [library_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn upgrade_required() -> StoreError {
+    StoreError::conflict(
+        "upgrade_required",
+        "nested folder library requires a V2 client",
+    )
+}
+
+fn require_flat(conn: &Connection, library_id: &str) -> R<()> {
+    if is_nested(conn, library_id)? {
+        return Err(upgrade_required());
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+enum LedgerState {
+    Flat(LibraryState),
+    Nested(LibraryStateV2),
+}
+
+impl LedgerState {
+    fn load(snapshot: &[u8], history: &[u8], nested: bool) -> R<Self> {
+        if !nested {
+            return Ok(Self::Flat(load_state(snapshot, history)?));
+        }
+        let snapshot = SyncSnapshotV2::parse(snapshot)
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let history =
+            HistoryV1::parse(history).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let state = LibraryStateV2::from_parts(snapshot, history)
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(Self::Nested(state))
+    }
+
+    fn apply(
+        &self,
+        env: &SyncEnvelopeV2,
+        nested: bool,
+    ) -> Result<(Self, Outcome), SemanticError> {
+        match (self, nested) {
+            (Self::Flat(state), false) => {
+                let SyncOperationV2::Legacy { operation } = &env.operation else {
+                    return Err(SemanticError::new(
+                        SemanticErrorCode::InvalidOperation,
+                        "nested operation on V1 ledger",
+                    ));
+                };
+                let (next, outcome) = state.apply(&SyncEnvelopeV1 {
+                    v: ENVELOPE_VERSION,
+                    operation_id: env.operation_id,
+                    library_id: env.library_id,
+                    replica_id: env.replica_id,
+                    client_seq: env.client_seq,
+                    operation: operation.clone(),
+                })?;
+                Ok((Self::Flat(next), outcome))
+            }
+            (Self::Flat(state), true) => {
+                let upgraded = LibraryStateV2::from_v1(state.clone())?;
+                let (next, outcome) = upgraded.apply(env)?;
+                Ok((Self::Nested(next), outcome))
+            }
+            (Self::Nested(state), true) => {
+                let (next, outcome) = state.apply(env)?;
+                Ok((Self::Nested(next), outcome))
+            }
+            (Self::Nested(_), false) => Err(SemanticError::new(
+                SemanticErrorCode::InvalidOperation,
+                "V1 envelope after nested activation",
+            )),
+        }
+    }
+
+    fn canonical_state(&self) -> R<(Vec<u8>, String, Vec<u8>)> {
+        let (bytes, history) = match self {
+            Self::Flat(state) => (
+                state.snapshot.to_canonical_bytes(),
+                &state.history,
+            ),
+            Self::Nested(state) => (
+                state
+                    .snapshot()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    .to_canonical_bytes(),
+                state.history(),
+            ),
+        };
+        let bytes = bytes.map_err(|e| StoreError::Internal(e.to_string()))?;
+        let sha = sha256_hex(&bytes).to_string();
+        let history = history
+            .to_canonical_bytes()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok((bytes, sha, history))
+    }
 }
