@@ -746,17 +746,30 @@ impl Store {
     /// Every library, ordered by `LibraryId` (S3A read-only discovery). Counts come from the
     /// current canonical snapshot, read in the same statement as the head (one consistent row).
     pub fn list_libraries(&self) -> R<Vec<LibrarySummary>> {
+        Ok(self
+            .list_libraries_versioned(false)?
+            .into_iter()
+            .map(|(summary, _)| summary)
+            .collect())
+    }
+
+    pub fn list_libraries_v2(&self) -> R<Vec<(LibrarySummary, u32)>> {
+        self.list_libraries_versioned(true)
+    }
+
+    fn list_libraries_versioned(&self, allow_nested: bool) -> R<Vec<(LibrarySummary, u32)>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let nested: bool =
             tx.query_row("SELECT EXISTS(SELECT 1 FROM nested_libraries)", [], |r| {
                 r.get(0)
             })?;
-        if nested {
+        if nested && !allow_nested {
             return Err(upgrade_required());
         }
         let mut stmt = tx.prepare(
-            "SELECT l.library_id, l.head_server_seq, c.snapshot_sha256, c.snapshot_bytes
+            "SELECT l.library_id, l.head_server_seq, c.snapshot_sha256, c.snapshot_bytes,
+                    EXISTS(SELECT 1 FROM nested_libraries n WHERE n.library_id = l.library_id)
              FROM libraries l JOIN current_state c ON c.library_id = l.library_id
              ORDER BY l.library_id",
         )?;
@@ -767,22 +780,47 @@ impl Store {
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
-        for (id, head, sha, bytes) in rows {
-            let snap = SyncSnapshotV1::parse(&bytes)
-                .map_err(|e| StoreError::Internal(format!("stored snapshot of {id}: {e}")))?;
-            out.push(LibrarySummary {
-                library_id: parse_library(&id)?,
-                head_server_seq: head,
-                snapshot_sha256: sha,
-                notebook_count: snap.notebooks.len(),
-                page_count: snap.notebooks.iter().map(|n| n.pages.len()).sum(),
-            });
+        for (id, head, sha, bytes, active) in rows {
+            let notebooks = if active {
+                SyncSnapshotV2::parse(&bytes)
+                    .map_err(|e| StoreError::Internal(format!("stored snapshot of {id}: {e}")))?
+                    .notebooks
+            } else {
+                SyncSnapshotV1::parse(&bytes)
+                    .map_err(|e| StoreError::Internal(format!("stored snapshot of {id}: {e}")))?
+                    .notebooks
+            };
+            out.push((
+                LibrarySummary {
+                    library_id: parse_library(&id)?,
+                    head_server_seq: head,
+                    snapshot_sha256: sha,
+                    notebook_count: notebooks.len(),
+                    page_count: notebooks.iter().map(|n| n.pages.len()).sum(),
+                },
+                if active { 2 } else { 1 },
+            ));
         }
         Ok(out)
+    }
+
+    pub fn head_v2(&self, library_id: &str) -> R<(LibraryInfo, CurrentSnapshot, u32)> {
+        let lib = parse_library(library_id)?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let info = read_library(&tx, lib)?;
+        let current = read_snapshot(&tx, lib)?;
+        let version = if is_nested(&tx, &lib.to_string())? {
+            2
+        } else {
+            1
+        };
+        Ok((info, current, version))
     }
 
     pub fn genesis(&self, library_id: &str) -> R<Vec<u8>> {
