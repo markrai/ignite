@@ -214,15 +214,23 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
         },
         (["v1", "libraries", id, "genesis"], "GET") if protocol == 2 => {
             match store.genesis_v2(id) {
-                Ok(bytes) => json(
-                    200,
-                    serde_json::to_vec(&serde_json::json!({
-                        "library_id": id,
-                        "genesis_sha256": sync_protocol::sha256_hex(&bytes).to_string(),
-                        "snapshot": raw(bytes),
-                    }))
-                    .unwrap(),
-                ),
+                Ok(bytes) => {
+                    #[derive(Serialize)]
+                    struct G<'a> {
+                        library_id: &'a str,
+                        genesis_sha256: String,
+                        snapshot: Box<RawValue>,
+                    }
+                    json(
+                        200,
+                        serde_json::to_vec(&G {
+                            library_id: id,
+                            genesis_sha256: sync_protocol::sha256_hex(&bytes).to_string(),
+                            snapshot: raw(bytes),
+                        })
+                        .unwrap(),
+                    )
+                }
                 Err(e) => store_error(e),
             }
         }
