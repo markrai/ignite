@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2b.1 operation and replay contract. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.2a durable ledger integration. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing endpoints, histories, on-device storage and UI continue to use V1.
 
@@ -83,9 +83,36 @@ canonical server order; a later move that would introduce a cycle is refused.
 
 V1-to-V2 envelope conversion is for explicit in-memory replay of the flat history, not a
 rewrite of stored or submitted envelopes. The bytes and deduplication identity of a previously
-accepted envelope must remain immutable. Server sequencing, per-replica client sequence
-enforcement, capability negotiation, projection integration and ledger migration remain
-outside this pure reducer contract. No live endpoint accepts V2 yet.
+accepted envelope must remain immutable. Server sequencing and durable activation are covered by NF.2b.2a below. Capability
+negotiation, projection integration and materialization remain outstanding. No live endpoint
+accepts V2 yet.
+
+### NF.2b.2a durable ledger integration
+
+The server store now has an internal `submit_v2` entry point, disabled for new submissions
+by default. It shares the V1 submission transaction, original-byte deduplication,
+per-replica sequence checks, blob requirements, and existing operation-specific gates.
+No HTTP route, command-line flag or production configuration enables this entry point yet.
+
+The first accepted V2 envelope upgrades that library's current state and creates a durable
+activation marker in the same transaction as the operation and sequence assignment.
+Original V1 genesis and operation bytes remain unchanged. Replay applies the V1 prefix
+as V1, transitions at the first V2 envelope, and refuses a V1 suffix. The replay verifier
+checks the resulting canonical snapshot, history, sequence and snapshot hash.
+
+The database schema marker stays at 2 until activation commits, at which point it becomes
+3 so older server binaries refuse to open the ledger. Activation is sticky, even if the
+first V2 operation is a semantic no-op or the gate is later disabled. Disabling the gate
+refuses new V2 submissions but permits exact retries of accepted V2 envelopes.
+
+The existing V1 library, genesis, tail, snapshot, bootstrap and submit paths refuse
+activated libraries; V1 enumeration refuses rather than hiding them. Internal version-aware
+read methods retain original genesis and tail bytes and the actual stored snapshot version.
+This is intentionally not a customer-accessible migration path: do not activate a production
+library before V2 enumeration, negotiation, backup/restore, authoring and materialization
+are implemented. V1 outboxes must be drained before migration, and older clients must be
+blocked from the activated library. Rewriting old envelopes into V2 for submission would
+violate byte-exact deduplication.
 
 ## Interface
 
@@ -102,7 +129,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 
 - NF.2a: versioned snapshot contract and explicit flat migration (this checkpoint).
 - NF.2b.1: versioned envelope, nested reducer, replay and conflict semantics (this checkpoint).
-- NF.2b.2: ledger activation, capability negotiation and pending projection integration.
+- NF.2b.2a: durable ledger activation, original-byte replay and downgrade fencing.
+- NF.2b.2b: negotiated API access, authoring compatibility and pending projection integration.
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
