@@ -1,8 +1,8 @@
 # Nested notebook folders
 
-Status: NF.2b.2a durable ledger integration. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.2b negotiated server API. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
-conversion; existing endpoints, histories, on-device storage and UI continue to use V1.
+conversion; existing clients, on-device storage and UI continue to use V1.
 
 ## Structure
 
@@ -83,16 +83,14 @@ canonical server order; a later move that would introduce a cycle is refused.
 
 V1-to-V2 envelope conversion is for explicit in-memory replay of the flat history, not a
 rewrite of stored or submitted envelopes. The bytes and deduplication identity of a previously
-accepted envelope must remain immutable. Server sequencing and durable activation are covered by NF.2b.2a below. Capability
-negotiation, projection integration and materialization remain outstanding. No live endpoint
-accepts V2 yet.
+accepted envelope must remain immutable. Server sequencing and durable activation are covered by NF.2b.2a below. Negotiated server API access is covered below; projection integration and materialization remain outstanding.
 
 ### NF.2b.2a durable ledger integration
 
 The server store now has an internal `submit_v2` entry point, disabled for new submissions
 by default. It shares the V1 submission transaction, original-byte deduplication,
 per-replica sequence checks, blob requirements, and existing operation-specific gates.
-No HTTP route, command-line flag or production configuration enables this entry point yet.
+No command-line flag or production configuration enables the gate.
 
 The first accepted V2 envelope upgrades that library's current state and creates a durable
 activation marker in the same transaction as the operation and sequence assignment.
@@ -114,6 +112,29 @@ are implemented. V1 outboxes must be drained before migration, and older clients
 blocked from the activated library. Rewriting old envelopes into V2 for submission would
 violate byte-exact deduplication.
 
+### NF.2b.2b negotiated server API
+
+Clients explicitly opt into V2 semantics with `protocol=2` on existing
+`/v1/libraries` routes. Missing `protocol` or `protocol=1` retains the V1 response
+contract. Invalid or repeated protocol selectors are refused. Using the existing paths
+preserves bearer authentication, cookie authentication, CSRF checks and body limits.
+
+- Library enumeration returns `v: 2` and each library's actual `snapshot_version`.
+- Library head returns `protocol_version: 2`, the current `snapshot_version`,
+  `nested_folders_active` and `accept_nested_folders`, along with existing operation gates.
+  The head and snapshot hash are read in a single transaction.
+- Genesis returns the original canonical V1 genesis. Snapshot returns the actual stored
+  version. The operation tail returns the original V1 prefix and V2 suffix without rewriting.
+- V2 operation submissions use the same canonical ledger transaction and validation as
+  the internal V2 entry point. Bootstrap still requires V1.
+- New V2 submissions remain disabled by default. No production configuration or CLI
+  enables activation. Exact accepted V2 retries remain available after disabling the gate.
+
+This is server-side negotiation, not replica readiness. Clients must support both
+snapshot versions, preserve original envelope bytes, drain their V1 outbox before
+activation, and use V2 thereafter. Client authoring, pending projection, backup/restore
+and local materialization are still required before enabling activation.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -130,10 +151,11 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2a: versioned snapshot contract and explicit flat migration (this checkpoint).
 - NF.2b.1: versioned envelope, nested reducer, replay and conflict semantics (this checkpoint).
 - NF.2b.2a: durable ledger activation, original-byte replay and downgrade fencing.
-- NF.2b.2b: negotiated API access, authoring compatibility and pending projection integration.
+- NF.2b.2b: negotiated API access (this checkpoint).
+- NF.2b.2c: replica authoring compatibility and pending projection integration.
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
 
-No production feature enablement or release version change is included in NF.1.
+No production feature enablement or release version change is included in this checkpoint.
