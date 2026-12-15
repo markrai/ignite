@@ -30,7 +30,7 @@ GitHub Release companions. They are not substitutes for the authenticated six.
 
 All six Kindle assets must correspond to one release version/tag. The signed
 manifest must describe the exact CI-built Scriptlet bytes. Evidence must match
-the packaging component contract (22 roles). The binding authenticates manifest,
+the packaging component contract (24 roles). The binding authenticates manifest,
 evidence, and Scriptlet digests under one publisher key.
 
 ## 2. Source-of-truth CI path (today)
@@ -98,8 +98,8 @@ identity, then the existing 3n ceremony and Option A local promote handoff
 numeric successful completed `ci.yml` run on `main` with event `push` or
 `workflow_dispatch`, matching `ignite/VERSION` at `head_sha`, that still
 exposes unexpired `ignite-kindle-release`,
-`ignite-kindle-packaging-measurements`, and `ignite-server-linux-release`.
-Never combine artifacts across runs.
+`ignite-kindle-packaging-measurements`, `ignite-server-linux-release` and (FT.5B.3)
+`ignite-source-release`. Never combine artifacts across runs.
 
 ```text
 # Networked host (read-only GitHub credentials; no release:write required)
@@ -165,8 +165,10 @@ What each check establishes:
 key). `publish` / `all` refuse that override; the promote-gate always reads the
 repository pin. An inherited override is stripped unless dry-run opts in.
 
-Acquisition emits `acquisition.receipt.v1` / `release-identity.v1`, ceremony
-`ci-artifacts/`, `linux/`, and `artifact-trees/` (extracted trees for digest
+Acquisition emits `acquisition.receipt.v1` / `release-identity.v1` (schema 2 since FT.5B.3: a
+fourth artifact record and the `source_archive*` fields), ceremony `ci-artifacts/`, `linux/`,
+`source/` (the complete corresponding source, verified against the CI commit with
+`tools/release/corresponding_source.py`), and `artifact-trees/` (extracted trees for digest
 revalidation — **not** GitHub zip archive digests). Bounded run search
 (`MAX_RUN_SEARCH_PAGES`) is recorded when `--run-id` is omitted.
 
@@ -199,7 +201,7 @@ python tools/release/ignite_kindle_offline_sign.py prepare \
   --receipt-out prepare.receipt.v1
 ```
 
-Validates Scriptlet identity, 22-role inventory, canonical package profile, and
+Validates Scriptlet identity, 24-role inventory, canonical package profile, and
 the required Scriptlet SHA-256 sidecar. Refuses ambiguous/duplicate CI artifacts
 (including symlink aliases). Writes a machine-readable readiness receipt. Does
 **not** sign and does **not** establish CI provenance
@@ -271,7 +273,7 @@ are assertions only; CI provenance remains the promote shell resolve/verify path
 
 ```text
 python deployment/kindle/authenticated_publication_preflight.py promote-gate \
-  --release-candidate-dir <staged nine-file candidate> \
+  --release-candidate-dir <staged eleven-file candidate> \
   --tag vX.Y.Z
 ```
 
@@ -316,14 +318,31 @@ Do **not** treat the following as decided by this slice:
    bundle as an associated CI artifact. Whether operators must also retain the
    full staged payload tree beyond that bundle remains a custody preference, not
    a blocker for measurement verification of digests/modes.
-5. **How offline evidence/binding files reach promote** — secure transfer path
-   into `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR` without placing private keys in
-   GitHub Actions secrets. The GitHub workflow still lacks this approved handoff;
-   3l deliberately does not wire an unapproved upload/download into promote.
+5. **How offline evidence/binding files reach promote** — *decided in FT.5B.3a: no files
+   reach the workflow.* Evidence and binding are deterministic functions of the CI
+   Scriptlet, its packaging measurement and the tag, so the promote job rebuilds them from
+   the run being promoted (`deployment/kindle/promote_authenticated_assets.py`, reusing the
+   ceremony's `prepare_ceremony`) after requiring the measurement to name the recorded
+   commit and run. The operator supplies only the two offline signatures as hex inputs
+   (`kindle_signature`, the existing release-v1 signature, and `kindle_binding_signature`),
+   which the ceremony's `sign` prints as `promote_input_kindle_signature=` and
+   `promote_input_kindle_binding_signature=`. The promote-gate then verifies manifest,
+   binding and evidence under the repository pin. No upload/download channel, secret or
+   second signing system is added. The local Option A path may still name the ceremony's
+   `promote-authenticated-assets/` via `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR` (never
+   together with the binding-signature input); its evidence and binding must be
+   byte-identical to the rebuilt ones, so bundles for different Kindle content refuse.
+   The release and binding signatures authenticate Kindle content, not the CI commit/run ID
+   or Linux/source archives. CI provenance is independently established through the trusted
+   run lookup, measurement/association checks and explicit recorded hashes. Byte-identical
+   installers and profiles can produce identical signatures across different runs; this is
+   intentional for compatibility with the existing Kindle verification format.
 6. **Failure recovery** — revoke/re-pin procedure if a signature or pin is
    compromised; policy for yanking a bad GitHub Release tag.
 
-Until those decisions are explicit, production publication stays blocked.
+Item 5 is decided (above). The pin is provisioned (0.9.15); the maintainer's offline proof of
+key possession is in [`release-packaging.md`](release-packaging.md#verify-production-key-possession-offline).
+Until the remaining decisions are explicit, production publication stays blocked.
 
 ### Fixture emitters are not the production ceremony
 

@@ -1850,8 +1850,9 @@ mod tests {
                 "#!/bin/sh\n\
 exec /mnt/us/scribe-app/bin/scribe-lifecycle --host \\\n\
   --service com.markrai.ignite \\\n\
+  --experimental-display-monitor \\\n\
   --child /mnt/us/scribe-app/bin/scribe-app -- \\\n\
-  --confirm-write --data-dir /mnt/us/scribe-data \\\n\
+  --confirm-write --reader-display-library --data-dir /mnt/us/scribe-data \\\n\
   --sync-dir /mnt/us/scribe-app/state/sync \\\n\
   --device-dir /mnt/us/scribe-app/state/device\n",
             );
@@ -1888,6 +1889,8 @@ exec /mnt/us/scribe-app/bin/scribe-lifecycle --host \\\n\
             for name in [
                 "assets/licenses/noto-emoji/OFL.txt",
                 "assets/licenses/source-sans-3/OFL.txt",
+                "assets/licenses/ignite/LICENSE",
+                "assets/licenses/ignite/NOTICES.txt",
                 "lib/install-runtime.sh",
                 "lib/uninstall-runtime.sh",
                 "lib/backup-runtime.sh",

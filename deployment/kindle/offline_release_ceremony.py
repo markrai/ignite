@@ -69,6 +69,8 @@ from production_trust_boundary import (  # noqa: E402
     authenticate_publication_chain_with_key,
     build_publication_binding,
     parse_binding,
+    parse_binding_signature,
+    parse_release_signature,
     sign_publication_binding,
     sign_release_manifest,
 )
@@ -952,6 +954,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"output_dir={written['output_dir']}")
             print(f"receipt={written['receipt']}")
             print(f"promote_authenticated_assets_dir={written['promote_assets_dir']}")
+            # Public signature values for release-promote.yml (kindle_signature and
+            # kindle_binding_signature). Signatures are not secret; no key material.
+            names = release_asset_basenames(version_from_tag(args.tag))
+            release_sig = parse_release_signature(
+                (written["output_dir"] / names["release_signature"]).read_bytes()
+            )
+            binding_sig = parse_binding_signature(
+                (written["promote_assets_dir"] / names["binding_signature"]).read_bytes()
+            )
+            print(f"promote_input_kindle_signature={release_sig.hex()}")
+            print(f"promote_input_kindle_binding_signature={binding_sig.hex()}")
             print("github_mutation=false")
             print("ci_provenance_established_by_this_ceremony=false")
             print("production_promotion_ready=false")

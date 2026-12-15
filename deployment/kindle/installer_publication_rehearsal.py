@@ -166,6 +166,8 @@ INSTALLER_OWNED_NEW_RELATIVE: tuple[str, ...] = (
     "scribe-app/assets/licenses/noto-emoji/DESCRIPTION.en_us.html.new",
     "scribe-app/assets/licenses/noto-emoji/upstream_info.md.new",
     "scribe-app/assets/licenses/source-sans-3/OFL.txt.new",
+    "scribe-app/assets/licenses/ignite/LICENSE.new",
+    "scribe-app/assets/licenses/ignite/NOTICES.txt.new",
     "scribe-app/tools/ignite-release/lib/install-runtime.sh.new",
     "scribe-app/tools/ignite-release/lib/uninstall-runtime.sh.new",
     "scribe-app/tools/ignite-release/lib/backup-runtime.sh.new",

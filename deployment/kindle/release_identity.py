@@ -15,9 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 RECEIPT_HEADER = "IGNITE_RELEASE_ACQUISITION_RECEIPT_V1"
-RECEIPT_SCHEMA = "1"
+RECEIPT_SCHEMA = "2"  # 2: corresponding-source artifact (FT.5B.3)
 IDENTITY_HEADER = "IGNITE_RELEASE_IDENTITY_V1"
-IDENTITY_SCHEMA = "1"
+IDENTITY_SCHEMA = "2"
 RECEIPT_BASENAME = "acquisition.receipt.v1"
 IDENTITY_BASENAME = "release-identity.v1"
 
@@ -28,6 +28,7 @@ EXPECTED_BRANCH = "main"
 KINDLE_ARTIFACT = "ignite-kindle-release"
 MEASUREMENTS_ARTIFACT = "ignite-kindle-packaging-measurements"
 LINUX_ARTIFACT = "ignite-server-linux-release"
+SOURCE_ARTIFACT = "ignite-source-release"
 
 MAX_RECEIPT_BYTES = 64 * 1024
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -66,6 +67,7 @@ class ReleaseIdentity:
     kindle_artifact: ArtifactRecord
     measurements_artifact: ArtifactRecord
     linux_artifact: ArtifactRecord
+    source_artifact: ArtifactRecord
     scriptlet_name: str
     scriptlet_bytes: int
     scriptlet_sha256: str
@@ -76,6 +78,10 @@ class ReleaseIdentity:
     linux_bundle_bytes: int
     linux_bundle_sha256: str
     linux_checksum_sha256: str
+    source_archive_name: str
+    source_archive_bytes: int
+    source_archive_sha256: str
+    source_checksum_sha256: str
     association_cross_checked: bool = False
     selection_policy: str = "explicit-run-id"
     extra: tuple[str, ...] = field(default_factory=tuple)
@@ -106,6 +112,9 @@ class ReleaseIdentity:
             ("linux_bundle", self.linux_bundle_sha256),
             ("scriptlet_checksum", self.scriptlet_checksum_sha256),
             ("linux_checksum", self.linux_checksum_sha256),
+            ("source_archive", self.source_archive_sha256),
+            ("source_checksum", self.source_checksum_sha256),
+            ("source_artifact", self.source_artifact.digest_sha256),
             ("kindle_artifact", self.kindle_artifact.digest_sha256),
             ("measurements_artifact", self.measurements_artifact.digest_sha256),
             ("linux_artifact", self.linux_artifact.digest_sha256),
@@ -118,12 +127,15 @@ class ReleaseIdentity:
             raise ReleaseIdentityError("measurements artifact name mismatch")
         if self.linux_artifact.name != LINUX_ARTIFACT:
             raise ReleaseIdentityError("linux artifact name mismatch")
+        if self.source_artifact.name != SOURCE_ARTIFACT:
+            raise ReleaseIdentityError("source artifact name mismatch")
         ids = {
             self.kindle_artifact.artifact_id,
             self.measurements_artifact.artifact_id,
             self.linux_artifact.artifact_id,
+            self.source_artifact.artifact_id,
         }
-        if len(ids) != 3:
+        if len(ids) != 4:
             raise ReleaseIdentityError("duplicate GitHub artifact identities")
         if self.scriptlet_name != f"Install Ignite v{self.version}.sh":
             raise ReleaseIdentityError("scriptlet name mismatch")
@@ -131,6 +143,8 @@ class ReleaseIdentity:
             f"ignite-server-{self.version}-linux-x86_64.tar.gz"
         ):
             raise ReleaseIdentityError("linux bundle name mismatch")
+        if self.source_archive_name != f"ignite-{self.version}-source.tar.gz":
+            raise ReleaseIdentityError("source archive name mismatch")
 
     def to_lines(self, *, header: str, schema: str) -> list[str]:
         self.validate()
@@ -160,6 +174,10 @@ class ReleaseIdentity:
                 f"artifact={self.linux_artifact.name}|id={self.linux_artifact.artifact_id}"
                 f"|extracted_tree_sha256={self.linux_artifact.digest_sha256}"
             ),
+            (
+                f"artifact={self.source_artifact.name}|id={self.source_artifact.artifact_id}"
+                f"|extracted_tree_sha256={self.source_artifact.digest_sha256}"
+            ),
             f"scriptlet={self.scriptlet_name}",
             f"scriptlet_bytes={self.scriptlet_bytes}",
             f"scriptlet_sha256={self.scriptlet_sha256}",
@@ -170,6 +188,10 @@ class ReleaseIdentity:
             f"linux_bundle_bytes={self.linux_bundle_bytes}",
             f"linux_bundle_sha256={self.linux_bundle_sha256}",
             f"linux_checksum_sha256={self.linux_checksum_sha256}",
+            f"source_archive={self.source_archive_name}",
+            f"source_archive_bytes={self.source_archive_bytes}",
+            f"source_archive_sha256={self.source_archive_sha256}",
+            f"source_checksum_sha256={self.source_checksum_sha256}",
             f"association_cross_checked={'true' if self.association_cross_checked else 'false'}",
             "artifact_digest_kind=extracted-tree-sha256-not-github-archive-digest",
             "github_api_provenance=associated-not-cryptographic-attestation",
@@ -238,7 +260,7 @@ def parse_acquisition_receipt(raw: bytes) -> ReleaseIdentity:
     if not text.endswith("\n"):
         raise ReleaseIdentityError("acquisition receipt must end with LF")
     lines = text[:-1].split("\n")
-    if len(lines) < 28 or lines[0] != RECEIPT_HEADER or lines[1] != f"schema={RECEIPT_SCHEMA}":
+    if len(lines) < 33 or lines[0] != RECEIPT_HEADER or lines[1] != f"schema={RECEIPT_SCHEMA}":
         raise ReleaseIdentityError("unsupported acquisition receipt schema")
 
     by_key: dict[str, str] = {}
@@ -265,6 +287,10 @@ def parse_acquisition_receipt(raw: bytes) -> ReleaseIdentity:
         "linux_bundle_bytes=",
         "linux_bundle_sha256=",
         "linux_checksum_sha256=",
+        "source_archive=",
+        "source_archive_bytes=",
+        "source_archive_sha256=",
+        "source_checksum_sha256=",
         "association_cross_checked=",
     )
     # Emitted by to_lines(); must not be double-counted via extras.
@@ -295,10 +321,10 @@ def parse_acquisition_receipt(raw: bytes) -> ReleaseIdentity:
         if not matched:
             extras.append(line)
 
-    if len(artifacts) != 3:
-        raise ReleaseIdentityError("acquisition receipt must list exactly three artifacts")
+    if len(artifacts) != 4:
+        raise ReleaseIdentityError("acquisition receipt must list exactly four artifacts")
     by_name = {a.name: a for a in artifacts}
-    for required in (KINDLE_ARTIFACT, MEASUREMENTS_ARTIFACT, LINUX_ARTIFACT):
+    for required in (KINDLE_ARTIFACT, MEASUREMENTS_ARTIFACT, LINUX_ARTIFACT, SOURCE_ARTIFACT):
         if required not in by_name:
             raise ReleaseIdentityError(f"missing artifact record: {required}")
 
@@ -315,6 +341,7 @@ def parse_acquisition_receipt(raw: bytes) -> ReleaseIdentity:
         kindle_artifact=by_name[KINDLE_ARTIFACT],
         measurements_artifact=by_name[MEASUREMENTS_ARTIFACT],
         linux_artifact=by_name[LINUX_ARTIFACT],
+        source_artifact=by_name[SOURCE_ARTIFACT],
         scriptlet_name=by_key["scriptlet"],
         scriptlet_bytes=int(by_key["scriptlet_bytes"]),
         scriptlet_sha256=by_key["scriptlet_sha256"],
@@ -325,6 +352,10 @@ def parse_acquisition_receipt(raw: bytes) -> ReleaseIdentity:
         linux_bundle_bytes=int(by_key["linux_bundle_bytes"]),
         linux_bundle_sha256=by_key["linux_bundle_sha256"],
         linux_checksum_sha256=by_key["linux_checksum_sha256"],
+        source_archive_name=by_key["source_archive"],
+        source_archive_bytes=int(by_key["source_archive_bytes"]),
+        source_archive_sha256=by_key["source_archive_sha256"],
+        source_checksum_sha256=by_key["source_checksum_sha256"],
         association_cross_checked=by_key["association_cross_checked"] == "true",
         selection_policy=by_key["selection_policy"],
         extra=tuple(extras),

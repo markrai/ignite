@@ -142,7 +142,7 @@ scribe-app --inspect-installed-slot-binding \
   --release-manifest ABSOLUTE_MANIFEST \
   --release-manifest-signature ABSOLUTE_SIGNATURE \
   --capabilities ABSOLUTE_CAPABILITIES \
-  --component ROLE=ABSOLUTE_PATH ...exactly 22 roles...
+  --component ROLE=ABSOLUTE_PATH ...exactly 24 roles...
 ```
 
 There are no production-path defaults. Roots must be absolute, traversal-free, distinct, and

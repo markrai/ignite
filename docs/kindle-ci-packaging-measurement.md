@@ -56,7 +56,7 @@ Required fields:
 - `scriptlet_artifact`, `scriptlet_bytes`, `scriptlet_sha256`
 - `payload_dirname`, `package_profile_sha256`, `archive_sha256`
 - `equivalence_result=pass`
-- `component_role_count=22`
+- `component_role_count=24`
 - Exactly 22 `component=` lines in `COMPONENT_ROLES` order
 - Optional operator/CI fields: `source_revision` (40 hex), `workflow_run_id`
 
@@ -186,8 +186,10 @@ python deployment/kindle/offline_packaging_handoff.py rehearse-fixture \
 
 1. Production key ceremony and pin transcription.
 2. Private-key custody / operator identities.
-3. How signed evidence/binding reach `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR`.
-4. Wiring any external upload/download into `release-promote.yml`.
+3. ~~How signed evidence/binding reach `IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR`~~ — decided
+   in FT.5B.3a: promotion downloads this measurement artifact from the promoted run,
+   rebuilds evidence + binding from it and takes only the binding signature as input.
+4. ~~Wiring any external upload/download into `release-promote.yml`~~ — not needed; none added.
 
 Until those are approved, production promote remains blocked (`UNPROVISIONED`
 and/or missing handoff configuration). Fixture rehearsal never sets

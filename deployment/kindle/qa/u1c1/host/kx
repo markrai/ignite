@@ -1,0 +1,3 @@
+#!/bin/sh
+# kx 'cmd' : one-off device command (logged by caller)
+timeout ${KX_TIMEOUT:-60} ssh -o BatchMode=yes -o ConnectTimeout=20 root@kindle "$1" 2>&1 | grep -v 'post-quantum\|store now\|openssh.com/pq'

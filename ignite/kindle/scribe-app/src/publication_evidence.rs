@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn embedded_contract_has_twenty_two_roles() {
-        assert_eq!(embedded_contract_role_count().unwrap(), 22);
+        assert_eq!(embedded_contract_role_count().unwrap(), 24);
         // Working tree + CI checkout must embed LF (see .gitattributes eol=lf).
         assert!(
             !CONTRACT_BYTES.contains('\r'),
@@ -551,8 +551,8 @@ mod tests {
         let crlf = lf.replace('\n', "\r\n");
         let from_lf = parse_contract_table(&lf).expect("LF contract");
         let from_crlf = parse_contract_table(&crlf).expect("CRLF contract");
-        assert_eq!(from_lf.len(), 22);
-        assert_eq!(from_crlf.len(), 22);
+        assert_eq!(from_lf.len(), 24);
+        assert_eq!(from_crlf.len(), 24);
         assert_eq!(from_lf[0].role, from_crlf[0].role);
         assert_eq!(from_lf[0].presence_policy, from_crlf[0].presence_policy);
         assert_eq!(from_lf.last().unwrap().role, from_crlf.last().unwrap().role);

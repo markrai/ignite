@@ -222,7 +222,33 @@ impl KindleTransport {
         Ok((r.marker, r.collision_test))
     }
 
-    /// GC16 (non-full) of one UI rect: keyboard typing only.
+    /// GC16 partial update of the whole panel (immersive reader page turns): only pixels that
+    /// change transition, so there is no full-screen flash.
+    #[cfg(feature = "reader")]
+    fn refresh_partial_screen(&mut self) -> Result<(u32, u32), String> {
+        let mx = self.full_rect()?;
+        let r = self.fb.send_update_wait(mx).map_err(|e| e.to_string())?;
+        Ok((r.marker, r.collision_test))
+    }
+
+    /// GC16 (non-full) of one reader-controls rect, reporting `(marker, collision)` so the
+    /// reader can act on a collision; `None` when the rect is off screen.
+    #[cfg(feature = "reader")]
+    fn refresh_rect_reported(&mut self, rect: Rect) -> Result<Option<(u32, u32)>, String> {
+        let Some(r) = rect.clamp_to(&self.geometry) else {
+            return Ok(None);
+        };
+        let mx = MxcfbRect {
+            top: r.y,
+            left: r.x,
+            width: r.w,
+            height: r.h,
+        };
+        let r = self.fb.send_update_wait(mx).map_err(|e| e.to_string())?;
+        Ok(Some((r.marker, r.collision_test)))
+    }
+
+    /// GC16 (non-full) of one UI rect: keyboard typing.
     fn refresh_rect(&mut self, rect: Rect) -> Result<(), String> {
         let Some(r) = rect.clamp_to(&self.geometry) else {
             return Ok(());
@@ -382,6 +408,7 @@ impl KindleTransport {
         &mut self,
         action: SideButtonAction,
         update: &crate::software_update::SoftwareUpdateState,
+        experiments: prefs::Experiments,
         dialog: Option<&DialogSpec>,
     ) -> Result<(), String> {
         self.chrome_on_panel = false;
@@ -390,6 +417,7 @@ impl KindleTransport {
             &self.geometry,
             action,
             update,
+            experiments,
         )?;
         if let Some(spec) = dialog {
             render_dialog(self.fb.as_slice_mut(), &self.geometry, spec)?;
@@ -2450,6 +2478,9 @@ struct UiExec<'a> {
     overlay: &'a mut TouchOverlayDirty,
     cached_move_ids: &'a mut Option<HashSet<String>>,
     last_move_undo: &'a mut Option<MoveCommit>,
+    /// FT.4D.2b: experimental Ignite TV casting (application-scoped).
+    #[cfg(feature = "experimental_roku_cast")]
+    cast: &'a mut crate::cast::service::CastService,
 }
 
 /// One "Import all" run: the eligible sources still to import plus running totals.
@@ -3335,6 +3366,7 @@ fn present_ui(
             ctrl.transport_mut().render_preferences(
                 x.ui.side_button,
                 &x.ui.software_update,
+                x.ui.experiments,
                 dialog.as_ref(),
             )
         }
@@ -3944,6 +3976,22 @@ fn execute_ui_command(
                 x.ui.show_error("The side button setting couldn't be saved.");
             } else {
                 println!("side_button={:?}", update.action);
+            }
+            present_ui(x, ctrl, None)
+        }
+        #[cfg(feature = "experimental_roku_cast")]
+        UiCommand::SetExperiments(next) => {
+            // Turning the experiment on only allows casting; nothing connects until the user
+            // starts a session from CAST in the reader. Turning it off stops any discovery and
+            // session at once (bounded).
+            let (active, error) = prefs::apply_experiments(x.ui.experiments, x.prefs_path, next);
+            x.ui.experiments = active;
+            x.cast.set_experiments(active);
+            if let Some(e) = error {
+                eprintln!("preferences_save_failed detail={e}");
+                x.ui.show_error("The experiment setting couldn't be saved.");
+            } else {
+                println!("experiments roku_cast={}", active.roku_cast);
             }
             present_ui(x, ctrl, None)
         }
@@ -4586,7 +4634,11 @@ pub fn run_page_session(
     }
     let mut display_rx = DisplayEventReceiver::new(Arc::clone(&display_counters));
     #[cfg(feature = "reader")]
-    let reader_authority_source = crate::display_events::ReaderDisplaySource::Standalone;
+    let reader_authority_source = if cfg.display_events_stdin {
+        crate::display_events::ReaderDisplaySource::Hosted
+    } else {
+        crate::display_events::ReaderDisplaySource::Standalone
+    };
 
     // Move exclusively-owned grabbed source into the input pump thread.
     let mut src = InputPump::start(raw_src);
@@ -4763,6 +4815,10 @@ pub fn run_page_session(
     }
     let prefs_path = prefs::preferences_path(cfg.sync_dir.as_deref(), cfg.device_dir.as_deref());
     ui.side_button = prefs::load_side_button(&prefs_path);
+    #[cfg(feature = "experimental_roku_cast")]
+    {
+        ui.experiments = prefs::load_experiments(&prefs_path);
+    }
     if product_sync {
         ui.enable_sync();
     }
@@ -4841,6 +4897,19 @@ pub fn run_page_session(
     let mut paper_gate_generation: u64 = 0;
     let mut update_check: Option<UpdateCheckJob> = None;
     let mut download_job: Option<UpdateDownloadJob> = None;
+    // FT.4D.2b: experimental Ignite TV casting, application-scoped so a session outlives each
+    // book. Idle until the user opens CAST in the reader; nothing connects at launch. Pairing
+    // keys live in root-only internal storage (FT.4D RC), never beside preferences.json on
+    // USB-visible storage; a file left there by an earlier build is moved once.
+    #[cfg(feature = "experimental_roku_cast")]
+    let mut cast_service = {
+        let state = prefs_path.parent().unwrap_or(Path::new("."));
+        crate::cast::service::CastService::with_storage(
+            crate::cast::pairing::protected_dir_for(state),
+            Some(state),
+            ui.experiments,
+        )
+    };
     let mut input_lag = crate::input_lag::InputLag::default();
     let mut last_stylus_us = 0u64;
     let mut sync_capture_max_us = 0u64;
@@ -4859,6 +4928,8 @@ pub fn run_page_session(
                 authority_source: reader_authority_source,
                 calibration: &cal,
                 stop: &stop,
+                #[cfg(feature = "experimental_roku_cast")]
+                cast: Some(&mut cast_service),
             },
         );
         let result = result.and_then(|authority| {
@@ -5041,6 +5112,8 @@ pub fn run_page_session(
                     overlay: &mut overlay,
                     cached_move_ids: &mut cached_move_ids,
                     last_move_undo: &mut last_move_undo,
+                    #[cfg(feature = "experimental_roku_cast")]
+                    cast: &mut cast_service,
                 }
             };
         }
@@ -5094,6 +5167,17 @@ pub fn run_page_session(
                         {
                             continue;
                         }
+                        // Entry admission: without proven monitoring and an awake panel (e.g. a
+                        // host that sent no display-monitor snapshot) Books is refused rather
+                        // than entered; loss *after* entry remains fatal inside the reader.
+                        let entry = display_rx.reader_observation_for(reader_authority_source);
+                        if !entry.permits_presentation() {
+                            println!(
+                                "books_refused reason=display_authority_unavailable source={:?} monitored={} awake={}",
+                                entry.source, entry.watcher_alive, entry.awake
+                            );
+                            continue;
+                        }
                         touch_arb.cancel();
                         let result = reader_display::run_library(
                             paths,
@@ -5105,6 +5189,8 @@ pub fn run_page_session(
                                 authority_source: reader_authority_source,
                                 calibration: &cal,
                                 stop: &stop,
+                                #[cfg(feature = "experimental_roku_cast")]
+                                cast: Some(&mut cast_service),
                             },
                         );
                         let result = result.and_then(|authority| {
@@ -6414,6 +6500,9 @@ pub fn run_page_session(
             }
         }
     };
+    // Exit: end any casting session (bounded); the receiver clears the page when it closes.
+    #[cfg(feature = "experimental_roku_cast")]
+    cast_service.shutdown();
 
     let session_duration = session_start.elapsed();
     let final_active = ctrl.session.page_id().to_string();
@@ -6692,8 +6781,20 @@ pub fn default_config(
         protected.extend(production);
         protected.extend(sync_dir.as_deref());
         protected.extend(device_dir.as_deref());
-        let selection = reader_display::Launch::parse(args, &protected)?;
-        if selection.0.is_some() || selection.1.is_some() {
+        let selection = match reader_display::Launch::parse(args, &protected) {
+            // A hosted launch is the installed app: an absent or unusable reader root must never
+            // prevent notebooks from starting. Books is simply not offered for this session.
+            Err(error) if display_events_stdin => {
+                eprintln!("reader_library_unavailable detail={error}");
+                (None, None)
+            }
+            other => other?,
+        };
+        // Standalone developer sessions run beside an installed app, so their replica-local state
+        // must be disposable and separate from production (physical finding D2). A hosted launch
+        // *is* the installed app: its --device-dir/--sync-dir are its own state, supplied by the
+        // lifecycle host. The reader root is still validated against every protected root above.
+        if (selection.0.is_some() || selection.1.is_some()) && !display_events_stdin {
             crate::reader_engine::app::validate_display_state_roots(
                 device_dir.as_deref(),
                 sync_dir.as_deref(),
@@ -6783,5 +6884,77 @@ mod idle_clock_tests {
     #[test]
     fn touch_drain_with_items_requires_fresh_clock() {
         assert_eq!(touch_tick_ms(42, true, || 142), 142);
+    }
+}
+
+#[cfg(all(test, feature = "reader"))]
+mod hosted_reader_config_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ignite-hosted-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn launch(app: &Path, reader: &Path, hosted: bool) -> Vec<String> {
+        let mut args = vec![
+            "--confirm-write".to_owned(),
+            "--data-dir".to_owned(),
+            app.join("data").to_string_lossy().into_owned(),
+            "--device-dir".to_owned(),
+            app.join("state/device").to_string_lossy().into_owned(),
+            "--reader-display-library".to_owned(),
+            "--reader-display-root".to_owned(),
+            reader.to_string_lossy().into_owned(),
+        ];
+        if hosted {
+            args.push("--display-events-stdin".to_owned());
+        }
+        args
+    }
+
+    #[test]
+    fn hosted_library_uses_the_installed_app_state_and_keeps_notebooks_on_reader_failure() {
+        let app = temp("app");
+        std::fs::create_dir_all(app.join("data")).unwrap();
+        std::fs::create_dir_all(app.join("state/device")).unwrap();
+        let reader = temp("reader");
+        std::fs::create_dir_all(reader.join("books")).unwrap();
+
+        let cfg = default_config(8000, false, &launch(&app, &reader, true)).unwrap();
+        assert!(cfg.display_events_stdin);
+        assert!(cfg.reader_library.is_some());
+
+        // Missing reader root: a hosted launch still starts (notebooks only).
+        let missing = reader.join("absent");
+        let cfg = default_config(8000, false, &launch(&app, &missing, true)).unwrap();
+        assert!(cfg.reader_library.is_none());
+
+        // The reader root may never overlap notebook data, even when hosted.
+        let cfg = default_config(8000, false, &launch(&app, &app.join("data"), true)).unwrap();
+        assert!(cfg.reader_library.is_none());
+
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(reader);
+    }
+
+    #[test]
+    fn standalone_library_keeps_disposable_state_root_validation() {
+        let app = temp("app");
+        std::fs::create_dir_all(app.join("data")).unwrap();
+        std::fs::create_dir_all(app.join("state/device")).unwrap();
+        let reader = temp("reader");
+        std::fs::create_dir_all(reader.join("books")).unwrap();
+        // Device directory inside notebook data is refused for a standalone session.
+        let mut args = launch(&app, &reader, false);
+        let device = args.iter().position(|a| a == "--device-dir").unwrap() + 1;
+        let nested = app.join("data/device");
+        std::fs::create_dir_all(&nested).unwrap();
+        args[device] = nested.to_string_lossy().into_owned();
+        assert!(default_config(8000, false, &args).is_err());
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(reader);
     }
 }

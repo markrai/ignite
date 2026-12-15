@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::coordinator::{CoordinatorError, Event, ReaderCoordinator, SavePolicy};
+use super::fixed::Frame;
 use super::session::PageLayout;
 use super::worker::{DisplayToken, PageRequestId};
 
@@ -183,8 +184,33 @@ impl ReaderMode {
         width: u32,
         height: u32,
     ) -> Result<PageRequestId, ModeError> {
+        self.request_framed_page(page, width, height, Frame::FIT)
+    }
+
+    /// Requests page `page` framed by `frame` (fixed layouts, FT.4B).
+    pub fn request_framed_page(
+        &mut self,
+        page: u32,
+        width: u32,
+        height: u32,
+        frame: Frame,
+    ) -> Result<PageRequestId, ModeError> {
         self.require_active()?;
-        Ok(self.coordinator.request_page(page, width, height)?)
+        Ok(self
+            .coordinator
+            .request_framed_page(page, width, height, frame)?)
+    }
+
+    /// Re-lays out the open book (see [`ReaderCoordinator::relayout`]); `Busy` until idle.
+    pub fn relayout(&mut self, layout: PageLayout) -> Result<(), ModeError> {
+        self.require_active()?;
+        Ok(self.coordinator.relayout(layout)?)
+    }
+
+    /// Cancels outstanding page work and makes a pending position save due now.
+    pub fn quiesce(&mut self) {
+        self.coordinator.cancel_page();
+        self.coordinator.request_flush();
     }
 
     pub fn suspend_work(&mut self) {
@@ -263,8 +289,11 @@ impl ReaderMode {
 pub mod diagnostic;
 pub mod display;
 pub mod gesture;
+pub mod label;
 pub mod library;
 pub mod preferences;
+pub mod reader_ui;
+pub mod settings;
 
 #[cfg(test)]
 mod tests;

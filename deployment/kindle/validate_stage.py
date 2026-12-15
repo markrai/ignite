@@ -33,6 +33,8 @@ PAYLOAD_REQUIRED_RELATIVE = [
     "assets/scribe-icon.png",
     "assets/licenses/noto-emoji/OFL.txt",
     "assets/licenses/source-sans-3/OFL.txt",
+    "assets/licenses/ignite/LICENSE",
+    "assets/licenses/ignite/NOTICES.txt",
     "lib/install-runtime.sh",
     "lib/uninstall-runtime.sh",
     "lib/backup-runtime.sh",

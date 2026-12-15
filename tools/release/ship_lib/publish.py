@@ -21,9 +21,14 @@ def canonical_nine_file_names(
     version: str,
     linux_bundle_name: str,
 ) -> list[str]:
-    """Exact nine-file GitHub Release inventory for a Kindle authenticated publish."""
+    """Exact GitHub Release inventory for a Kindle authenticated publish.
+
+    Historically nine files; FT.5B.3 adds the complete corresponding source pair (eleven).
+    """
     return sorted(
         [
+            f"ignite-{version}-source.tar.gz",
+            f"ignite-{version}-source.tar.gz.sha256",
             f"Install Ignite v{version}.sh",
             f"Install Ignite v{version}.sha256",
             f"ignite-kindle-v{version}.manifest",
@@ -174,6 +179,16 @@ def _relative_files(directory: Path) -> set[str]:
     return found
 
 
+# promote-release.sh verify requires exactly these from the CI measurements artifact.
+PROMOTE_MEASUREMENT_FILES = (
+    "ignite-kindle-ci-packaging-measurement.v1",
+    "ignite-kindle-component-profile-package.v1",
+    "sfx-payload-equivalence.v1",
+    "artifact-association.v1",
+    "production-armv7.txt",
+)
+
+
 def _refuse_seed_contamination(
     directory: Path, expected: set[str], *, label: str
 ) -> None:
@@ -194,6 +209,10 @@ def seed_promote_work_from_acquired(*, acquired, work_dir: Path) -> None:
     Layout:
       $WORK/kindle/<scriptlet> + .sha256
       $WORK/linux/<linux bundle> + .sha256
+      $WORK/source/<source archive> + .sha256   (FT.5B.3)
+      $WORK/measurements/<CI packaging measurement, package profile,
+                          equivalence report, association, ARM verification> (promotion rebuilds the
+                          publication evidence and binding from these)
 
     Does not rebuild artifacts. Refuses to overwrite an existing seeded tree with
     different bytes. Refuses when unexpected (cross-version) files are already
@@ -203,15 +222,25 @@ def seed_promote_work_from_acquired(*, acquired, work_dir: Path) -> None:
     identity = acquired.identity
     kindle_dir = work_dir / "kindle"
     linux_dir = work_dir / "linux"
+    source_dir = work_dir / "source"
+    measurements_dir = work_dir / "measurements"
     scriptlet_name = identity.scriptlet_name
     scriptlet_sum = f"Install Ignite v{identity.version}.sha256"
     linux_name = identity.linux_bundle_name
     linux_sum = f"{linux_name}.sha256"
     expected_kindle = {scriptlet_name, scriptlet_sum}
     expected_linux = {linux_name, linux_sum}
+    source_name = identity.source_archive_name
+    source_sum = f"{source_name}.sha256"
+    expected_source = {source_name, source_sum}
+    expected_measurements = set(PROMOTE_MEASUREMENT_FILES)
 
     _refuse_seed_contamination(kindle_dir, expected_kindle, label="kindle")
     _refuse_seed_contamination(linux_dir, expected_linux, label="linux")
+    _refuse_seed_contamination(source_dir, expected_source, label="source")
+    _refuse_seed_contamination(
+        measurements_dir, expected_measurements, label="measurements"
+    )
 
     src_scriptlet = acquired.ci_artifacts / scriptlet_name
     if not src_scriptlet.is_file():
@@ -229,12 +258,28 @@ def seed_promote_work_from_acquired(*, acquired, work_dir: Path) -> None:
     src_linux_sum = acquired.linux_dir / linux_sum
     if not src_linux.is_file() or not src_linux_sum.is_file():
         raise ShipError("acquired Linux bundle or checksum missing for promote seed")
+    src_source = acquired.source_dir / source_name
+    src_source_sum = acquired.source_dir / source_sum
+    if not src_source.is_file() or not src_source_sum.is_file():
+        raise ShipError("acquired source archive or checksum missing for promote seed")
+
+    src_measurements = {}
+    for name in PROMOTE_MEASUREMENT_FILES:
+        matches = [
+            p for p in acquired.ci_artifacts.rglob(name) if p.is_file() and not p.is_symlink()
+        ]
+        if len(matches) != 1:
+            raise ShipError(f"cannot locate acquired packaging measurement file {name}")
+        src_measurements[measurements_dir / name] = matches[0]
 
     mapping = {
+        **src_measurements,
         kindle_dir / scriptlet_name: src_scriptlet,
         kindle_dir / scriptlet_sum: src_sum,
         linux_dir / linux_name: src_linux,
         linux_dir / linux_sum: src_linux_sum,
+        source_dir / source_name: src_source,
+        source_dir / source_sum: src_source_sum,
     }
     for dest, src in mapping.items():
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +296,11 @@ def seed_promote_work_from_acquired(*, acquired, work_dir: Path) -> None:
 
     _refuse_seed_contamination(kindle_dir, expected_kindle, label="kindle")
     _refuse_seed_contamination(linux_dir, expected_linux, label="linux")
+    _refuse_seed_contamination(source_dir, expected_source, label="source")
+    if _relative_files(source_dir) != expected_source:
+        raise ShipError("promote work source seed mismatch")
+    if _relative_files(measurements_dir) != expected_measurements:
+        raise ShipError("promote work measurements seed mismatch")
     have_kindle = _relative_files(kindle_dir)
     have_linux = _relative_files(linux_dir)
     if have_kindle != expected_kindle:
@@ -517,9 +567,9 @@ def verify_published_release(
             "exact expected asset inventory is required for publication verification"
         )
     expected = sorted(expected_asset_names)
-    if len(expected) != 9:
+    if len(expected) != 11:
         raise ShipError(
-            f"expected exactly nine published assets, got {len(expected)}: {expected}"
+            f"expected exactly eleven published assets, got {len(expected)}: {expected}"
         )
     if expected_digests is None and local_asset_dir is not None:
         expected_digests = local_asset_digests(local_asset_dir, expected)

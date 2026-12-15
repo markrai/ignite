@@ -326,7 +326,7 @@ impl Book {
     }
 
     /// The units of one page, in MuPDF's reading order.
-    fn page_units(&self, page: u32) -> Result<Vec<char>, ReaderError> {
+    pub(super) fn page_units(&self, page: u32) -> Result<Vec<char>, ReaderError> {
         let index = i32::try_from(page).map_err(|_| ReaderError("page index too large".into()))?;
         let text = self
             .doc

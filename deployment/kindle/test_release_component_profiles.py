@@ -125,11 +125,17 @@ def test_retained_future_layout_matches_slot_inspector_basenames() -> None:
             "recovery-provenance",
             "recovery-version",
             "registration-source",
+            # Shared licence files (FT.5B.3): never retained with A; the Rust inspector has no
+            # RetainedA arm for them.
+            "license-ignite",
+            "notices-ignite",
         }:
             if role == "registration-source":
                 assert dest == "APP/previous-release/appreg-handler.sql"
             else:
                 assert dest == "-"
+            if role in {"license-ignite", "notices-ignite"}:
+                assert f'"{role}"' not in block
             continue
         assert dest.startswith("APP/previous-release/")
         base = dest.split("/", 2)[-1]

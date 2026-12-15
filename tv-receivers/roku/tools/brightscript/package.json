@@ -1,0 +1,10 @@
+{
+  "name": "ignite-tv-brightscript-check",
+  "private": true,
+  "description": "Pinned BrightScript/SceneGraph compiler for validating the Ignite TV receiver. Never shipped.",
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "brighterscript": "0.73.8",
+    "@rokucommunity/brs": "0.47.6"
+  }
+}

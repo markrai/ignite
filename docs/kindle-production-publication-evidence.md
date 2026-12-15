@@ -32,9 +32,9 @@ scriptlet_bytes=<canonical decimal>
 scriptlet_sha256=<64 lowercase hex>
 payload_dirname=Ignite-Kindle-X.Y.Z
 package_profile_sha256=<64 lowercase hex>
-component_role_count=22
+component_role_count=24
 component=<role>|file|<size>|<sha256>|<class>|<mode>|<mapping>
-… (exactly 22 roles, fixed order) …
+… (exactly 24 roles, fixed order) …
 publisher_authentication_scope=production-pin-required
 ```
 
@@ -170,11 +170,13 @@ qualification boundary.
 
 ## 10. Remaining blockers
 
-1. Provision real production Ed25519 public key (maintainer ceremony; see
-   [`kindle-authenticated-release-publication.md`](kindle-authenticated-release-publication.md)).
-2. Complete offline handoff of evidence + binding into promote
-   (`IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR`). Preflight/gate exists; production
-   publication remains fail-closed while the pin is `UNPROVISIONED`.
+1. ~~Provision real production Ed25519 public key~~ — provisioned since 0.9.15
+   (`tools/release/kindle-release-public-key.hex`); the maintainer still has to show
+   possession of the private key offline ([`release-packaging.md`](release-packaging.md#verify-production-key-possession-offline)).
+2. ~~Complete offline handoff of evidence + binding into promote~~ — resolved in FT.5B.3a:
+   promotion rebuilds evidence + binding from the CI run's own measurement and takes the
+   binding signature as a workflow input (see
+   [`kindle-authenticated-release-publication.md`](kindle-authenticated-release-publication.md) §5).
 3. Decide CI retention of packaging measurement inputs for the offline ceremony.
 4. Hardware ARMv7 confirmation of the production evidence validator.
 5. First real authenticated GitHub Release after pin provisioning.

@@ -100,6 +100,21 @@ impl DisplayMonitor {
         }
     }
 
+    /// Seed the initial display state from powerd's `state` property, read *after* both
+    /// subscriptions succeeded. Only `active` proves an awake panel and only the screensaver/suspend
+    /// states prove sleep; anything else (including `activeCoveron` or a failed read) stays unknown.
+    /// A transition already observed since subscription wins over the property read.
+    pub fn seed_from_power_state(&mut self, power_state: Option<&str>) {
+        if *self != Self::Unknown {
+            return;
+        }
+        *self = match power_state.map(str::trim) {
+            Some("active") => Self::Awake,
+            Some("screenSaver" | "readyToSuspend" | "suspended") => Self::Asleep,
+            _ => Self::Unknown,
+        };
+    }
+
     pub fn snapshot_line(self) -> &'static str {
         match self {
             Self::Unavailable => "display-monitor-v1 unavailable unknown",
@@ -136,6 +151,49 @@ mod tests {
         assert_eq!(monitor.snapshot_line(), "display-monitor-v1 ready asleep");
         monitor.observe(EVENT_EXITING_SCREENSAVER);
         assert_eq!(monitor.snapshot_line(), "display-monitor-v1 ready awake");
+    }
+
+    #[test]
+    fn initial_power_state_seeds_only_an_unobserved_monitor() {
+        let mut monitor = DisplayMonitor::from_subscriptions(true, true);
+        monitor.seed_from_power_state(Some("active"));
+        assert_eq!(monitor.snapshot_line(), "display-monitor-v1 ready awake");
+
+        for asleep in ["screenSaver", "readyToSuspend", "suspended"] {
+            let mut monitor = DisplayMonitor::from_subscriptions(true, true);
+            monitor.seed_from_power_state(Some(asleep));
+            assert_eq!(monitor, DisplayMonitor::Asleep, "{asleep}");
+        }
+        for unknown in [
+            None,
+            Some(""),
+            Some("activeCoveron"),
+            Some("ACTIVE"),
+            Some("awake"),
+        ] {
+            let mut monitor = DisplayMonitor::from_subscriptions(true, true);
+            monitor.seed_from_power_state(unknown);
+            assert_eq!(monitor, DisplayMonitor::Unknown, "{unknown:?}");
+        }
+
+        // A transition observed between subscription and the property read wins.
+        let mut monitor = DisplayMonitor::from_subscriptions(true, true);
+        monitor.observe(EVENT_GOING_TO_SCREENSAVER);
+        monitor.seed_from_power_state(Some("active"));
+        assert_eq!(monitor, DisplayMonitor::Asleep);
+        // Later events still override a seeded state.
+        let mut monitor = DisplayMonitor::from_subscriptions(true, true);
+        monitor.seed_from_power_state(Some("active"));
+        monitor.observe(EVENT_GOING_TO_SCREENSAVER);
+        assert_eq!(monitor, DisplayMonitor::Asleep);
+
+        // Missing subscription authority is never upgraded by a property read.
+        let mut monitor = DisplayMonitor::from_subscriptions(true, false);
+        monitor.seed_from_power_state(Some("active"));
+        assert_eq!(
+            monitor.snapshot_line(),
+            "display-monitor-v1 unavailable unknown"
+        );
     }
 
     #[test]

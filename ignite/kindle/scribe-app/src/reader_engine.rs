@@ -9,10 +9,12 @@
 //! the experimental [`location`] module turns a page into a layout-independent position and
 //! restores it after relayout or reopening. A host-only session composes that engine with the
 //! experimental position store. The worker owns the session on a dedicated thread.
-//! The Kindle app still has no reader UI.
+//! The reader UI (Books library and reader screens) lives in [`app`] and runs inside the app only
+//! in reader-enabled builds; [`typography`] styles reflowable books.
 
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -21,8 +23,24 @@ use sha2::{Digest, Sha256};
 
 pub mod app;
 pub mod coordinator;
+pub mod fixed;
 pub mod location;
 pub mod session;
+#[cfg(feature = "experimental_roku_cast")]
+pub mod tv;
+
+/// Returns memory freed by a closed document to the system (FT.4D RC). glibc keeps freed heap
+/// in each thread's arena, so a closed book or a stopped TV renderer would otherwise leave tens
+/// of MB resident (measured: +57 MB after a War and Peace TV renderer stopped, +0.4 MB after
+/// this). Call it on the worker thread that dropped the document, never on the UI thread.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only hands free pages back to the kernel; it has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+pub mod typography;
 pub mod worker;
 
 #[cfg(unix)]
@@ -32,10 +50,61 @@ pub const MAX_RENDER_DIMENSION: u32 = 2_480;
 pub const MAX_RENDER_PIXELS: u64 = 1_860 * 2_480;
 pub const MAX_RENDER_BYTES: u64 = MAX_RENDER_PIXELS;
 
+/// Most table-of-contents entries kept for one book.
+pub const MAX_CONTENTS_ENTRIES: usize = 1_024;
+/// Deepest table-of-contents level kept (0 is the top level).
+const MAX_CONTENTS_DEPTH: u8 = 5;
+/// Longest kept table-of-contents title, in characters.
+const MAX_CONTENTS_TITLE_CHARS: usize = 160;
+/// Most outline entries visited for one book (kept or skipped), bounding the walk over books
+/// whose outline is mostly external links or entries past the end.
+const MAX_CONTENTS_VISITS: usize = 8 * MAX_CONTENTS_ENTRIES;
+/// Most title bytes read from one outline entry before whitespace folding.
+const MAX_CONTENTS_TITLE_BYTES: usize = 4 * 1_024;
+/// Most in-book links kept for one page (FT.5A); further links on the page are ignored.
+pub const MAX_PAGE_LINKS: usize = 256;
+/// Most links examined on one page, kept or not.
+const MAX_PAGE_LINK_VISITS: usize = 4 * MAX_PAGE_LINKS;
+
+/// Bounds of one table-of-contents walk (see [`Book::contents`]).
+#[derive(Clone, Copy, Debug)]
+struct ContentsLimits {
+    entries: usize,
+    visits: usize,
+    depth: u8,
+}
+
+impl ContentsLimits {
+    const BOOK: Self = Self {
+        entries: MAX_CONTENTS_ENTRIES,
+        visits: MAX_CONTENTS_VISITS,
+        depth: MAX_CONTENTS_DEPTH,
+    };
+}
+
+/// One table-of-contents entry, resolved to a page of the current layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentsEntry {
+    pub title: String,
+    pub depth: u8,
+    pub page: u32,
+}
+
 const MAX_LAYOUT_DIMENSION_POINTS: f32 = 4_096.0;
 const MIN_LAYOUT_DIMENSION_POINTS: f32 = 1.0;
 const MIN_LAYOUT_EM_POINTS: f32 = 1.0;
 const MAX_LAYOUT_EM_POINTS: f32 = 512.0;
+
+/// An internal link on a rendered page (FT.5A): its area in the page image's pixels and the
+/// page of the current layout it leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageLink {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub page: u32,
+}
 
 /// A rendered page: `width * height` gray pixels, row-major, 0 = black, 255 = white.
 #[derive(Debug)]
@@ -230,6 +299,71 @@ impl Book {
         Ok(self.doc.is_reflowable()?)
     }
 
+    /// Styles a reflowable document (see [`typography::TextStyle`]). It takes effect at the next
+    /// [`Book::layout`]; fixed-layout documents ignore it. Styling is per document, so other
+    /// threads' documents are unaffected.
+    pub fn set_style(&mut self, style: &typography::TextStyle) -> Result<(), ReaderError> {
+        let css = style.user_css();
+        Ok(self.doc.style(style.book_styles, css.as_deref())?)
+    }
+
+    /// The table of contents under the current layout, in document order and bounded by
+    /// [`MAX_CONTENTS_ENTRIES`]. Entries without an in-book target are skipped. A reflowable book
+    /// without a usable outline gets one "Section N" entry per non-empty spine item instead.
+    ///
+    /// The walk itself is bounded on the Rust side: iterative, at most [`MAX_CONTENTS_DEPTH`]
+    /// levels deep, at most [`MAX_CONTENTS_VISITS`] entries visited and
+    /// [`MAX_CONTENTS_TITLE_BYTES`] read per title. MuPDF's native `fz_load_outline` still parses
+    /// the book's complete outline before the walk starts.
+    pub fn contents(&self) -> Result<Vec<ContentsEntry>, ReaderError> {
+        self.contents_within(ContentsLimits::BOOK)
+    }
+
+    fn contents_within(&self, limits: ContentsLimits) -> Result<Vec<ContentsEntry>, ReaderError> {
+        let page_count = self.page_count()?;
+        let mut entries = Vec::new();
+        let mut visits = 0usize;
+        let walked =
+            self.doc
+                .walk_outline(u32::from(limits.depth), MAX_CONTENTS_TITLE_BYTES, |item| {
+                    visits += 1;
+                    let page = item.dest.map(|dest| dest.loc.page_number);
+                    let title = contents_title(&item.title);
+                    if let Some(page) = page.filter(|page| *page < page_count) {
+                        if !title.is_empty() {
+                            entries.push(ContentsEntry {
+                                title,
+                                depth: item.depth.min(u32::from(limits.depth)) as u8,
+                                page,
+                            });
+                        }
+                    }
+                    if entries.len() >= limits.entries || visits >= limits.visits {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+        if walked.is_err() {
+            // An unreadable outline is treated like a missing one (spine sections below).
+            entries.clear();
+        }
+        if entries.is_empty() && self.is_reflowable()? {
+            let mut start = 0u32;
+            for (index, pages) in self.chapter_page_counts()?.into_iter().enumerate() {
+                if pages > 0 && start < page_count && entries.len() < limits.entries {
+                    entries.push(ContentsEntry {
+                        title: format!("Section {}", index + 1),
+                        depth: 0,
+                        page: start,
+                    });
+                }
+                start = start.saturating_add(pages);
+            }
+        }
+        Ok(entries)
+    }
+
     /// Lays out a reflowable document for a page of `width` x `height` points with a font size
     /// of `em` points. Fixed-layout documents ignore it.
     pub fn layout(&mut self, width: f32, height: f32, em: f32) -> Result<(), ReaderError> {
@@ -239,6 +373,61 @@ impl Book {
 
     pub fn page_count(&self) -> Result<u32, ReaderError> {
         page_count_from_mupdf(self.doc.page_count()?)
+    }
+
+    /// The internal links on page `index` of a reflowable document, in the pixels of that page
+    /// rendered whole at `width` x `height` (FT.5A). Only links to another page of the current
+    /// layout are kept; external links (web addresses) and unresolvable ones are dropped. Fixed
+    /// layouts return none. Bounded by [`MAX_PAGE_LINKS`].
+    pub fn page_links(
+        &self,
+        index: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<PageLink>, ReaderError> {
+        if !self.is_reflowable()? || width == 0 || height == 0 {
+            return Ok(Vec::new());
+        }
+        let page_count = self.page_count()?;
+        let number =
+            i32::try_from(index).map_err(|_| ReaderError("page index too large".into()))?;
+        let page = self.doc.load_page(number)?;
+        let bounds = page.bounds()?;
+        let (page_w, page_h) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+        if !(page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0) {
+            return Ok(Vec::new());
+        }
+        let (sx, sy) = (width as f32 / page_w, height as f32 / page_h);
+        let mut links = Vec::new();
+        for link in page.links()?.take(MAX_PAGE_LINK_VISITS) {
+            let Some(target) = link.dest.map(|dest| dest.loc.page_number) else {
+                continue;
+            };
+            if target >= page_count {
+                continue;
+            }
+            let r = link.bounds;
+            let x0 = ((r.x0 - bounds.x0) * sx).clamp(0.0, width as f32);
+            let y0 = ((r.y0 - bounds.y0) * sy).clamp(0.0, height as f32);
+            let x1 = ((r.x1 - bounds.x0) * sx).clamp(0.0, width as f32);
+            let y1 = ((r.y1 - bounds.y0) * sy).clamp(0.0, height as f32);
+            if !(x0.is_finite() && y0.is_finite() && x1 > x0 && y1 > y0) {
+                continue;
+            }
+            links.push(PageLink {
+                x: x0.floor() as u32,
+                y: y0.floor() as u32,
+                w: (x1.ceil() - x0.floor()).max(1.0) as u32,
+                h: (y1.ceil() - y0.floor()).max(1.0) as u32,
+                page: target,
+            });
+            if links.len() >= MAX_PAGE_LINKS {
+                break;
+            }
+        }
+        // MuPDF lists a reflowed page's links last first: keep them in reading order.
+        links.sort_by_key(|link| (link.y, link.x));
+        Ok(links)
     }
 
     /// Renders page `index` (0-based) as large as fits in `box_w` x `box_h` pixels, keeping its
@@ -278,6 +467,215 @@ impl Book {
             pixels,
         })
     }
+
+    /// Renders page `index` framed by `frame` (fixed layouts, FT.4B): scaled by its fit and zoom,
+    /// limited to `content` (a crop, in page coordinates) when given, and cut to a window of at
+    /// most `box_w` x `box_h` pixels at the frame's pan position. Only the window is allocated,
+    /// whatever the zoom. A plain frame renders exactly like [`Book::render_page_gray`].
+    pub fn render_page_framed(
+        &self,
+        index: u32,
+        box_w: u32,
+        box_h: u32,
+        frame: &fixed::Frame,
+        content: Option<Rect>,
+    ) -> Result<(GrayPage, fixed::Placement), ReaderError> {
+        if frame.is_plain() && content.is_none() {
+            let page = self.render_page_gray(index, box_w, box_h)?;
+            let placement = fixed::Placement::whole(page.width, page.height);
+            return Ok((page, placement));
+        }
+        validate_render_box(box_w, box_h)?;
+        let index = i32::try_from(index).map_err(|_| ReaderError("page index too large".into()))?;
+        let page = self.doc.load_page(index)?;
+        let bounds = page.bounds()?;
+        let area = content.map_or(bounds, |crop| crop.intersect(&bounds));
+        let window = frame_window(area, box_w, box_h, frame)?;
+        let mut pixmap = Pixmap::new_with_w_h(
+            &Colorspace::device_gray(),
+            window.placement.width as i32,
+            window.placement.height as i32,
+            false,
+        )?;
+        pixmap.clear_with(255)?;
+        {
+            let device = mupdf::Device::from_pixmap(&pixmap)?;
+            let ctm = Matrix::new(
+                window.scale,
+                0.0,
+                0.0,
+                window.scale,
+                -area.x0 * window.scale - window.placement.x as f32,
+                -area.y0 * window.scale - window.placement.y as f32,
+            );
+            page.run(&device, &ctm)?;
+        }
+        let (width, height) = (window.placement.width, window.placement.height);
+        if pixmap.n() != 1
+            || pixmap.alpha()
+            || pixmap.width() != width
+            || pixmap.height() != height
+            || pixmap.stride() != width as isize
+            || pixmap.samples().len() != width as usize * height as usize
+        {
+            return Err(ReaderError("framed pixmap has unexpected geometry".into()));
+        }
+        Ok((
+            GrayPage {
+                width,
+                height,
+                pixels: pixmap,
+            },
+            window.placement,
+        ))
+    }
+
+    /// The part of page `index` that holds ink, in page coordinates, for cropping blank margins.
+    /// `None` when the page is blank, or when trimming would remove almost nothing or almost
+    /// everything (a crop then would not help or would be a guess). The page is rendered once at
+    /// a thumbnail size ([`CROP_PREVIEW_PIXELS`] on its longer side) to find it.
+    pub fn content_bounds(&self, index: u32) -> Result<Option<Rect>, ReaderError> {
+        let index = i32::try_from(index).map_err(|_| ReaderError("page index too large".into()))?;
+        let page = self.doc.load_page(index)?;
+        let bounds = page.bounds()?;
+        let plan = render_plan(bounds, CROP_PREVIEW_PIXELS, CROP_PREVIEW_PIXELS)?;
+        let pix = page.to_pixmap(
+            &Matrix::new_scale(plan.scale, plan.scale),
+            &Colorspace::device_gray(),
+            false,
+            true,
+        )?;
+        validate_returned_pixmap(
+            &plan,
+            pix.origin(),
+            pix.width(),
+            pix.height(),
+            pix.n(),
+            pix.alpha(),
+            pix.stride(),
+            pix.samples().len(),
+        )?;
+        let Some((x0, y0, x1, y1)) = ink_bounds(pix.samples(), plan.width, plan.height) else {
+            return Ok(None);
+        };
+        let (w, h) = (plan.width, plan.height);
+        let kept_w = x1 - x0;
+        let kept_h = y1 - y0;
+        // Keep at least a fifth of each side, and trim at least ~2% somewhere.
+        if kept_w * 5 < w || kept_h * 5 < h || (kept_w * 50 >= w * 49 && kept_h * 50 >= h * 49) {
+            return Ok(None);
+        }
+        let to_page = |px: u32, origin: i32, start: f32, end: f32| {
+            ((px as i32 + origin) as f32 / plan.scale).clamp(start, end)
+        };
+        Ok(Some(Rect::new(
+            to_page(x0, plan.origin.0, bounds.x0, bounds.x1),
+            to_page(y0, plan.origin.1, bounds.y0, bounds.y1),
+            to_page(x1, plan.origin.0, bounds.x0, bounds.x1),
+            to_page(y1, plan.origin.1, bounds.y0, bounds.y1),
+        )))
+    }
+}
+
+/// Longer side of the thumbnail [`Book::content_bounds`] scans.
+pub const CROP_PREVIEW_PIXELS: u32 = 240;
+/// Gray level below which a thumbnail pixel counts as ink.
+const INK_LEVEL: u8 = 0xD8;
+/// Largest scaled page side a frame may describe (the rendered window stays screen-sized).
+const MAX_FRAMED_DIMENSION: f32 = 65_536.0;
+
+/// The ink bounding box `(x0, y0, x1, y1)` (exclusive ends) of a gray thumbnail, padded by one
+/// pixel. A row or column counts as ink only with at least 1% dark pixels, so scanner speckle
+/// does not defeat the crop.
+fn ink_bounds(samples: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || samples.len() != w * h {
+        return None;
+    }
+    let mut rows = vec![0u32; h];
+    let mut cols = vec![0u32; w];
+    for (y, row) in samples.chunks_exact(w).enumerate() {
+        for (x, &value) in row.iter().enumerate() {
+            if value < INK_LEVEL {
+                rows[y] += 1;
+                cols[x] += 1;
+            }
+        }
+    }
+    let row_min = (width / 100).max(1);
+    let col_min = (height / 100).max(1);
+    let first = |counts: &[u32], min: u32| counts.iter().position(|&n| n >= min);
+    let last = |counts: &[u32], min: u32| counts.iter().rposition(|&n| n >= min);
+    let (y0, y1) = (first(&rows, row_min)?, last(&rows, row_min)?);
+    let (x0, x1) = (first(&cols, col_min)?, last(&cols, col_min)?);
+    Some((
+        (x0 as u32).saturating_sub(1),
+        (y0 as u32).saturating_sub(1),
+        (x1 as u32 + 2).min(width),
+        (y1 as u32 + 2).min(height),
+    ))
+}
+
+/// The scale and window of a framed render.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameWindow {
+    scale: f32,
+    placement: fixed::Placement,
+}
+
+/// Scales `area` (page coordinates) by the frame's fit and zoom for a `box_w` x `box_h` screen
+/// and places a window of at most the box at the frame's pan position.
+fn frame_window(
+    area: Rect,
+    box_w: u32,
+    box_h: u32,
+    frame: &fixed::Frame,
+) -> Result<FrameWindow, ReaderError> {
+    validate_render_box(box_w, box_h)?;
+    let (page_w, page_h) = (area.x1 - area.x0, area.y1 - area.y0);
+    if !(page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0)
+        || ![area.x0, area.y0].into_iter().all(f32::is_finite)
+    {
+        return Err(ReaderError("page has an invalid size".into()));
+    }
+    let fit = match frame.fit {
+        fixed::PageFit::Page => (box_w as f32 / page_w).min(box_h as f32 / page_h),
+        fixed::PageFit::Width => box_w as f32 / page_w,
+    };
+    let mut scale = fit * f32::from(frame.zoom_percent()) / 100.0;
+    // Bound the described page (not the allocation, which is the window) so coordinates stay
+    // exact in f32 and u32.
+    let largest = page_w.max(page_h) * scale;
+    if largest > MAX_FRAMED_DIMENSION {
+        scale *= MAX_FRAMED_DIMENSION / largest;
+    }
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(ReaderError("page has an invalid scale".into()));
+    }
+    let virtual_width = ((page_w * scale).floor() as u32).max(1);
+    let virtual_height = ((page_h * scale).floor() as u32).max(1);
+    let mut placement = fixed::Placement {
+        x: 0,
+        y: 0,
+        width: virtual_width.min(box_w),
+        height: virtual_height.min(box_h),
+        virtual_width,
+        virtual_height,
+    };
+    let (x, y) = placement.resolve(frame.pan, frame.direction);
+    placement.x = x;
+    placement.y = y;
+    Ok(FrameWindow { scale, placement })
+}
+
+/// Collapses whitespace runs and drops control characters; bounded length.
+fn contents_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .filter(|ch| !ch.is_control())
+        .take(MAX_CONTENTS_TITLE_CHARS)
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -920,6 +1318,226 @@ mod tests {
         ])
     }
 
+    /// A PDF from object bodies (object 1 is the catalog), with a valid xref table.
+    pub(super) fn pdf_from(objects: &[String]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn stream(content: &str) -> String {
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+    }
+
+    /// Four 200 x 400 pt pages: shapes, a corner square, blank, and full ink; an outline names
+    /// the first two.
+    pub(super) fn framed_pdf() -> Vec<u8> {
+        let page = |contents: u32| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Contents {contents} 0 R >>"
+            )
+        };
+        pdf_from(&[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 11 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R 9 0 R] /Count 4 >>".into(),
+            page(4),
+            stream("0 g 10 10 30 380 re f 0.5 g 60 200 120 150 re f 0 g 150 20 40 40 re f"),
+            page(6),
+            stream("0 g 20 20 50 50 re f"),
+            page(8),
+            stream("q Q"),
+            page(10),
+            stream("0 g 0 0 200 400 re f"),
+            "<< /Type /Outlines /First 12 0 R /Last 13 0 R /Count 2 >>".into(),
+            "<< /Title (Part One) /Parent 11 0 R /Next 13 0 R /Dest [3 0 R /Fit] >>".into(),
+            "<< /Title (Part Two) /Parent 11 0 R /Prev 12 0 R /Dest [5 0 R /Fit] >>".into(),
+        ])
+    }
+
+    /// Asserts that `window` equals the `(x, y)` window of `full` (same scale).
+    fn assert_window(window: &GrayPage, full: &GrayPage, x: u32, y: u32) {
+        for row in 0..window.height {
+            let w = &window.pixels()[(row * window.width) as usize..][..window.width as usize];
+            let start = ((y + row) * full.width + x) as usize;
+            let f = &full.pixels()[start..start + window.width as usize];
+            let worst = w.iter().zip(f).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(
+                worst <= 2,
+                "row {row}: window differs from the full render by {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn framed_renders_are_windows_of_the_scaled_page_and_never_exceed_the_box() {
+        use super::fixed::{Frame, PageFit, Pan, Placement, ReadingDirection};
+        let book = Book::open_bytes(&framed_pdf(), "application/pdf").unwrap();
+
+        // A plain frame is exactly the whole-page render.
+        let (plain, placement) = book
+            .render_page_framed(0, 100, 100, &Frame::FIT, None)
+            .unwrap();
+        let gray = book.render_page_gray(0, 100, 100).unwrap();
+        assert_eq!(plain.pixels(), gray.pixels());
+        assert_eq!(placement, Placement::whole(50, 100));
+
+        // Fit width: 200 x 400 pt at 0.5 px/pt is 100 x 200; the window is the box.
+        let width = Frame {
+            fit: PageFit::Width,
+            ..Frame::FIT
+        };
+        let full = book.render_page_gray(0, 100, 200).unwrap();
+        let (top, p) = book.render_page_framed(0, 100, 100, &width, None).unwrap();
+        assert_eq!(
+            (
+                p.x,
+                p.y,
+                p.width,
+                p.height,
+                p.virtual_width,
+                p.virtual_height
+            ),
+            (0, 0, 100, 100, 100, 200)
+        );
+        assert_window(&top, &full, 0, 0);
+        let (bottom, p) = book
+            .render_page_framed(0, 100, 100, &width.at(Pan::End), None)
+            .unwrap();
+        assert_eq!((p.x, p.y), (0, 100));
+        assert_window(&bottom, &full, 0, 100);
+
+        // 300% of the fitted page (0.25 px/pt): 150 x 300, windowed in reading order.
+        let zoomed = Frame {
+            zoom: 3,
+            ..Frame::FIT
+        };
+        let full = book.render_page_gray(0, 150, 300).unwrap();
+        for (direction, pan, origin) in [
+            (ReadingDirection::LeftToRight, Pan::Start, (0, 0)),
+            (ReadingDirection::LeftToRight, Pan::End, (50, 200)),
+            (ReadingDirection::RightToLeft, Pan::Start, (50, 0)),
+            (
+                ReadingDirection::LeftToRight,
+                Pan::At { x: 20, y: 70 },
+                (20, 70),
+            ),
+        ] {
+            let frame = Frame {
+                direction,
+                pan,
+                ..zoomed
+            };
+            let (window, p) = book.render_page_framed(0, 100, 100, &frame, None).unwrap();
+            assert_eq!((p.virtual_width, p.virtual_height), (150, 300));
+            assert_eq!((p.x, p.y), origin, "{direction:?} {pan:?}");
+            assert_eq!((window.width, window.height), (100, 100));
+            assert_window(&window, &full, p.x, p.y);
+        }
+
+        // The largest zoom of a full-screen fit-width frame still allocates one screen.
+        let deepest = Frame {
+            fit: PageFit::Width,
+            zoom: 3,
+            pan: Pan::End,
+            ..Frame::FIT
+        };
+        let (window, p) = book
+            .render_page_framed(0, 1_860, 2_480, &deepest, None)
+            .unwrap();
+        assert_eq!((window.width, window.height), (1_860, 2_480));
+        assert_eq!(window.pixels().len() as u64, MAX_RENDER_BYTES);
+        assert!(p.virtual_width > 1_860 * 2 && p.virtual_height > 2_480 * 4);
+        assert!(book.render_page_framed(0, 0, 100, &width, None).is_err());
+        assert!(book
+            .render_page_framed(0, 2_481, 100, &width, None)
+            .is_err());
+    }
+
+    #[test]
+    fn content_bounds_trim_blank_margins_only_when_it_helps() {
+        let book = Book::open_bytes(&rectangle_pdf(), "application/pdf").unwrap();
+        let crop = book.content_bounds(0).unwrap().expect("margins to trim");
+        // The rectangle spans x 50..150 and (top-down) y 25..75 of a 200 x 100 page.
+        for (got, want) in [
+            (crop.x0, 50.0),
+            (crop.y0, 25.0),
+            (crop.x1, 150.0),
+            (crop.y1, 75.0),
+        ] {
+            assert!((got - want).abs() <= 2.0, "crop {crop:?}");
+        }
+        let (window, p) = book
+            .render_page_framed(
+                0,
+                100,
+                100,
+                &super::fixed::Frame {
+                    crop: true,
+                    ..super::fixed::Frame::FIT
+                },
+                Some(crop),
+            )
+            .unwrap();
+        assert_eq!(
+            (p.virtual_width, p.virtual_height),
+            (window.width, window.height)
+        );
+        assert!(window.width >= 98 && window.height <= 52, "{p:?}");
+        let dark = window.pixels().iter().filter(|v| **v < 0x80).count();
+        assert!(
+            dark * 10 >= window.pixels().len() * 9,
+            "the crop is the content"
+        );
+
+        let framed = Book::open_bytes(&framed_pdf(), "application/pdf").unwrap();
+        assert!(framed.content_bounds(2).unwrap().is_none(), "blank page");
+        assert!(
+            framed.content_bounds(3).unwrap().is_none(),
+            "nothing to trim"
+        );
+        assert!(
+            framed.content_bounds(1).unwrap().is_none(),
+            "a small mark would be enlarged out of proportion: no crop"
+        );
+        assert!(framed.content_bounds(0).unwrap().is_some());
+        assert_eq!(ink_bounds(&[255; 16], 4, 4), None);
+        assert_eq!(ink_bounds(&[0; 3], 4, 4), None);
+    }
+
+    #[test]
+    fn pdf_outlines_become_contents_and_image_archives_have_none() {
+        let book = Book::open_bytes(&framed_pdf(), "application/pdf").unwrap();
+        let contents = book.contents().unwrap();
+        let entries: Vec<_> = contents
+            .iter()
+            .map(|e| (e.title.as_str(), e.depth, e.page))
+            .collect();
+        assert_eq!(entries, [("Part One", 0, 0), ("Part Two", 0, 1)]);
+        let comic = Book::open_bytes(&cbz_fixture(), "cbz").unwrap();
+        assert!(comic.contents().unwrap().is_empty());
+    }
+
     pub(super) fn cbz_fixture() -> Vec<u8> {
         stored_zip(&[("page.pgm", b"P5\n2 2\n255\n\x00\xff\x80\x40")])
     }
@@ -1296,5 +1914,284 @@ mod tests {
     #[test]
     fn garbage_is_an_error_not_a_crash() {
         assert!(Book::open_bytes(b"not a document", "application/pdf").is_err());
+    }
+
+    fn chapter(title: &str, extra: &str) -> String {
+        let body: String = (0..60)
+            .map(|i| {
+                format!("<p>{title} paragraph {i} with enough words to wrap a line or two.</p>")
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body>{body}{extra}</body></html>"#
+        )
+    }
+
+    fn toc_epub(with_ncx: bool) -> Vec<u8> {
+        toc_epub_with(with_ncx.then(|| TOC_NCX.to_owned()))
+    }
+
+    const TOC_NCX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head></head><docTitle><text>Contents Test</text></docTitle>
+<navMap>
+<navPoint id="n1" playOrder="1"><navLabel><text>  Chapter
+   One  </text></navLabel><content src="c1.xhtml"/>
+  <navPoint id="n2" playOrder="2"><navLabel><text>Late Section</text></navLabel><content src="c1.xhtml#late"/></navPoint>
+</navPoint>
+<navPoint id="n3" playOrder="3"><navLabel><text>Chapter Two</text></navLabel><content src="c2.xhtml"/></navPoint>
+<navPoint id="n4" playOrder="4"><navLabel><text>Website</text></navLabel><content src="https://example.invalid/"/></navPoint>
+</navMap></ncx>"#;
+
+    /// An outline 12 levels deep along its first entry, then `wide` top-level siblings: half
+    /// external links (skipped but visited), half chapter two.
+    fn deep_wide_ncx(wide: usize) -> String {
+        let mut ncx = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head></head><docTitle><text>Big</text></docTitle><navMap>"#,
+        );
+        let mut id = 0;
+        for level in 0..12 {
+            id += 1;
+            ncx.push_str(&format!(
+                r#"<navPoint id="d{id}"><navLabel><text>Level {level}</text></navLabel><content src="c1.xhtml"/>"#
+            ));
+        }
+        ncx.push_str(&"</navPoint>".repeat(12));
+        for index in 0..wide {
+            id += 1;
+            let src = if index % 2 == 0 {
+                "https://example.invalid/"
+            } else {
+                "c2.xhtml"
+            };
+            ncx.push_str(&format!(
+                r#"<navPoint id="w{id}"><navLabel><text>Wide {index}</text></navLabel><content src="{src}"/></navPoint>"#
+            ));
+        }
+        ncx.push_str("</navMap></ncx>");
+        ncx
+    }
+
+    fn toc_epub_with(ncx: Option<String>) -> Vec<u8> {
+        let with_ncx = ncx.is_some();
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let (ncx_item, spine_toc) = if with_ncx {
+            (
+                r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#,
+                r#" toc="ncx""#,
+            )
+        } else {
+            ("", "")
+        };
+        let package = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="bookid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">ignite-toc</dc:identifier><dc:title>Contents Test</dc:title><dc:language>en</dc:language></metadata>
+<manifest>{ncx_item}<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine{spine_toc}><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#
+        );
+        let c1 = chapter(
+            "One",
+            r#"<h2 id="late">Late Section</h2><p>The end of one.</p>"#,
+        );
+        let c2 = chapter("Two", "");
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", package.as_bytes()),
+            ("OEBPS/c1.xhtml", c1.as_bytes()),
+            ("OEBPS/c2.xhtml", c2.as_bytes()),
+        ];
+        if let Some(ncx) = ncx.as_deref() {
+            entries.push(("OEBPS/toc.ncx", ncx.as_bytes()));
+        }
+        stored_zip(&entries)
+    }
+
+    /// A contents page of links (like Project Gutenberg's) followed by two chapters.
+    fn linked_epub() -> Vec<u8> {
+        let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let package = br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="bookid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">ignite-links</dc:identifier><dc:title>Links Test</dc:title><dc:language>en</dc:language></metadata>
+<manifest><item id="toc" href="toc.xhtml" media-type="application/xhtml+xml"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="toc"/><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#;
+        let toc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Contents</title></head><body>
+<h1>Contents</h1>
+<p><a href="c1.xhtml">CHAPTER ONE</a></p>
+<p><a href="c1.xhtml#late">LATE SECTION</a></p>
+<p><a href="c2.xhtml">CHAPTER TWO</a></p>
+<p><a href="https://example.invalid/">WEBSITE</a></p>
+<p><a href="missing.xhtml">MISSING FILE</a></p>
+<p><a href="c2.xhtml#no-such-id">BAD ANCHOR</a></p>
+</body></html>"#;
+        let c1 = chapter(
+            "One",
+            r#"<h2 id="late">Late Section</h2><p>The end of one.</p>"#,
+        );
+        let c2 = chapter("Two", "");
+        stored_zip(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", package),
+            ("OEBPS/toc.xhtml", toc),
+            ("OEBPS/c1.xhtml", c1.as_bytes()),
+            ("OEBPS/c2.xhtml", c2.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn page_links_resolve_internal_links_to_pages_and_drop_the_rest() {
+        let mut book = Book::open_bytes(&linked_epub(), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let counts = book.chapter_page_counts().unwrap();
+        let (one, two) = (counts[0], counts[0] + counts[1]);
+        let (width, height) = (600, 800);
+        let links = book.page_links(0, width, height).unwrap();
+        let targets: Vec<u32> = links.iter().map(|link| link.page).collect();
+        assert_eq!(targets.len(), 4, "{links:?}");
+        assert_eq!(targets[0], one, "chapter one");
+        assert!(
+            targets[1] > one && targets[1] < two,
+            "the anchor inside chapter one"
+        );
+        assert_eq!(targets[2], two, "chapter two");
+        assert_eq!(
+            targets[3], two,
+            "an unknown anchor falls back to its chapter; the web link and the missing file are \
+             dropped, and nothing panics"
+        );
+        for pair in links.windows(2).take(2) {
+            assert!(
+                pair[0].y + pair[0].h <= pair[1].y + 1,
+                "in reading order: {pair:?}"
+            );
+        }
+        for link in &links {
+            assert!(link.w > 0 && link.h > 0);
+            assert!(
+                link.x + link.w <= width && link.y + link.h <= height,
+                "{link:?}"
+            );
+        }
+        // Scaled with the image: the same links in an image twice the size.
+        let doubled = book.page_links(0, width * 2, height * 2).unwrap();
+        assert_eq!(doubled.len(), links.len());
+        assert!(doubled[0].y.abs_diff(links[0].y * 2) <= 2);
+
+        // Another layout resolves to that layout's pages.
+        book.layout(300.0, 400.0, 20.0).unwrap();
+        let larger = book.page_links(0, width, height).unwrap();
+        assert_eq!(larger[0].page, book.chapter_page_counts().unwrap()[0]);
+
+        // A page without links, and fixed layouts, have none.
+        assert!(book.page_links(one + 1, width, height).unwrap().is_empty());
+        let pdf = Book::open_bytes(&rectangle_pdf(), "pdf").unwrap();
+        assert!(pdf.page_links(0, width, height).unwrap().is_empty());
+    }
+
+    #[test]
+    fn contents_resolve_to_pages_of_the_current_layout() {
+        let mut book = Book::open_bytes(&toc_epub(true), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let contents = book.contents().unwrap();
+        let titles: Vec<_> = contents
+            .iter()
+            .map(|e| (e.title.as_str(), e.depth))
+            .collect();
+        assert_eq!(
+            titles,
+            [("Chapter One", 0), ("Late Section", 1), ("Chapter Two", 0)],
+            "whitespace collapsed, nesting kept, external link skipped"
+        );
+        let counts = book.chapter_page_counts().unwrap();
+        assert_eq!(contents[0].page, 0);
+        assert_eq!(
+            contents[2].page, counts[0],
+            "chapter two starts after chapter one"
+        );
+        assert!(contents[1].page > 0 && contents[1].page < counts[0]);
+
+        // Another layout moves every entry with it.
+        book.layout(300.0, 400.0, 20.0).unwrap();
+        let larger = book.contents().unwrap();
+        assert_eq!(larger[2].page, book.chapter_page_counts().unwrap()[0]);
+        assert!(larger[2].page > contents[2].page);
+    }
+
+    #[test]
+    fn contents_walk_is_bounded_in_depth_entries_and_visits() {
+        let mut book =
+            Book::open_bytes(&toc_epub_with(Some(deep_wide_ncx(3_000))), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let contents = book.contents().unwrap();
+        assert_eq!(contents.len(), MAX_CONTENTS_ENTRIES, "entries capped");
+        let depths: Vec<_> = contents.iter().take(7).map(|e| e.depth).collect();
+        assert_eq!(
+            depths,
+            [0, 1, 2, 3, 4, 5, 0],
+            "levels below the limit are not visited"
+        );
+        assert_eq!(contents[6].title, "Wide 1", "external links skipped");
+        assert!(contents.iter().all(|e| e.depth <= MAX_CONTENTS_DEPTH));
+
+        // The visit budget counts skipped entries too: 6 deep entries, then 20 wide ones of which
+        // every other one is kept.
+        let visited = book
+            .contents_within(ContentsLimits {
+                entries: MAX_CONTENTS_ENTRIES,
+                visits: 26,
+                depth: MAX_CONTENTS_DEPTH,
+            })
+            .unwrap();
+        assert_eq!(visited.len(), 6 + 10);
+        let shallow = book
+            .contents_within(ContentsLimits {
+                entries: 3,
+                visits: usize::MAX,
+                depth: 0,
+            })
+            .unwrap();
+        let titles: Vec<_> = shallow.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Level 0", "Wide 1", "Wide 3"]);
+    }
+
+    #[test]
+    fn books_without_an_outline_get_spine_sections_and_fixed_layouts_none() {
+        let mut book = Book::open_bytes(&toc_epub(false), "epub").unwrap();
+        book.layout(300.0, 400.0, 12.0).unwrap();
+        let counts = book.chapter_page_counts().unwrap();
+        assert_eq!(
+            book.contents().unwrap(),
+            vec![
+                ContentsEntry {
+                    title: "Section 1".into(),
+                    depth: 0,
+                    page: 0
+                },
+                ContentsEntry {
+                    title: "Section 2".into(),
+                    depth: 0,
+                    page: counts[0]
+                },
+            ]
+        );
+        let pdf = Book::open_bytes(&rectangle_pdf(), "application/pdf").unwrap();
+        assert!(pdf.contents().unwrap().is_empty());
+        assert_eq!(contents_title(" a\t b\u{7}c "), "a bc");
+        assert_eq!(
+            contents_title(&"x".repeat(400)).chars().count(),
+            MAX_CONTENTS_TITLE_CHARS
+        );
     }
 }

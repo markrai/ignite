@@ -1,0 +1,10 @@
+#!/bin/sh
+# kr STEP [ARGS...] : send dlib.sh + tools/device/STEP.sh (positional args via set --) over SSH stdin; log run/NN-STEP.log
+P=${IGNITE_QA_EVIDENCE:?set IGNITE_QA_EVIDENCE to the evidence directory}
+T=$(cd "$(dirname "$0")" && pwd)
+step=$1; shift
+n=$(ls $P/run | grep -c '\.log$'); log=$P/run/$(printf %03d $n)-$step.log
+{ echo "set -- $*"; [ -n "${KR_ENV:-}" ] && echo "$KR_ENV"; cat $T/device/dlib.sh $T/device/$step.sh; } > $log.sent
+echo "host_start=$(date -u +%FT%T.%3NZ)" > $log
+timeout ${KR_TIMEOUT:-300} ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 root@kindle 'sh -s' < $log.sent 2>&1 | grep -v "post-quantum\|store now\|openssh.com/pq" >> $log
+rc=$?; echo "host_end=$(date -u +%FT%T.%3NZ)" >> $log; cat $log

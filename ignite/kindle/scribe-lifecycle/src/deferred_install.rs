@@ -34,6 +34,8 @@ pub enum DeferredError {
     Lock(LockError),
     Io(String),
     Exec(String),
+    /// The host withdrew permission (storage transition); the intent is kept.
+    Interrupted(&'static str),
 }
 
 impl std::fmt::Display for DeferredError {
@@ -42,6 +44,9 @@ impl std::fmt::Display for DeferredError {
             Self::MissingIntent => write!(f, "install-intent.v1 absent"),
             Self::Malformed(d) | Self::Seal(d) | Self::Io(d) | Self::Exec(d) => write!(f, "{d}"),
             Self::Lock(e) => write!(f, "{e}"),
+            Self::Interrupted(step) => {
+                write!(f, "storage transition {step}; install intent preserved")
+            }
         }
     }
 }
@@ -157,7 +162,7 @@ pub fn run_requested_command() -> Option<Result<(), DeferredError>> {
                     "usage: --test-run-deferred-install UPDATE_DIR".into(),
                 )));
             }
-            Some(run_deferred_install(Path::new(&update_dir)))
+            Some(run_deferred_install(Path::new(&update_dir), &|_| true))
         }
         _ => None,
     }
@@ -165,8 +170,18 @@ pub fn run_requested_command() -> Option<Result<(), DeferredError>> {
 
 /// Reauthenticate via scribe-app seal CLI, then exec sealed Scriptlet while holding updater lock.
 /// On success this function does not return (`exec`).
-pub fn run_deferred_install(update_dir: &Path) -> Result<(), DeferredError> {
+///
+/// `proceed(step)` is asked before sealing and again immediately before the exec (FT.5B.3: the
+/// host refuses once USB storage has been announced unavailable). A refusal leaves the intent in
+/// place for the next ordinary session.
+pub fn run_deferred_install(
+    update_dir: &Path,
+    proceed: &dyn Fn(&str) -> bool,
+) -> Result<(), DeferredError> {
     let intent = load_intent(update_dir)?;
+    if !proceed("deferred_install_seal") {
+        return Err(DeferredError::Interrupted("before sealing"));
+    }
     let run_dir = default_run_dir();
     fs::create_dir_all(&run_dir).map_err(|e| DeferredError::Io(e.to_string()))?;
     let sealed = run_dir.join(format!(
@@ -226,6 +241,9 @@ pub fn run_deferred_install(update_dir: &Path) -> Result<(), DeferredError> {
         ));
     }
 
+    if !proceed("deferred_install_exec") {
+        return Err(DeferredError::Interrupted("before the installer started"));
+    }
     let command = vec![OsString::from("sh"), sealed.as_os_str().to_os_string()];
     updater_lock::exec_with_lock_for_deferred(&command).map_err(DeferredError::Lock)?;
     Err(DeferredError::Exec(
@@ -310,7 +328,7 @@ note=reauthenticate-before-exec\n",
         let err = {
             std::env::set_var("IGNITE_TEST_SCRIBE_APP_PATH", &mock_app);
             std::env::set_var("IGNITE_TEST_APP_RUN_DIR", &run);
-            let result = run_deferred_install(&update);
+            let result = run_deferred_install(&update, &|_| true);
             std::env::remove_var("IGNITE_TEST_SCRIBE_APP_PATH");
             std::env::remove_var("IGNITE_TEST_APP_RUN_DIR");
             result.unwrap_err()
@@ -323,6 +341,33 @@ note=reauthenticate-before-exec\n",
             intent_path(&update).is_file(),
             "intent must remain for retry after seal failure"
         );
+
+        // FT.5B.3: a storage transition refuses before sealing; nothing runs, the intent stays.
+        let marker = root.join("seal-ran");
+        fs::write(
+            &mock_app,
+            format!("#!/bin/sh\ntouch '{}'\nexit 97\n", marker.display()),
+        )
+        .unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let err = {
+            std::env::set_var("IGNITE_TEST_SCRIBE_APP_PATH", &mock_app);
+            std::env::set_var("IGNITE_TEST_APP_RUN_DIR", &run);
+            let result = run_deferred_install(&update, &|step| {
+                asked.borrow_mut().push(step.to_owned());
+                false
+            });
+            std::env::remove_var("IGNITE_TEST_SCRIBE_APP_PATH");
+            std::env::remove_var("IGNITE_TEST_APP_RUN_DIR");
+            result.unwrap_err()
+        };
+        assert!(
+            matches!(err, DeferredError::Interrupted(_)),
+            "expected interruption, got {err}"
+        );
+        assert_eq!(asked.into_inner(), ["deferred_install_seal"]);
+        assert!(!marker.exists(), "the seal helper must not run");
+        assert!(intent_path(&update).is_file(), "intent preserved");
         let _ = fs::remove_dir_all(root);
     }
 }

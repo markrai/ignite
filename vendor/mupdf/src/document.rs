@@ -1,10 +1,12 @@
 use std::ffi::{CStr, CString};
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::ptr;
 
 use mupdf_sys::*;
 
 use crate::link::LinkDestination;
+use crate::outline::OutlineItem;
 use crate::pdf::PdfDocument;
 use crate::{context, Buffer, Colorspace, Cookie, Error, FilePath, Outline, Page};
 
@@ -218,6 +220,22 @@ impl Document {
         unsafe { ffi_try!(mupdf_count_chapter_pages(context(), self.inner, chapter)) }
     }
 
+    /// Ignite: styles this document only (reflowable formats; a no-op for fixed layouts).
+    /// `publisher_css` keeps the book's own stylesheets; `user_css` is applied after them.
+    /// The change takes effect at the next [`Document::layout`].
+    pub fn style(&mut self, publisher_css: bool, user_css: Option<&str>) -> Result<(), Error> {
+        let c_css = user_css.map(CString::new).transpose()?;
+        let css_ptr = c_css.as_ref().map_or(ptr::null(), |css| css.as_ptr());
+        unsafe {
+            ffi_try!(mupdf_style_document(
+                context(),
+                self.inner,
+                i32::from(publisher_css),
+                css_ptr
+            ))
+        }
+    }
+
     pub fn load_page(&self, page_no: i32) -> Result<Page, Error> {
         unsafe { ffi_try!(mupdf_load_page(context(), self.inner, page_no)) }
             // SAFETY: We're trusting the FFI layer here to provide a valid pointer
@@ -245,7 +263,12 @@ impl Document {
             let mut outlines = Vec::new();
             let mut next = outline;
             while !next.is_null() {
-                let title = CStr::from_ptr((*next).title).to_string_lossy().into_owned();
+                // `title` may be NULL (fz_outline documents it).
+                let title = if (*next).title.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr((*next).title).to_string_lossy().into_owned()
+                };
 
                 let (uri, dest) = if !(*next).uri.is_null() {
                     let uri = CStr::from_ptr((*next).uri);
@@ -273,6 +296,8 @@ impl Document {
         }
     }
 
+    /// The whole outline as a tree. The Rust side recurses once per level and allocates every
+    /// entry; use [`Document::walk_outline`] for untrusted documents.
     pub fn outlines(&self) -> Result<Vec<Outline>, Error> {
         let outline = unsafe { ffi_try!(mupdf_load_outline(context(), self.inner)) }?;
         if outline.is_null() {
@@ -284,6 +309,87 @@ impl Document {
             toc
         }
     }
+
+    /// Ignite addition: visits the outline in document order without building a tree.
+    ///
+    /// Traversal is iterative (no recursion), never descends below `max_depth` (0 is the top
+    /// level), and reads at most `max_title_bytes` of each title (cut back to a UTF-8 boundary,
+    /// invalid sequences replaced). The visitor returns [`ControlFlow::Break`] to stop, so it
+    /// bounds the number of entries visited and anything it keeps. A destination that cannot be
+    /// resolved is reported as `None`.
+    ///
+    /// Only the Rust side is bounded: `fz_load_outline` still builds MuPDF's complete native
+    /// outline before the first visit, with whatever recursion and allocation that document
+    /// handler uses.
+    pub fn walk_outline<F>(
+        &self,
+        max_depth: u32,
+        max_title_bytes: usize,
+        mut visit: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(OutlineItem) -> ControlFlow<()>,
+    {
+        struct Loaded(*mut fz_outline);
+        impl Drop for Loaded {
+            fn drop(&mut self) {
+                unsafe { fz_drop_outline(context(), self.0) }
+            }
+        }
+
+        let root = unsafe { ffi_try!(mupdf_load_outline(context(), self.inner)) }?;
+        if root.is_null() {
+            return Ok(());
+        }
+        let _loaded = Loaded(root);
+        // The next sibling to visit at each open level: at most `max_depth + 1` pointers.
+        let mut stack: Vec<*mut fz_outline> = vec![root];
+        while let Some(&node) = stack.last() {
+            if node.is_null() {
+                stack.pop();
+                continue;
+            }
+            let depth = (stack.len() - 1) as u32;
+            let (title, uri, next, down) =
+                unsafe { ((*node).title, (*node).uri, (*node).next, (*node).down) };
+            if let Some(top) = stack.last_mut() {
+                *top = next;
+            }
+            let title = unsafe { bounded_c_string(title, max_title_bytes) };
+            let dest = if uri.is_null() {
+                None
+            } else {
+                LinkDestination::from_uri(self, unsafe { CStr::from_ptr(uri) })
+                    .ok()
+                    .flatten()
+            };
+            if visit(OutlineItem { title, depth, dest }).is_break() {
+                break;
+            }
+            if !down.is_null() && depth < max_depth {
+                stack.push(down);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads at most `max` bytes of a NUL-terminated string (NULL reads as empty), without scanning
+/// past them, then cuts back to the last complete UTF-8 character.
+unsafe fn bounded_c_string(ptr: *const std::ffi::c_char, max: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while len < max && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    let bytes = match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        _ => bytes,
+    };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 impl Drop for Document {

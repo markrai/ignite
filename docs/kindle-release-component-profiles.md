@@ -28,7 +28,7 @@ data_compatibility=unknown
 promotion_authorized=false
 layout_subject=this-release-if-retained          # retained-a-future-layout only
 device_retained_a_identity=unauthenticated       # retained-a-future-layout only
-component_count=22
+component_count=24
 capabilities_sha256=<optional 64 lowercase hex>
 component=<role>|<file|absent>|<bytes>|<sha256|->|<classification>|<mapping>
 ```
@@ -74,6 +74,12 @@ require equality with `CANDIDATE_B_DESTINATION`.
 | `recovery-version` | **generated** (absent in package) | **generated** (`REC/manifest/version`, digest absent) | **shared** / not retained with A |
 | `license-noto-emoji-description` / `upstream-info` | optional | optional | optional |
 | Recovery dropbear / manifests | direct-copy | direct-copy under `REC/...` | **shared**, not in `previous-release` |
+| `license-ignite` / `notices-ignite` (FT.5B.3) | direct-copy (`assets/licenses/ignite/LICENSE`, `NOTICES.txt`) | direct-copy under `APP/assets/licenses/ignite/` | **shared**, not in `previous-release` |
+
+`license-ignite` is the repository `LICENSE` (AGPL-3.0); `notices-ignite` is generated at packaging
+by `deployment/kindle/release_notices.py` (NOTICE, THIRD_PARTY_NOTICES.md and the full license
+texts of every linked crate, MuPDF component and Dropbear). They are not retained with A: the
+18-entry LKG inventory is unchanged, and a rollback keeps the newest copy, as for recovery files.
 
 Do not invent byte-for-byte equality across transformed or generated roles.
 
@@ -92,7 +98,7 @@ release's own originating artifacts. Schema fields
 | Artifact | Authenticates | Relationship to profiles |
 |----------|---------------|---------------------------|
 | Ed25519 release manifest + `.sig` | Exact customer `Install Ignite vX.Y.Z.sh` bytes | Outer installer only; does not enumerate members |
-| Installed provenance record (v1) | Caller-supplied component closure + capabilities + installer identity | Same 22 roles; production pin still `UNPROVISIONED` |
+| Installed provenance record (v1) | Caller-supplied component closure + capabilities + installer identity | Same 24 roles; production pin still `UNPROVISIONED` |
 | Component profiles (this slice) | **Nothing by themselves** | Build evidence that the staged payload matches the role inventory; may later be compared to a signed provenance component list |
 
 Profiles must not be described as publisher-authenticated installation authority.
@@ -148,7 +154,7 @@ must match the production builder: mode `0755`/`0644` with no setuid/setgid/stic
 bits, `uid=gid=0`, `mtime=0`, empty owner names. Absolute/`..` paths, duplicates,
 oversized members, and unbounded member counts / uncompressed size are refused.
 Embedded inventory is compared to the independently staged payload (size +
-SHA-256 + exact mode) and to the canonical package component profile (22 roles).
+SHA-256 + exact mode) and to the canonical package component profile (24 roles).
 Success cannot rest solely on a staging-only archive checksum.
 
 **CI placement:** after `dist/kindle-release/Install Ignite vX.Y.Z.sh` is copied and

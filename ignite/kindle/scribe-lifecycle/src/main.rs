@@ -12,6 +12,10 @@
 //!
 //! Probe mode never opens framebuffer, HWTCON, stylus, or notebook data.
 
+// Must precede every other module: shadows the std print macros crate-wide (U1B.1).
+#[macro_use]
+mod stdio;
+
 mod launch_health;
 mod protocol;
 
@@ -34,7 +38,16 @@ mod launch_gate;
 mod qualification;
 
 #[cfg(unix)]
+mod log_sink;
+
+#[cfg(unix)]
+mod runtime_staging;
+
+#[cfg(unix)]
 mod updater_lock;
+
+#[cfg(unix)]
+mod storage_transition;
 
 #[cfg(all(test, unix))]
 mod lock_test_support;
@@ -57,6 +70,11 @@ mod unix_main {
         ack_value, relay_line_for_powerd_event, request_id_from_payload, result_property,
         runresult_value, unrequested_exit_reason, DisplayMonitor, CHILD_DISPLAY_EVENTS_FLAG,
         EVENT_EXITING_SCREENSAVER, EVENT_GOING_TO_SCREENSAVER, KINDLE_HOME_APP_URI, POWERD,
+    };
+    use crate::storage_transition::{
+        run_bounded, wait_or_kill, StopOutcome, StorageAction, StorageEvent, StorageTransition,
+        HELPER_BUDGET, KILL_REAP_BUDGET, PROP_DEFER_UNMOUNT, PROP_READY_TO_UNMOUNT,
+        STORAGE_SHUTDOWN_BUDGET, VOLUMD,
     };
     use std::ffi::CStr;
     use std::io::Write;
@@ -85,6 +103,22 @@ mod unix_main {
     static LIB: OnceLock<LipcLib> = OnceLock::new();
     static CHILD_LOG: OnceLock<String> = OnceLock::new();
     static DISPLAY_MONITOR: Mutex<Option<DisplayMonitor>> = Mutex::new(None);
+    /// Installed (canonical) executable identities used for candidate-health evidence. When the
+    /// host runs from a staged generation, evidence still verifies the installed release.
+    static EVIDENCE_IDENTITY: OnceLock<(String, Option<PathBuf>)> = OnceLock::new();
+    /// RAM-first log routing for this session (U1B.1a); absent = storage route (pre-U1B.1a).
+    static RAM_LOGS: OnceLock<crate::log_sink::RamLogs> = OnceLock::new();
+    /// FT.5B.2b: USB drive-mode state for this host process (see `storage_transition`).
+    static STORAGE: Mutex<StorageTransition> = Mutex::new(StorageTransition::new());
+
+    /// Internal re-exec handoff from the installed host to its staged generation (U1B.1).
+    #[derive(Debug, Clone)]
+    struct StagedHandoff {
+        generation: PathBuf,
+        lease_fd: i32,
+        installed_lifecycle: PathBuf,
+        installed_child: String,
+    }
 
     #[derive(Debug, Clone)]
     struct Args {
@@ -96,6 +130,11 @@ mod unix_main {
         child_log: String,
         probe: bool,
         experimental_display_monitor: bool,
+        /// tmpfs directory for executable staging; `None` runs directly from the installed paths.
+        runtime_dir: Option<PathBuf>,
+        staged: Option<StagedHandoff>,
+        /// Private tmpfs directory for RAM-first logs; `None` keeps logs on storage.
+        ram_log_dir: Option<PathBuf>,
     }
 
     fn usage() -> ! {
@@ -114,8 +153,12 @@ mod unix_main {
                  [--log HOST_LOG] [--child-log CHILD_LOG] \\\n\
                  --child /mnt/us/scribe-app/bin/scribe-app -- \\\n\
                  --confirm-write --data-dir /mnt/us/scribe-data\n\n\
-             Experimental host option (does not enable the reader):\n\
-               --experimental-display-monitor\n"
+             Display-state relay (production host script; required for Books):\n\
+               --experimental-display-monitor\n\n\
+             Executable residency (host only; default --runtime-dir /dev/shm/ignite-runtime):\n\
+               --runtime-dir DIR | --no-runtime-staging\n\
+             RAM-first logs (host only; default --ram-log-dir /dev/shm/ignite-logs):\n\
+               --ram-log-dir DIR | --no-ram-log\n"
         );
         std::process::exit(2);
     }
@@ -135,6 +178,12 @@ mod unix_main {
         let mut child_bin: Option<String> = None;
         let mut child_log: Option<String> = None;
         let mut child_args: Vec<String> = Vec::new();
+        let mut runtime_dir = Some(PathBuf::from(crate::runtime_staging::DEFAULT_RUNTIME_DIR));
+        let mut staged_generation: Option<PathBuf> = None;
+        let mut lease_fd: Option<i32> = None;
+        let mut installed_lifecycle: Option<PathBuf> = None;
+        let mut installed_child: Option<String> = None;
+        let mut ram_log_dir = Some(PathBuf::from(crate::log_sink::DEFAULT_RAM_LOG_DIR));
         let mut i = 0;
 
         while i < rest.len() {
@@ -171,6 +220,51 @@ mod unix_main {
                     child_bin = Some(rest.get(i + 1).cloned().unwrap_or_else(|| usage()));
                     i += 2;
                 }
+                "--runtime-dir" => {
+                    runtime_dir = Some(PathBuf::from(
+                        rest.get(i + 1).cloned().unwrap_or_else(|| usage()),
+                    ));
+                    i += 2;
+                }
+                "--no-runtime-staging" => {
+                    runtime_dir = None;
+                    i += 1;
+                }
+                "--ram-log-dir" => {
+                    ram_log_dir = Some(PathBuf::from(
+                        rest.get(i + 1).cloned().unwrap_or_else(|| usage()),
+                    ));
+                    i += 2;
+                }
+                "--no-ram-log" => {
+                    ram_log_dir = None;
+                    i += 1;
+                }
+                "--staged-runtime" => {
+                    staged_generation = Some(PathBuf::from(
+                        rest.get(i + 1).cloned().unwrap_or_else(|| usage()),
+                    ));
+                    i += 2;
+                }
+                "--runtime-lease-fd" => {
+                    lease_fd = Some(
+                        rest.get(i + 1)
+                            .and_then(|v| v.parse::<i32>().ok())
+                            .filter(|fd| *fd > 2)
+                            .unwrap_or_else(|| usage()),
+                    );
+                    i += 2;
+                }
+                "--installed-lifecycle" => {
+                    installed_lifecycle = Some(PathBuf::from(
+                        rest.get(i + 1).cloned().unwrap_or_else(|| usage()),
+                    ));
+                    i += 2;
+                }
+                "--installed-child" => {
+                    installed_child = Some(rest.get(i + 1).cloned().unwrap_or_else(|| usage()));
+                    i += 2;
+                }
                 "--" => {
                     child_args.extend(rest.split_off(i + 1));
                     break;
@@ -194,6 +288,29 @@ mod unix_main {
             eprintln!("error: --probe and --host are mutually exclusive");
             usage();
         }
+        let staged = match (
+            staged_generation,
+            lease_fd,
+            installed_lifecycle,
+            installed_child,
+        ) {
+            (None, None, None, None) => None,
+            (
+                Some(generation),
+                Some(lease_fd),
+                Some(installed_lifecycle),
+                Some(installed_child),
+            ) if host => Some(StagedHandoff {
+                generation,
+                lease_fd,
+                installed_lifecycle,
+                installed_child,
+            }),
+            _ => {
+                eprintln!("error: incomplete staged-runtime handoff");
+                usage();
+            }
+        };
 
         if probe {
             Args {
@@ -205,6 +322,9 @@ mod unix_main {
                 child_log: DEFAULT_CHILD_LOG.to_string(),
                 probe: true,
                 experimental_display_monitor: false,
+                runtime_dir: None,
+                staged: None,
+                ram_log_dir: None,
             }
         } else {
             Args {
@@ -216,6 +336,9 @@ mod unix_main {
                 child_log: child_log.unwrap_or_else(|| DEFAULT_CHILD_LOG.to_string()),
                 probe: false,
                 experimental_display_monitor,
+                runtime_dir,
+                staged,
+                ram_log_dir,
             }
         }
     }
@@ -281,11 +404,15 @@ mod unix_main {
         activity: Option<EvidenceWorkerActivity>,
     ) -> std::io::Result<EvidenceObserver> {
         let update_dir = std::path::PathBuf::from(DEFAULT_UPDATE_DIR);
-        let app = std::path::PathBuf::from(child_bin);
+        let (app, lifecycle) = match EVIDENCE_IDENTITY.get() {
+            Some((app, lifecycle)) => (std::path::PathBuf::from(app), lifecycle.clone()),
+            None => (std::path::PathBuf::from(child_bin), None),
+        };
         if let Some(activity) = activity {
             EvidenceObserver::start_tracked(
                 update_dir,
                 app,
+                lifecycle,
                 attempt,
                 started_at,
                 initial,
@@ -296,6 +423,7 @@ mod unix_main {
             EvidenceObserver::start(
                 update_dir,
                 app,
+                lifecycle,
                 attempt,
                 started_at,
                 initial,
@@ -551,6 +679,12 @@ mod unix_main {
             sup.running_activity = None;
             sup.events = None;
         }
+        // FT.5B.3: never start the app while USB drive mode is announced or the installed
+        // release cannot be reached (storage exported). The launch is refused, not attempted.
+        if let Some(reason) = storage_launch_refusal(&sup.child_bin) {
+            state().log(&format!("go_refused reason={reason}"));
+            return false;
+        }
         state().log(&format!(
             "child_start bin={} args={:?} payload={payload:?}",
             sup.child_bin, sup.child_args
@@ -589,6 +723,13 @@ mod unix_main {
         };
         let mut command = Command::new(&sup.child_bin);
         clear_handshake_environment(&mut command);
+        command.env_remove(crate::log_sink::STDIO_BUDGET_ENV);
+        if RAM_LOGS.get().is_some() {
+            command.env(
+                crate::log_sink::STDIO_BUDGET_ENV,
+                crate::log_sink::CHILD_LOG_BUDGET.to_string(),
+            );
+        }
         command
             .args(&sup.child_args)
             .arg(CHILD_DISPLAY_EVENTS_FLAG)
@@ -823,6 +964,168 @@ mod unix_main {
             )),
             Err(e) => state().log(&format!("handoff_failed err={e}")),
         }
+    }
+
+    /// FT.5B.2b: a volumd storage notice. Advisory and possibly late, duplicated or missing:
+    /// crash safety comes from runtime staging, not from this callback. Only bookkeeping happens
+    /// on the LIPC thread; the leave itself runs on its own thread so `unload` stays responsive.
+    unsafe extern "C" fn on_volumd_event(
+        _lipc: LipcHandle,
+        name: *const c_char,
+        event: *mut c_void,
+        _data: *mut c_void,
+    ) -> LIPCcode {
+        let name = cstr(name).to_string();
+        let param = lib().event_int_param(event);
+        let Some(parsed) = StorageEvent::parse(&name, param) else {
+            return LIPC_OK;
+        };
+        let (action, label) = {
+            let mut storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner());
+            let action = storage.observe(parsed);
+            (action, storage.label())
+        };
+        state().log(&format!(
+            "storage_event name={name} param={} state={label}",
+            param.map_or_else(|| "none".to_owned(), |value| value.to_string())
+        ));
+        if let StorageAction::Leave { defer } = action {
+            if let Err(error) = std::thread::Builder::new()
+                .name("storage-leave".into())
+                .spawn(move || run_storage_leave(defer))
+            {
+                state().log(&format!("storage_leave_spawn_failed err={error}"));
+            }
+        }
+        LIPC_OK
+    }
+
+    /// Why a launch must not start the app now, if it must not (FT.5B.3). Two independent signals:
+    /// the volumd notices seen by this host, and whether the installed app (on the userstore)
+    /// is reachable at all, which also covers notices that were missed or came before this host
+    /// subscribed. A staged host runs the app from RAM, so it probes the installed path.
+    fn storage_launch_refusal(child_bin: &str) -> Option<String> {
+        let storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if !storage.permits_launch() {
+            return Some(format!("storage_transition state={}", storage.label()));
+        }
+        let installed = EVIDENCE_IDENTITY
+            .get()
+            .map_or(child_bin, |(installed_child, _)| installed_child.as_str());
+        match std::fs::metadata(installed) {
+            Ok(metadata) if metadata.is_file() => None,
+            Ok(_) => Some(format!(
+                "storage_unavailable path={installed} detail=not_a_file"
+            )),
+            Err(error) => Some(format!(
+                "storage_unavailable path={installed} detail={}",
+                error.kind()
+            )),
+        }
+    }
+
+    /// Post-shutdown work re-checks the storage state before each irreversible step (FT.5B.3).
+    /// A USB connection while it runs stops it at the next step; what is on storage (the
+    /// pending-health record, the install intent) is left for the next ordinary session.
+    fn storage_permits_post_shutdown_step(step: &str) -> bool {
+        let storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if storage.permits_post_shutdown_work() {
+            return true;
+        }
+        state().log(&format!(
+            "post_shutdown_stopped step={step} reason=storage_transition state={}",
+            storage.label()
+        ));
+        false
+    }
+
+    fn set_volumd_property(property: &str) -> bool {
+        match run_bounded(
+            Command::new("lipc-set-prop").args(["-i", VOLUMD, property, "1"]),
+            HELPER_BUDGET,
+        ) {
+            Ok(ok) => {
+                state().log(&format!("storage_volumd_set prop={property} ok={ok}"));
+                ok
+            }
+            Err(error) => {
+                state().log(&format!("storage_volumd_set prop={property} err={error}"));
+                false
+            }
+        }
+    }
+
+    /// One bounded graceful leave: optional deferral, SIGTERM with a short budget (then SIGKILL),
+    /// release, and the established handoff to Kindle Home so appmgrd unloads Ignite.
+    fn run_storage_leave(defer: bool) {
+        state().log(&format!("storage_leave begin defer={defer}"));
+        let deferred = defer && set_volumd_property(PROP_DEFER_UNMOUNT);
+        let stopped = stop_child_for_storage();
+        if deferred {
+            set_volumd_property(PROP_READY_TO_UNMOUNT);
+        }
+        // Only a foreground session hands the panel back; a paused Ignite has no child, and
+        // forcing Home then would disturb whatever the user is doing.
+        if stopped && !state().done.load(Ordering::SeqCst) {
+            handoff_to_kindle_home();
+        }
+        state().log(&format!("storage_leave done child_stopped={stopped}"));
+    }
+
+    /// SIGTERM the child (its ordinary shutdown: input stops, pending notebook and reader state
+    /// is saved through the existing contracts) and wait at most [`STORAGE_SHUTDOWN_BUDGET`],
+    /// then SIGKILL. Returns whether a child was running. The session is recorded as
+    /// interrupted, never as an ordinary stop, so it can never qualify an install.
+    fn stop_child_for_storage() -> bool {
+        let mut guard = match state().child.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let Some(sup) = guard.as_mut() else {
+            return false;
+        };
+        let Some(pid) = sup.child.as_ref().map(std::process::Child::id) else {
+            state().log("storage_child_stop skipped reason=no_child");
+            return false;
+        };
+        if let Some(health) = sup.health.as_mut() {
+            let attempt = health.attempt().to_owned();
+            let after = health.interrupted();
+            state().log(&format!(
+                "launch_health attempt={attempt} pid={pid} state={} reason=storage_transition",
+                after.as_str()
+            ));
+        }
+        sup.events = None;
+        state().log(&format!(
+            "child_stop reason=storage pid={pid} signal=SIGTERM budget_ms={}",
+            STORAGE_SHUTDOWN_BUDGET.as_millis()
+        ));
+        if let Err(e) = signal_term(pid) {
+            state().log(&format!("child_sigterm_failed pid={pid} err={e}"));
+        }
+        let child = sup.child.as_mut().expect("child checked above");
+        let outcome = wait_or_kill(
+            child,
+            STORAGE_SHUTDOWN_BUDGET,
+            KILL_REAP_BUDGET,
+            Duration::from_millis(20),
+        );
+        state().log(&format!(
+            "child_exited pid={pid} reason=storage outcome={outcome:?}"
+        ));
+        if let Some(evidence) = sup.evidence.as_mut() {
+            evidence.record_interrupted(Instant::now());
+        }
+        // Even an unreaped child is abandoned: nothing may wait on storage that is gone.
+        if matches!(outcome, StopOutcome::Unreaped { .. }) {
+            state().log(&format!("storage_child_unreaped pid={pid} action=abandon"));
+        }
+        sup.child = None;
+        sup.health = None;
+        sup.evidence = None;
+        sup.running_activity = None;
+        true
     }
 
     unsafe extern "C" fn on_load(
@@ -1076,7 +1379,7 @@ mod unix_main {
 
         let args = parse_args();
         ensure_log_parent(&args.log_path);
-        let _ = CHILD_LOG.set(args.child_log.clone());
+        let runtime = stage_runtime_or_continue(&args);
 
         let (launch_coordination, degraded_decision_blocker, coordination_error) = if args.probe {
             (None, None, None)
@@ -1096,6 +1399,51 @@ mod unix_main {
             }
         };
 
+        // U1B.1a: RAM-first logs, only for a host that owns the host lock (single live session).
+        let mut log_notes: Vec<String> = Vec::new();
+        let mut log_path = args.log_path.clone();
+        let mut child_log = args.child_log.clone();
+        match (&args.ram_log_dir, launch_coordination.is_some()) {
+            (Some(dir), true) => match crate::log_sink::RamLogs::prepare(
+                dir,
+                std::path::Path::new(&args.log_path),
+                std::path::Path::new(&args.child_log),
+            ) {
+                Ok(logs) => {
+                    // Startup is not shutdown-critical: persist what a previous session left.
+                    log_notes.extend(
+                        logs.flush()
+                            .into_iter()
+                            .map(|r| format!("{r} phase=startup")),
+                    );
+                    log_path = logs.host.ram.to_string_lossy().into_owned();
+                    child_log = logs.child.ram.to_string_lossy().into_owned();
+                    crate::log_sink::set_host_budget(crate::log_sink::HOST_LOG_BUDGET);
+                    log_notes.push(format!(
+                        "log_sink route=ram dir={} host_budget={} child_budget={} persist_host={} persist_child={}",
+                        dir.display(),
+                        crate::log_sink::HOST_LOG_BUDGET,
+                        crate::log_sink::CHILD_LOG_BUDGET,
+                        args.log_path,
+                        args.child_log
+                    ));
+                    let _ = RAM_LOGS.set(logs);
+                }
+                Err(e) => log_notes.push(format!(
+                    "log_sink route=storage reason=ram_dir_unusable detail={e}"
+                )),
+            },
+            (Some(_), false) => {
+                log_notes.push("log_sink route=storage reason=no_host_lock".to_owned())
+            }
+            (None, _) => {
+                if !args.probe {
+                    log_notes.push("log_sink route=storage reason=disabled".to_owned());
+                }
+            }
+        }
+        let _ = CHILD_LOG.set(child_log);
+
         let child = args.child_bin.as_ref().map(|bin| ChildSupervisor {
             child_bin: bin.clone(),
             child_args: args.child_args.clone(),
@@ -1108,7 +1456,7 @@ mod unix_main {
 
         let st = LifecycleState {
             service_name: args.service.clone(),
-            log_path: args.log_path.clone(),
+            log_path,
             done: AtomicBool::new(false),
             unload_seen: AtomicBool::new(false),
             pause_seen: AtomicBool::new(false),
@@ -1121,6 +1469,9 @@ mod unix_main {
             child: Mutex::new(child),
         };
         let _ = STATE.set(st);
+        for note in log_notes {
+            state().log(&note);
+        }
 
         if let Some(error) = coordination_error {
             state().log(&format!(
@@ -1131,11 +1482,14 @@ mod unix_main {
         }
 
         state().log(&format!(
-            "lifecycle_start service={} probe={} lipc_so={} pid={}",
+            "lifecycle_start service={} probe={} lipc_so={} pid={} runtime={runtime} exe={}",
             args.service,
             args.probe,
             args.lipc_so.display(),
-            std::process::id()
+            std::process::id(),
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| format!("unknown({e})"))
         ));
 
         let loaded = match LipcLib::load(&args.lipc_so) {
@@ -1174,6 +1528,12 @@ mod unix_main {
         if !args.probe {
             // Failure is not fatal: scribe-app's first-contact fail-safe still prevents any
             // invisible UI target from activating after a wake.
+            // Install the monitor before subscribing so a transition delivered between the
+            // subscription and the initial `state` read is observed, never lost.
+            if args.experimental_display_monitor {
+                *DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(DisplayMonitor::from_subscriptions(true, true));
+            }
             let mut subscribed = [false; 2];
             for (i, event) in [EVENT_GOING_TO_SCREENSAVER, EVENT_EXITING_SCREENSAVER]
                 .into_iter()
@@ -1188,9 +1548,42 @@ mod unix_main {
                 }
             }
             if args.experimental_display_monitor {
-                let monitor = DisplayMonitor::from_subscriptions(subscribed[0], subscribed[1]);
-                *DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner()) = Some(monitor);
+                let ready = subscribed[0] && subscribed[1];
+                let power_state = if ready {
+                    match lib().get_string(handle, POWERD, "state") {
+                        Ok(value) => {
+                            state().log(&format!("display_monitor_initial power_state={value}"));
+                            Some(value)
+                        }
+                        Err(e) => {
+                            state().log(&format!("display_monitor_initial_failed err={e}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                // Hold the child-supervisor lock (as relay does) so the seed is ordered with
+                // relayed events and with snapshot delivery to a child.
+                let _child = state().child.lock();
+                let mut guard = DISPLAY_MONITOR.lock().unwrap_or_else(|p| p.into_inner());
+                let monitor = guard.get_or_insert(DisplayMonitor::Unknown);
+                if !ready {
+                    *monitor = DisplayMonitor::Unavailable;
+                }
+                monitor.seed_from_power_state(power_state.as_deref());
                 state().log(monitor.snapshot_line());
+            }
+        }
+
+        if !args.probe {
+            for event in crate::storage_transition::SUBSCRIBED_EVENTS {
+                match lib().subscribe(handle, VOLUMD, event, Some(on_volumd_event as _)) {
+                    Ok(()) => state().log(&format!("subscribed source={VOLUMD} event={event}")),
+                    Err(e) => state().log(&format!(
+                        "subscribe_failed source={VOLUMD} event={event} err={e}"
+                    )),
+                }
             }
         }
 
@@ -1213,11 +1606,157 @@ mod unix_main {
             state().pause_seen.load(Ordering::SeqCst),
             state().unload_seen.load(Ordering::SeqCst)
         ));
+        // U1B.1a: unload is acknowledged and the child reaped; moving RAM logs to storage here is
+        // off the shutdown-critical path. Lines logged after this (post-shutdown work) stay in
+        // RAM and are persisted by the next host startup.
+        if let Some(logs) = RAM_LOGS.get() {
+            for report in logs.flush() {
+                state().log(&format!("{report} phase=exit"));
+            }
+        }
         // Post-shutdown path (not inside on_unload): host generation is still live for
         // DecisionBoundary confirmation; child is already reaped.
-        run_post_shutdown_work();
+        // FT.5B.2b: never qualify or install against storage that is (or was this session) in
+        // USB drive mode.
+        let storage = STORAGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if storage.permits_post_shutdown_work() {
+            run_post_shutdown_work();
+        } else {
+            state().log(&format!(
+                "post_shutdown_skipped reason=storage_transition state={}",
+                storage.label()
+            ));
+        }
         lib().close(handle);
         std::process::exit(0);
+    }
+
+    /// U1B.1 executable residency. Returns the runtime mode label when the host continues in
+    /// this process image; on successful staging it does not return (same-PID re-exec).
+    ///
+    /// Policy (U1B.1a):
+    /// - `staged`: running from a verified tmpfs generation.
+    /// - `disabled`: explicit `--no-runtime-staging`.
+    /// - `degraded reason=…`: environment prevented staging (runtime dir unusable, lock busy,
+    ///   tmpfs I/O or memory exhaustion, exec failure). The installed, install-time-verified
+    ///   binaries keep running from `/mnt/us` — today's production behavior — and the state is
+    ///   logged explicitly so qualification can never mistake it for residency.
+    /// - declined (exit 1, before any LIPC registration): the installed sources are unreadable or
+    ///   changing (storage unavailable, install in progress) or a staged copy failed
+    ///   verification. Continuing would execute from failing storage or past an integrity
+    ///   anomaly.
+    ///
+    /// A malformed internal handoff fails closed.
+    fn stage_runtime_or_continue(args: &Args) -> String {
+        use crate::lipc::append_log_line;
+        use crate::runtime_staging::{self, set_cloexec, validate_handoff, StageError};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        if args.probe {
+            return "probe".to_owned();
+        }
+        let log = |msg: String| append_log_line(&args.log_path, &msg);
+        let degraded = |reason: &str, detail: String| {
+            log(format!(
+                "runtime_staging status=degraded reason={reason} executing_from=installed_storage detail={detail}"
+            ));
+            format!("degraded reason={reason}")
+        };
+        if let Some(handoff) = args.staged.as_ref() {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let child = PathBuf::from(args.child_bin.as_deref().unwrap_or_default());
+            if let Err(detail) =
+                validate_handoff(&handoff.generation, &exe, &child, handoff.lease_fd)
+            {
+                log(format!(
+                    "runtime_staging status=invalid_handoff action=exit detail={detail}"
+                ));
+                std::process::exit(1);
+            }
+            let _ = EVIDENCE_IDENTITY.set((
+                handoff.installed_child.clone(),
+                Some(handoff.installed_lifecycle.clone()),
+            ));
+            return "staged".to_owned();
+        }
+        let Some(runtime_dir) = args.runtime_dir.as_ref() else {
+            log("runtime_staging status=disabled executing_from=installed_storage".to_owned());
+            return "disabled".to_owned();
+        };
+        let Some(child_bin) = args.child_bin.as_ref() else {
+            return degraded("no_child", String::new());
+        };
+        let installed_lifecycle = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => return degraded("current_exe", e.to_string()),
+        };
+        // /proc/self/exe is the inode actually executing, even if the path was replaced since.
+        let staged = match runtime_staging::stage(
+            runtime_dir,
+            std::path::Path::new("/proc/self/exe"),
+            std::path::Path::new(child_bin),
+        ) {
+            Ok(staged) => staged,
+            Err(e @ (StageError::Source(_) | StageError::Verification(_))) => {
+                log(format!(
+                    "runtime_staging status=declined reason={} action=exit detail={e}",
+                    e.reason()
+                ));
+                std::process::exit(1);
+            }
+            Err(e) => return degraded(e.reason(), e.to_string()),
+        };
+        log(format!(
+            "runtime_staging status=ready outcome={} generation={} lifecycle_bytes={} app_bytes={} lifecycle_sha256={} app_sha256={} removed_generations={} removed_partials={} elapsed_ms={}",
+            staged.outcome.as_str(),
+            staged.generation.display(),
+            staged.lifecycle_digest.bytes,
+            staged.app_digest.bytes,
+            staged.lifecycle_digest.sha256,
+            staged.app_digest.sha256,
+            staged.removed_generations,
+            staged.removed_partials,
+            staged.elapsed.as_millis()
+        ));
+        let lease_fd = staged.lease.as_raw_fd();
+        if let Err(e) = set_cloexec(lease_fd, false) {
+            return degraded("lease_fd", e.to_string());
+        }
+        let mut command = Command::new(&staged.lifecycle);
+        command
+            .arg("--host")
+            .args(["--service", &args.service])
+            .args(["--log", &args.log_path])
+            .args(["--child-log", &args.child_log])
+            .arg("--lipc-so")
+            .arg(&args.lipc_so);
+        if args.experimental_display_monitor {
+            command.arg("--experimental-display-monitor");
+        }
+        match args.ram_log_dir.as_ref() {
+            Some(dir) => command.arg("--ram-log-dir").arg(dir),
+            None => command.arg("--no-ram-log"),
+        };
+        command
+            .arg("--runtime-dir")
+            .arg(runtime_dir)
+            .arg("--staged-runtime")
+            .arg(&staged.generation)
+            .args(["--runtime-lease-fd", &lease_fd.to_string()])
+            .arg("--installed-lifecycle")
+            .arg(&installed_lifecycle)
+            .args(["--installed-child", child_bin])
+            .arg("--child")
+            .arg(&staged.app)
+            .arg("--")
+            .args(&args.child_args)
+            // Never keep the user store busy through the working directory.
+            .current_dir("/");
+        let error = command.exec();
+        // exec failed: the original image continues, exactly as before U1B.1.
+        let _ = set_cloexec(lease_fd, true);
+        degraded("exec_failed", error.to_string())
     }
 
     fn run_post_shutdown_work() {
@@ -1239,6 +1778,10 @@ mod unix_main {
             state().log(&format!("qualify_reconcile_failed detail={err}"));
         }
 
+        if !storage_permits_post_shutdown_step("install_or_qualify") {
+            return;
+        }
+
         // 2) Deferred install intent takes precedence (reauth + sealed exec).
         match crate::deferred_install::load_intent(&update_dir) {
             Ok(_) => {
@@ -1248,7 +1791,10 @@ mod unix_main {
                     );
                     return;
                 }
-                match crate::deferred_install::run_deferred_install(&update_dir) {
+                match crate::deferred_install::run_deferred_install(
+                    &update_dir,
+                    &storage_permits_post_shutdown_step,
+                ) {
                     Ok(()) => {}
                     Err(err) => state().log(&format!("deferred_install_failed detail={err}")),
                 }
@@ -1280,6 +1826,9 @@ mod unix_main {
             report.exit_code()
         ));
         report.scoped_qualification_eligible()?;
+        if !storage_permits_post_shutdown_step("qualify_commit") {
+            return Err("storage transition before commit; pending-health kept".to_owned());
+        }
         crate::qualification::commit_qualification(update_dir, previous, "ignite-storage-v1")
             .map_err(|e| e.to_string())?;
         state().log("qualify_committed pending_health_retired");

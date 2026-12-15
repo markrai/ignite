@@ -32,7 +32,7 @@ from authenticated_release_assets import (  # noqa: E402
 )
 from package_release import PackageError, package  # noqa: E402
 from test_package_release import _dropbear_dir, _pinned  # noqa: E402
-from test_validate_stage import _write_arm32le_elf  # noqa: E402
+from test_validate_stage import _write_arm32le_elf, write_fixture_notices  # noqa: E402
 from validate_stage import installer_sfx_name  # noqa: E402
 from production_publication_evidence import (  # noqa: E402
     EVIDENCE_HEADER,
@@ -82,7 +82,7 @@ def test_contract_file_matches_python_authority() -> None:
     committed = (_HERE / "publication_component_contract.v1").read_bytes()
     assert committed == build_component_contract_bytes()
     assert b"\r" not in committed, "contract must stay LF-only (Kindle include_str! / OTA)"
-    assert b"role_count=22\n" in committed
+    assert b"role_count=24\n" in committed
     assert committed.startswith(b"IGNITE_PUBLICATION_COMPONENT_CONTRACT_V1\n")
 
 
@@ -96,7 +96,7 @@ def test_build_and_validate_production_evidence(tmp_path: Path) -> None:
     assert b"test-trust-root-only" not in evidence
     validated = parse_and_validate_production_evidence(evidence)
     assert validated.version == VERSION
-    assert len(validated.components) == 22
+    assert len(validated.components) == 24
     assert validated.components[0].role == "scribe-app"
 
 
@@ -596,6 +596,7 @@ def test_package_release_fixture_workflow_integration(
         dropbear_dir=drop,
         out_root=out_plain,
         pinned=pin,
+        notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
         support_zip=False,
     )
     assert not (out_plain / FIXTURE_AUTH_SUBDIR).exists()
@@ -615,6 +616,7 @@ def test_package_release_fixture_workflow_integration(
             dropbear_dir=drop,
             out_root=tmp_path / "out-one-key",
             pinned=pin,
+            notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
             support_zip=False,
             fixture_signing_private_key=disposable_root.private_key_path,
             fixture_signing_public_key=None,
@@ -629,6 +631,7 @@ def test_package_release_fixture_workflow_integration(
         dropbear_dir=drop,
         out_root=out_auth,
         pinned=pin,
+        notices_file=write_fixture_notices(tmp_path / "NOTICES.txt"),
         support_zip=False,
         fixture_signing_private_key=disposable_root.private_key_path,
         fixture_signing_public_key=pub_path,

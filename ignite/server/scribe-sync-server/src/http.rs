@@ -151,7 +151,89 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let protocol = if segs.starts_with(&["v1", "libraries"]) {
+        let mut versions = query
+            .split('&')
+            .filter(|part| *part == "protocol" || part.starts_with("protocol="));
+        match (versions.next(), versions.next()) {
+            (None | Some("protocol=1"), None) => 1,
+            (Some("protocol=2"), None) => 2,
+            _ => return error(400, "invalid_query", "protocol must be 1 or 2, once"),
+        }
+    } else {
+        1
+    };
     match (segs.as_slice(), method) {
+        (["v1", "libraries"], "POST") if protocol == 2 => {
+            error(400, "unsupported_version", "bootstrap requires a V1 genesis")
+        }
+        (["v1", "libraries"], "GET") if protocol == 2 => match store.list_libraries_v2() {
+            Ok(libs) => {
+                let libraries: Vec<_> = libs
+                    .into_iter()
+                    .map(|(l, version)| {
+                        serde_json::json!({
+                            "library_id": l.library_id.to_string(),
+                            "head_server_seq": l.head_server_seq,
+                            "snapshot_sha256": l.snapshot_sha256,
+                            "notebook_count": l.notebook_count,
+                            "page_count": l.page_count,
+                            "snapshot_version": version,
+                        })
+                    })
+                    .collect();
+                json(
+                    200,
+                    serde_json::to_vec(&serde_json::json!({
+                        "v": 2,
+                        "libraries": libraries,
+                    }))
+                    .unwrap(),
+                )
+            }
+            Err(e) => store_error(e),
+        },
+        (["v1", "libraries", id], "GET") if protocol == 2 => match store.head_v2(id) {
+            Ok((info, cur, version)) => json(
+                200,
+                serde_json::to_vec(&serde_json::json!({
+                    "library_id": info.library_id.to_string(),
+                    "genesis_sha256": info.genesis_sha256,
+                    "head_server_seq": info.head_server_seq,
+                    "snapshot_sha256": cur.snapshot_sha256,
+                    "protocol_version": 2,
+                    "snapshot_version": version,
+                    "nested_folders_active": version == 2,
+                    "accept_nested_folders": store.accept_nested_folders.load(Ordering::SeqCst),
+                    "accept_set_page_background": store.accept_set_page_background.load(Ordering::SeqCst),
+                    "accept_replace_stroke_lineages": store.accept_replace_stroke_lineages.load(Ordering::SeqCst),
+                }))
+                .unwrap(),
+            ),
+            Err(e) => store_error(e),
+        },
+        (["v1", "libraries", id, "genesis"], "GET") if protocol == 2 => {
+            match store.genesis_v2(id) {
+                Ok(bytes) => {
+                    #[derive(Serialize)]
+                    struct G<'a> {
+                        library_id: &'a str,
+                        genesis_sha256: String,
+                        snapshot: Box<RawValue>,
+                    }
+                    json(
+                        200,
+                        serde_json::to_vec(&G {
+                            library_id: id,
+                            genesis_sha256: sync_protocol::sha256_hex(&bytes).to_string(),
+                            snapshot: raw(bytes),
+                        })
+                        .unwrap(),
+                    )
+                }
+                Err(e) => store_error(e),
+            }
+        }
         (["v1", "libraries"], "POST") => match store.bootstrap(body) {
             Ok((info, created)) => json(if created { 201 } else { 200 }, info_json(&info)),
             Err(e) => store_error(e),
@@ -230,7 +312,11 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
                 (Err(e), _) | (_, Err(e)) => store_error(e),
             }
         }
-        (["v1", "libraries", id, "snapshot"], "GET") => match store.snapshot(id) {
+        (["v1", "libraries", id, "snapshot"], "GET") => match if protocol == 2 {
+            store.snapshot_v2(id)
+        } else {
+            store.snapshot(id)
+        } {
             Ok(cur) => {
                 #[derive(Serialize)]
                 struct S {
@@ -278,7 +364,11 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
                 .iter()
                 .map(|r| r.get().as_bytes().to_vec())
                 .collect();
-            match store.submit(id, &raws) {
+            match if protocol == 2 {
+                store.submit_v2(id, &raws)
+            } else {
+                store.submit(id, &raws)
+            } {
                 Ok((head, results)) => {
                     if store
                         .hooks
@@ -338,7 +428,11 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
                     )
                 }
             };
-            match store.tail(id, after, limit) {
+            match if protocol == 2 {
+                store.tail_v2(id, after, limit)
+            } else {
+                store.tail(id, after, limit)
+            } {
                 Ok((head, entries)) => {
                     #[derive(Serialize)]
                     struct E {

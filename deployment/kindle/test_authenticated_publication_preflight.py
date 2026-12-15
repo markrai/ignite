@@ -237,7 +237,7 @@ def test_incorrect_component_claims_refused(tmp_path: Path, disposable_root) -> 
     pub = _public_key_hex(disposable_root, tmp_path / "fixture.hex")
     evidence = bundle / f"ignite-kindle-v{VERSION}.publication-evidence"
     raw = evidence.read_bytes().replace(
-        b"component_role_count=22", b"component_role_count=21"
+        b"component_role_count=24", b"component_role_count=23"
     )
     evidence.write_bytes(raw)
     with pytest.raises(PreflightError):

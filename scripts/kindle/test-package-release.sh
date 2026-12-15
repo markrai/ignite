@@ -70,4 +70,36 @@ else
   echo "$out" | grep -q "after the ARM Docker build" || fail "post-ARM error must include the when= text (got: $out)"
 fi
 
+# FT.5B.3a: an existing package directory is refused before Docker runs or anything
+# is written, and stays byte-identical. Fake docker logs instead of building.
+awk '
+  /--check-out-root-only/ && !pre { pre=NR }
+  /docker[[:space:]]+run/ && !docker { docker=NR }
+  /ensure_host_owned_dir[[:space:]]+"\$ROOT\/target"/ { ensure=NR }
+  END {
+    if (!pre) { print "missing --check-out-root-only preflight"; exit 1 }
+    if (!(pre < ensure && pre < docker)) { print "out-root preflight must precede target/ creation and docker"; exit 1 }
+  }
+' <<<"$code" || fail "out-root preflight order is wrong"
+
+FAKEBIN="$TMP/fakebin"
+mkdir -p "$FAKEBIN"
+printf '#!/bin/sh\necho "docker $*" >>"%s/docker.log"\nexit 0\n' "$TMP" >"$FAKEBIN/docker"
+chmod +x "$FAKEBIN/docker"
+OLD="$TMP/package/kindle"
+mkdir -p "$OLD/staging/Ignite-Kindle-0.9.25" "$OLD/component-profiles"
+printf 'previous installer\n' >"$OLD/Install Ignite v0.9.25.sh"
+printf 'old profile\n' >"$OLD/component-profiles/ignite-kindle-component-profile-package.v1"
+printf '0.9.25\n' >"$OLD/staging/Ignite-Kindle-0.9.25/VERSION"
+snap() { (cd "$1" && find . -print0 | LC_ALL=C sort -z | xargs -0 -I{} sh -c 'if [ -f "{}" ]; then sha256sum "{}"; else echo "dir {}"; fi'); }
+before="$(snap "$OLD")"
+if out="$(PATH="$FAKEBIN:$PATH" bash "$WRAP" --out-root "$OLD" 2>&1)"; then
+  fail "package-release.sh must refuse a non-empty --out-root"
+fi
+echo "$out" | grep -q "refusing to reuse non-empty output directory" || fail "unexpected refusal text: $out"
+[ ! -e "$TMP/docker.log" ] || fail "docker ran before the out-root refusal: $(cat "$TMP/docker.log")"
+[ "$(snap "$OLD")" = "$before" ] || fail "refused run modified the existing package directory"
+[ "$(ls -A "$TMP/package")" = "kindle" ] || fail "refused run left extra entries beside the package directory"
+
 echo "PASS: package-release.sh host-owned target/ order and writability"
+echo "PASS: package-release.sh refuses an existing package directory before building"

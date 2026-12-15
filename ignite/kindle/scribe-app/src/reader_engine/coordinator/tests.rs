@@ -10,6 +10,7 @@ const LAYOUT: PageLayout = PageLayout {
     width: 260.0,
     height: 360.0,
     em: 18.0,
+    style: crate::reader_engine::typography::TextStyle::BOOK,
 };
 
 struct Fixture {
@@ -64,6 +65,7 @@ fn start(fixture: &Fixture) -> ReaderCoordinator {
             status: OpenStatus::New,
             page_count: 3,
             selected_page: Some(0),
+            ..
         }
     ));
     reader
@@ -293,4 +295,65 @@ fn graceful_shutdown_refuses_open_session_and_clock_cannot_reverse() {
     assert!(reader.has_unsaved_position());
     reader.abort().unwrap();
     assert!(!fixture.root.exists());
+}
+
+#[test]
+fn relayout_waits_for_a_durable_position_then_restores_it() {
+    let fixture = Fixture::new();
+    let mut reader = start(&fixture);
+    let token = page(&mut reader, 2, 0);
+    present(&mut reader, token, 0);
+    // The acknowledged page is not durable yet: no relayout until it is saved.
+    assert_eq!(reader.relayout(LAYOUT), Err(CoordinatorError::Busy));
+    reader.request_flush();
+    assert!(matches!(
+        next(&mut reader, 0),
+        Event::SaveComplete(SaveStatus::Saved(1))
+    ));
+    reader.relayout(LAYOUT).unwrap();
+    assert_eq!(
+        reader.request_page(0, 260, 360),
+        Err(CoordinatorError::Busy),
+        "no rendering during a relayout"
+    );
+    assert_eq!(reader.relayout(LAYOUT), Err(CoordinatorError::Busy));
+    match next(&mut reader, 0) {
+        Event::Relaid {
+            page_count: 3,
+            selected_page: Some(2),
+            contents,
+        } => assert!(contents.is_empty(), "fixed layouts have no contents"),
+        other => panic!("expected relayout, got {other:?}"),
+    }
+    let token = page(&mut reader, 2, 0);
+    present(&mut reader, token, 0);
+    reader.request_close().unwrap();
+    assert!(matches!(
+        next(&mut reader, 0),
+        Event::SaveComplete(SaveStatus::Unchanged)
+    ));
+    assert!(matches!(next(&mut reader, 0), Event::Closed));
+    finish(reader);
+}
+
+#[test]
+fn failed_relayout_is_reported_and_the_book_can_still_close() {
+    let fixture = Fixture::new();
+    let mut reader = start(&fixture);
+    assert_eq!(
+        ReaderCoordinator::start(SavePolicy::default())
+            .unwrap()
+            .relayout(LAYOUT),
+        Err(CoordinatorError::NoDocument)
+    );
+    reader
+        .relayout(PageLayout {
+            width: 0.0,
+            ..LAYOUT
+        })
+        .unwrap();
+    assert!(matches!(next(&mut reader, 0), Event::RelayoutFailed(_)));
+    reader.request_close().unwrap();
+    assert!(matches!(next(&mut reader, 0), Event::Closed));
+    finish(reader);
 }

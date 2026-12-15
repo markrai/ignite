@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::fixed::Frame;
 use super::session::{OpenStatus, PageLayout, SaveStatus};
 use super::worker::{Command, CommandError, Reply, SubmitError};
 use super::worker::{DisplayToken, PagePixels, PageRequestId, ReaderWorker};
+use super::{ContentsEntry, KnownIdentity};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SavePolicy {
@@ -38,8 +40,18 @@ pub enum Event {
         status: OpenStatus,
         page_count: u32,
         selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
+        /// The book's identity and file stamp, for the library's reading activity.
+        identity: Option<KnownIdentity>,
     },
     OpenFailed(CommandError),
+    /// The document was re-laid out; page indices of the previous layout are void.
+    Relaid {
+        page_count: u32,
+        selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
+    },
+    RelayoutFailed(CommandError),
     PageReady {
         request: PageRequestId,
         pixels: PagePixels,
@@ -61,6 +73,7 @@ pub enum Event {
 enum Phase {
     Closed,
     Opening,
+    Relayouting,
     Idle,
     Rendering(PageRequestId),
     Offered(DisplayToken),
@@ -141,11 +154,36 @@ impl ReaderCoordinator {
         )
     }
 
+    /// Re-lays out the open document. Accepted only while idle with no unsaved position, so the
+    /// displayed position is durable before page indices change; otherwise `Busy` (callers flush
+    /// with [`Self::request_flush`] and retry).
+    pub fn relayout(&mut self, layout: PageLayout) -> Result<(), CoordinatorError> {
+        self.ensure_healthy()?;
+        if self.phase == Phase::Closed {
+            return Err(CoordinatorError::NoDocument);
+        }
+        if self.closing || self.phase != Phase::Idle || self.save_due.is_some() {
+            return Err(CoordinatorError::Busy);
+        }
+        self.submit(Command::Relayout(layout), Phase::Relayouting)
+    }
+
     pub fn request_page(
         &mut self,
         page: u32,
         width: u32,
         height: u32,
+    ) -> Result<PageRequestId, CoordinatorError> {
+        self.request_framed_page(page, width, height, Frame::FIT)
+    }
+
+    /// Like [`Self::request_page`], framing a fixed-layout page with `frame` (FT.4B).
+    pub fn request_framed_page(
+        &mut self,
+        page: u32,
+        width: u32,
+        height: u32,
+        frame: Frame,
     ) -> Result<PageRequestId, CoordinatorError> {
         self.ensure_healthy()?;
         if self.phase == Phase::Closed {
@@ -157,7 +195,7 @@ impl ReaderCoordinator {
         if self.phase == Phase::Idle && self.save_is_due() {
             return Err(CoordinatorError::Busy);
         }
-        let request = match self.worker.request_page(page, width, height) {
+        let request = match self.worker.request_framed_page(page, width, height, frame) {
             Ok(request) => request,
             Err(error) => return Err(self.submit_error(error)),
         };
@@ -260,6 +298,8 @@ impl ReaderCoordinator {
                     status,
                     page_count,
                     selected_page,
+                    contents,
+                    identity,
                 }),
             ) => {
                 self.phase = Phase::Idle;
@@ -267,7 +307,28 @@ impl ReaderCoordinator {
                     status,
                     page_count,
                     selected_page,
+                    contents,
+                    identity,
                 }
+            }
+            (
+                Phase::Relayouting,
+                Ok(Reply::Relaid {
+                    page_count,
+                    selected_page,
+                    contents,
+                }),
+            ) => {
+                self.phase = Phase::Idle;
+                Event::Relaid {
+                    page_count,
+                    selected_page,
+                    contents,
+                }
+            }
+            (Phase::Relayouting, Err(error)) => {
+                self.phase = Phase::Idle;
+                Event::RelayoutFailed(error)
             }
             (Phase::Opening, Err(error)) => {
                 self.phase = Phase::Closed;

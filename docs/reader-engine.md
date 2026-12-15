@@ -1,24 +1,29 @@
-# Reader engine (experimental, opt-in)
+# Reader engine (MuPDF)
 
-Status: **experimental reader display integration, developer-only.** The opt-in application has
-a minimal pen-operated reader screen and an exclusive no-display lifecycle check. No customer
-build contains the engine. Background and plan:
-[markrai/ignite#22](https://github.com/markrai/ignite/issues/22).
+Status (FT.5B.3): **the Books reader is part of the official Kindle build.** The official ARM
+build (`tools/docker_build_armv7hf.sh`) enables the `reader` feature, the official host script
+passes `--experimental-display-monitor` and `--reader-display-library`, and the installer creates
+`/mnt/us/ignite-reader/books/`. Licensing and corresponding source: `docs/release-packaging.md`.
+The sections below are the engineering record of how the engine reached that point; statements
+there that the reader is developer-only or off in customer builds describe earlier milestones.
+Background and plan: [markrai/ignite#22](https://github.com/markrai/ignite/issues/22).
 
 ## What is here
 
-- `scribe-app` has a Cargo feature, `reader`, that is **off by default**. It pulls in Ignite's
+- `scribe-app` has a Cargo feature, `reader`, that is **off by default** for developer and host
+  builds and **on in the official Kindle build**. It pulls in Ignite's
   source-pinned `mupdf` 0.8.0 fork, which builds MuPDF 1.28.6 from source.
 - `ignite/kindle/scribe-app/src/reader_engine.rs` (compiled only with the feature) opens existing
   PDF, EPUB and CBZ files by path without reading the complete file into a Rust buffer. It retains
   `Book::open_bytes` for generated test fixtures, lays out reflowable formats, and renders a page
   as bounded 8-bit gray output. Its tests exercise generated PDF, EPUB and CBZ files, reflow,
   corrupt inputs, path policy, render limits and repeated open/render/close cycles.
-- CI job **Reader engine (experimental, opt-in)** in `.github/workflows/ci.yml`. It runs
-  separately from the release jobs:
-  1. `tools/ci/check_reader_isolation.sh`: `reader` is not a default feature, no packaging or
-     release script enables it, and without it `mupdf` is not in `scribe-app`'s dependency graph
-     or ordinary ARM executable. The enabled graph must contain both `mupdf` and `mupdf-sys`.
+- CI job **Reader engine (MuPDF)** in `.github/workflows/ci.yml`:
+  1. `tools/ci/check_reader_production.sh` (replaced `check_reader_isolation.sh` in FT.5B.3): the
+     official ARM build enables exactly `restore_from_server,reader` for the `scribe-app`
+     executable alone, the official host script enables Books, the production graph contains
+     `mupdf` and `mupdf-sys`, builds without the feature do not, and no diagnostic, harness or QA
+     component reaches packaging.
   2. The `reader_engine` tests execute MuPDF rendering and reflow on the Linux host.
   3. `tools/ci/validate_reader_armv7.sh` links an ordinary ARM executable without MuPDF, an
      equivalent reader-disabled library test executable, and the feature-enabled library test
@@ -37,8 +42,11 @@ An experimental reading-position layer (`reader_engine/location.rs`, milestones 
 turns a page into a layout-independent content location and restores it after relayout or
 reopening. See [Reading positions](#reading-positions-experimental) below.
 
-Out of scope for now: book discovery and catalog, production wiring for persisted positions,
-interactive book folders, UI, packaging and notices in the release payload.
+Since then the feature has gained a Books library (D.1), persisted reading positions (C.2), the
+reader screens (C.4, D.2, D.3), the immersive EPUB reader (FT.4A) and immersive PDF and comic
+reading (FT.4B), all running inside the app
+only in the private developer build (E.2B.2). Out of scope for now: interactive book folders,
+customer packaging, and licence notices in the release payload.
 
 ## Building
 
@@ -787,7 +795,16 @@ cache validation and replacement, symlink refusal, worker admission and
 failure isolation, stale generation handling, and grayscale thumbnail
 composition. D.2 and D.3 remain the navigation and typography phases.
 
+FT.4C (below) replaced parts of this section: requests are matched by generation and file name
+only (no index), up to 18 previews stay in memory, and the cache has 512 slots of 16-level
+thumbnails.
+
 ### Reader controls and single-finger navigation (D.2)
+
+Since FT.4B no book opens in this "classic" screen any more: EPUB books open in the
+[immersive reader](#immersive-epub-reading-ft4a) and PDF and CBZ books in its
+[fixed-layout form](#immersive-pdf-and-comic-reading-ft4b), which keep the same side-third
+taps, swipes and gesture gates. The classic viewport remains for the diagnostic.
 
 The experimental reader retains the existing pen-operated top bar and
 adds finger navigation through the same ReaderScreen actions. The bar is
@@ -853,59 +870,453 @@ tests remain required. D.3 covers typography and reading preferences;
 E covers real-device gesture traces, latency, sleep/wake and resource
 qualification.
 
-### Reading preferences and EPUB typography (D.3)
+### Reading preferences and EPUB typography (D.3, extended in FT.4A)
 
-The experimental Books library exposes Aa SETTINGS in its center header.
-The settings screen is a modal catalog state, operated by the same pen
-and single-finger tap gates as the library. It offers four EPUB font
-sizes (Small 10 pt, Normal 12 pt, Large 16 pt and XL 20 pt) and three
-outer margin presets (Default, Medium and Wide). Selected values are
-highlighted. Reset restores the draft defaults, Cancel discards the
-draft, and Apply commits both values. An unsuccessful write keeps the
-prior active settings and leaves the draft open with an error. Catalog
-swipes and new background preview requests are disabled in this screen.
+The Books library exposes SETTINGS (labelled "Aa SETTINGS" before FT.3) in its centre header;
+since FT.4A the same panel also opens inside a book (see the
+[immersive reader](#immersive-epub-reading-ft4a)). The panel (`app/settings.rs`) is a full-screen
+modal operated by the same pen and single-finger tap gates as the library. One row per setting:
 
-Preferences are library-wide and local to the reader root. They are
-loaded only when entering Books or opening the direct-book diagnostic,
-never by the ordinary notebook startup path. Missing records use
-defaults. Unreadable, malformed, oversized, or unknown-version records
-are not rewritten on read: the library uses defaults and reports an
-error, while the diagnostic logs the failure. Explicit Apply may
-replace an invalid regular record but refuses unsafe file types and
-symlinks. The versioned reading-preferences-v1.json record is capped
-at 1024 bytes on read. A separate regular staging file is written,
-synced and renamed over the committed file. This is atomic replacement
-under the trusted single-owner filesystem contract, not a qualified
-power-loss durability guarantee (the directory is not fsynced).
-Preference writes happen synchronously on Apply, not during rendering.
+| Setting | Options | Default |
+|---|---|---|
+| Font size | 9, 10, 12, 14, 16, 20, 24, 30 pt | 12 |
+| Font | BOOK (publisher), SERIF, SANS | BOOK |
+| Line spacing | BOOK, 1.2, 1.45, 1.75 | BOOK |
+| Alignment | BOOK, LEFT, JUSTIFY | BOOK |
+| Margins | NARROW, NORMAL, WIDE, WIDEST | NORMAL |
+| Book styles | OFF, ON (publisher CSS) | ON |
+| Invert comics | OFF, ON (CBZ only, FT.3) | OFF |
 
-The default EPUB layout remains 550 x 720 pt at 12 pt. Medium/Wide
-add respectively 4%/8% inset per edge to the page rendering box and
-reduce the layout dimensions proportionally so the font scale does
-not intentionally shrink with the margins. These are extra outer
-margins; publisher CSS and the native layout engine still determine
-internal spacing. PDF and CBZ retain their existing rendering settings;
-the preference gate uses the validated book filename extension. The
-reader bar, hit targets, page acknowledgment and fixed-layout positions
-are unchanged. Thumbnail generation retains its independent fixed layout.
+Selected values are highlighted. RESET restores the draft defaults, CANCEL discards the draft,
+and APPLY commits all values. An unsuccessful write keeps the prior active settings and leaves
+the draft open with an error. Catalog swipes and new background preview requests are disabled in
+this screen.
 
-To change typography while reading, use Back to close the reader, enter
-Aa SETTINGS in Books, Apply, and reopen the book. This deliberately
-uses the existing save/close barrier and the content-anchor restore
-path, not a live mutation of a document with outstanding renders.
-A changed layout can change page numbers. Exact or relocated anchors
-are restored according to the existing location policy; unresolved
-fallbacks remain protected and must not overwrite the saved position.
-The preference file contains no page number or reading identity.
+Preferences are library-wide and local to the reader root. They are loaded only when entering
+Books or opening the direct-book diagnostic, never by the ordinary notebook startup path. Missing
+records use defaults. Unreadable, malformed, oversized, or unknown-version records are not
+rewritten on read: the library uses defaults and reports an error, while the diagnostic logs the
+failure. Explicit Apply may replace an invalid regular record but refuses unsafe file types and
+symlinks. The versioned `reading-preferences-v1.json` record is capped at 1024 bytes on read.
+FT.4A fields are additive (`#[serde(default)]`), so records written by earlier builds load with
+the book's own typography; the original font-size and margin names keep their meaning as names
+(`small`, `normal`, `large`, `extra_large`; `default`, `medium`, `wide`). A separate regular
+staging file is written, synced and renamed over the committed file. This is atomic replacement
+under the trusted single-owner filesystem contract, not a qualified power-loss durability
+guarantee (the directory is not fsynced). Preference writes happen synchronously on Apply, not
+during rendering.
 
-Host tests exercise defaults, bounded validation, round trips, symlink
-refusal, staging failure, modal hit targets, draft cancel/apply/reset,
-render-box bounds and saved EPUB anchor preservation across presets.
-No physical memory, visual readability or gesture qualification is
-claimed. Font family overrides, publisher CSS overrides, line spacing,
-per-book settings and live in-reader typography are not included in
-this conservative first preferences slice. Phase E qualifies the
-feature-enabled Kindle runtime before customer activation.
+Typography applies to EPUB only (the preference gate uses the validated file extension). PDF
+and CBZ keep their rendering, except the CBZ-only comic inversion. Thumbnail generation keeps its
+independent fixed layout. How the settings become a layout and a stylesheet is described under
+[Typography](#typography-and-layout).
+
+The preference file contains no page number or reading identity. A changed layout can change
+page numbers; exact or relocated anchors restore according to the existing location policy, and
+unresolved fallbacks stay protected and never overwrite the saved position.
+
+### Immersive EPUB reading (FT.4A)
+
+FT.4A refines reading EPUB books for comfortable daily use in the private build. At FT.4A, PDF
+and CBZ kept the classic D.2 screen; FT.4B (below) moved them to the same immersive screen.
+
+#### Design choices
+
+- **Immersive screen, EPUB only.** EPUB pages fill the panel inside Ignite's margins, above a
+  one-line status (chapter on the left; "page of total · percent" on the right). There is no
+  permanent bar. *Alternative considered:* one interface for every format. Rejected for now
+  because the brief requires PDF and CBZ behaviour to stay intact, and a full-height page changes
+  their scale.
+- **Controls on a centre tap, drawn over the page.** Showing or hiding them never re-lays out or
+  re-renders the book: the panel rows under the controls are saved and restored, and only the
+  covered areas are refreshed. *Alternative:* shrinking the text area while controls are shown,
+  which would re-lay out the book on every toggle.
+- **Settings re-lay out the open book in place.** APPLY inside a book saves the preferences, then
+  the reader thread re-lays out the same document and restores the reading position. *Alternative:*
+  closing and reopening (the D.3 approach), which hashes the whole file again and loses the
+  in-book context.
+- **Ignite owns the outer margins.** MuPDF's default page margins (3em by 2em) grow with the font
+  size and its letterboxing left unused bands. The immersive layout is sized to the actual text area
+  at 3.25 px/pt, the pre-FT.4A scale, so every size keeps its physical size and the page fills the
+  area exactly. The margin presets are 3, 6, 9 and 12% of the panel width per side.
+- **Partial page turns.** Page turns use a partial GC16 update of the whole panel (only changed
+  pixels transition, no full-screen flash). Every eighth presentation, the first page, and the
+  first page after a relayout or wake use a full GC16 refresh to clear ghosting. Fixed layouts
+  use a more conservative policy (FT.4B).
+
+#### Typography and layout
+
+`reader_engine/typography.rs` turns the settings into a `TextStyle`, carried by `PageLayout`
+together with the page size and base font size. Before every layout the session applies it with
+MuPDF's per-document styling (`fz_style_document`, exposed by Ignite's fork as
+`Document::style`). Unlike the deprecated process-wide user CSS, per-document styling never
+affects a document the cover-preview worker lays out on another thread.
+
+The user stylesheet is applied after the book's stylesheets, and every rule is `!important`:
+
+- managed margins: `@page` margins and the body's left and right margin and padding are zeroed;
+- SERIF and SANS set `font-family` on every element (code keeps a monospace face). They use
+  MuPDF's built-in faces; no font files were added;
+- line spacing sets `line-height`;
+- LEFT and JUSTIFY align `p`, `li`, `dd` and `blockquote`; headings and centred blocks keep their
+  own alignment;
+- BOOK STYLES OFF drops the publisher's stylesheets, keeping MuPDF's defaults and these rules.
+
+No rule adds or removes text or requests hyphenation, so the content units behind reading
+positions are unchanged. A host test restores an anchor saved under the book's own style exactly
+under every override.
+
+#### Controls and navigation
+
+While reading, a tap (finger or pen) in the left or right third turns the page, as before, and
+horizontal swipes turn pages with the D.2 gates. The pen now navigates anywhere on the page with
+the same zones, because there is no bar to aim for. A tap in the middle third shows the controls:
+
+- top: **BOOKS** (close the book and return to the library), the book title, **SETTINGS**;
+- bottom: the chapter, "page of total · percent · pages left in chapter", a **scrubber** with
+  chapter ticks (tap anywhere on it to jump to that point of the book), **< CHAPTER**,
+  **CONTENTS**, **GO TO** and **CHAPTER >**, and, after any jump, **RETURN TO PAGE n**.
+
+Tapping the page between the controls closes them. Press and release must hit the same target.
+CONTENTS lists the EPUB table of contents with page numbers for the current layout. It is
+indented by level, opens at the page holding the current chapter, highlights it, and pages with
+PREV/NEXT or swipes. A book without a usable outline gets one "Section n" entry per spine item.
+Entries are bounded (1,024 entries, 6 levels, 160 characters). GO TO is a keypad that accepts
+only pages of the book. Every jump remembers the page left, offered as RETURN until the next jump
+or relayout.
+
+The controls describe the *displayed* page: the page whose presentation last completed. Chapter,
+progress, chapter jumps and the RETURN target all use it, so a page still rendering is never
+remembered as "the page left". Page turns step from the latest *requested* page instead, so quick
+taps are not lost while a page renders (FT.4A.1).
+
+Contents are read with an iterative, bounded walk of MuPDF's outline (Ignite's
+`Document::walk_outline`): it never descends below the kept depth, visits at most 8,192 entries
+(kept or skipped, such as external links), reads at most 4 KiB of each title, and stops at 1,024
+kept entries. No outline tree is materialized on the Rust side. MuPDF's native `fz_load_outline`
+still parses the book's complete outline first, with the native document handler's own recursion
+and allocation; that part is not bounded by Ignite.
+
+#### Positions
+
+Jumps and chapter moves are ordinary navigation: the new page is saved only after it is shown and
+acknowledged. A relayout is accepted only when the coordinator is idle with no unsaved position;
+the reader first cancels outstanding page work and flushes the debounced save. The session anchors
+the displayed page (or, before anything was shown, the selected one) under the old layout and
+restores it under the new one. Nothing counts as displayed until the new layout's page is
+acknowledged, and a protected fallback stays protected. A failed relayout closes the book with an
+error instead of continuing in an unknown state.
+
+FT.4A.1 tightened the lifecycle:
+
+- A full-screen panel (settings, contents, go-to) hides the page. A page that finishes rendering
+  while one is open is discarded, never presented or acknowledged, and is requested again when
+  the panel closes. The controls bands leave the page visible and do not block presentation.
+- A relayout is not dispatched while display authority is away (suspended); it waits for resume.
+- Only one relayout can be requested or running. The controls are inert while one is pending,
+  and a second APPLY cannot replace it.
+- If the position save keeps failing while a relayout waits for it, the relayout is abandoned
+  after three consecutive failures. The book stays in its current layout and its page is shown
+  again; the save keeps retrying. The preferences were already saved, so they apply at the next
+  open, and applying the same settings again retries the relayout.
+
+#### Performance
+
+- Opening lays out the book once; the table of contents is resolved in the same step. Showing,
+  hiding or switching the controls re-lays out and re-renders nothing. APPLY without a layout
+  change (for example only INVERT COMICS) re-lays out nothing.
+- Controls are painted and restored under the same display-authority checks as page
+  presentation, with partial refreshes of the covered rectangles only. Authority is revalidated
+  before each rectangle's refresh is submitted and after it completes. A reported refresh
+  collision is treated like a page-presentation collision: the reader leaves with a display
+  error instead of assuming the panel shows the controls. Ordinary notebook refreshes
+  (`refresh_rect`, keyboard typing) are unchanged; the reader uses a separate reporting variant.
+- The saved panel rows (one screen, 4.6 MB on the Scribe) exist only while controls are open.
+- The reader loop polls every 2 ms while anything happens, and every 12 ms after a quiet second
+  with empty input queues and the pen out of proximity. Previously it always polled every 2 ms.
+  No thread or worker was added.
+
+#### Tests
+
+Host tests cover:
+- stylesheet generation, and rendered evidence that each override wins over a publisher rule;
+- margin ownership, and fixed layouts ignoring styles;
+- table-of-contents resolution, nesting, external-link skipping, layout tracking and the spine
+  fallback;
+- in-place relayout keeping the exact position, an unconfirmed selection and a protected fallback;
+- the coordinator refusing relayout until the position is durable, and failure reporting;
+- the screen's jump, return and relayout flow, and immersive viewport and composition;
+- FT.4A.1: displayed versus requested page; no acknowledgment of a page finished under a
+  full-screen panel (and its later presentation); no relayout dispatch while suspended; a second
+  relayout refused; relayout abandonment after persistent save failures; per-rectangle authority
+  and collision handling of control refreshes; the bounded contents walk (depth, entries, visits);
+- control hit-testing for every target, finger and pen zones, the scrubber, chapter bounds, the
+  contents paging, the keypad bounds and settings apply or failure;
+- the shared settings panel;
+- the refresh and poll-pacing policies, and preference compatibility with records from earlier
+  builds.
+
+#### Not established
+
+- No physical qualification of FT.4A yet: gesture comfort, partial-refresh ghosting on the panel,
+  page-turn latency and memory were not measured on the device.
+- Fonts are limited to MuPDF's built-in base-14 faces. There are no per-book settings.
+- The bitmap UI font is ASCII plus a few symbols: titles with other characters show replacement
+  boxes in the controls, status line and contents.
+- A relayout of a very long book takes as long as opening it. The settings panel shows "Applying
+  settings..." until the new page appears.
+
+### Immersive PDF and comic reading (FT.4B)
+
+FT.4B brings PDF and CBZ books to the immersive screen while keeping fixed-layout rendering
+separate from EPUB reflow. It reuses the FT.4A controls, worker, coordinator, screen and display
+code; there is no second reader. Every FT.4A.1 safeguard applies unchanged: per-rectangle
+display-authority checks and collision handling, requested versus displayed page, presentation
+acknowledgment, the full-screen modal barrier, suspension on sleep and wake, and position
+persistence.
+
+#### Design choices
+
+- **The page may use the whole panel.** A fixed-layout page is centred in the full screen with
+  no margins and no permanent bar. The one-line status ("title or PDF chapter", "page of total ·
+  percent") is drawn only into blank space the page leaves below itself, never over it. Progress
+  is always in the controls. *Alternative:* a reserved status footer, which shrinks every comic
+  page for a line of text.
+- **One framed render, bounded by the screen.** A `Frame` (fit, zoom step, crop, reading
+  direction, window position) travels with each page request. `Book::render_page_framed` scales
+  the page and draws only the visible window into a pixmap of at most the screen
+  (`Device::from_pixmap` with a translated matrix), so zooming never allocates more than one
+  screen. A plain frame (whole page, 100%, no crop) is exactly the earlier whole-page render.
+  *Alternative:* rendering the whole zoomed page and panning over it, which at 300% fit-width
+  needs tens of megabytes per page.
+- **Zoom and pan as reading-order windows.** Zoom steps are 100, 150, 200 and 300% of the fitted
+  size. A page larger than the screen is walked window by window with 10% overlap: along a row
+  in the reading direction, then down. A turn at the last window opens the next page at its
+  start, and a turn back at the first window opens the previous page at its end. FIT WIDTH is
+  the same walk with one column. *Alternative:* free drag panning, which needs continuous
+  partial refreshes that e-ink handles badly, and pinch zoom, which the single-finger gesture
+  tracker does not provide.
+- **Crop by thumbnail.** CROP renders the page once at a 240-pixel thumbnail, finds the rows and
+  columns with at least 1% dark pixels, and frames that area. Crops that would keep less than a
+  fifth of a side, or trim under about 2%, are ignored. The session remembers the crops of the
+  last 16 pages. *Alternative:* MuPDF's bbox device, which reports a scanned page's whole image
+  and so cannot crop scans.
+- **Reading direction.** R TO L (manga) mirrors the page-turn zones, swipes and scrubber, and
+  walks windows from the top right. Pages still advance in document order.
+- **Conservative refreshes.** Every new page uses a full GC16 refresh, because partial updates of
+  image-heavy pages ghost badly. Moving the window on the same page (zoom, pan, fit, crop) is
+  partial, with a full refresh every fourth time.
+
+#### Controls
+
+The controls are those of FT.4A: BOOKS, the title and SETTINGS on top, and chapter and progress,
+the scrubber, CHAPTER < and >, CONTENTS, GO TO and RETURN at the bottom. Contents and chapter
+buttons use the PDF outline, now resolved for PDFs too. Comics have no outline, so those buttons
+are disabled. Fixed layouts add a view row:
+
+| Button | Effect | Remembered |
+|---|---|---|
+| FIT PAGE / FIT WIDTH | whole page, or width filling the screen | yes |
+| `-`, zoom %, `+` | zoom out, back to 100%, zoom in | no (each book opens fitted) |
+| CROP ON / OFF | crop blank margins | yes |
+| L TO R / R TO L | reading direction | yes |
+| INVERT ON / OFF (comics only) | the existing comic inversion | yes, same setting as before |
+
+Changes apply at once, with the controls staying open. The page is requested again under them,
+with acknowledgment and persistence as for any page. Remembered values are saved with the reading
+preferences (new fields default to the previous behaviour, so earlier records load unchanged).
+They are library-wide, not per book. INVERT is the same `invert_comics` setting as in SETTINGS,
+so covers in Books follow it as before.
+
+#### Positions
+
+Reading positions remain whole pages (`FixedPage`). The window position and zoom are not saved:
+a book reopens at its saved page, fitted, at the start of the page. A pan is a new request for
+the same page; it is presented and acknowledged like any page. Its stale renders are discarded
+by request identity, and a pan rendered under a full-screen panel is never presented.
+
+#### Performance and memory
+
+- Each render allocates at most one screen of gray pixels (4.6 MB on the Scribe), whatever the zoom.
+  The described page is capped at 65,536 pixels per side to keep coordinates exact.
+- No page cache: one render at a time, as before. The crop memory is 16 rectangles. A crop costs
+  one thumbnail render per page the first time.
+- No threads, workers or dependencies were added; the documents stay open for the whole session.
+
+#### Tests
+
+Host tests cover:
+- windows matching the same region of a full render at the same scale (fit width, every zoom
+  window, RTL start);
+- the full-screen allocation at the deepest zoom, and plain frames equalling the old render;
+- crop detection, refusals and the bounded crop memory;
+- PDF outlines as contents, and EPUB ignoring framing;
+- the reading-order walk (LTR, RTL, backward, clamping);
+- the screen's walk with latest-intent taps, jumps to a page start, and backward turns to the
+  previous page's end;
+- the modal barrier and suspension during reframes, and that the saved position is the page;
+- mirrored zones, swipes and scrubber, the view row's targets, bounds and painting;
+- the fixed refresh policy;
+- preference scoping and compatibility.
+
+#### Not established
+
+- No physical qualification: refresh quality of the full-refresh policy, tap comfort, render
+  latency at 300% and crop accuracy on real scans were not measured on the device.
+- Framing settings are library-wide; a manga and a western comic need the direction switched.
+- Zoom levels are fixed steps. There is no pinch or drag panning, and no double-page spreads.
+- Crop is per page, so consecutive cropped pages may differ slightly in scale.
+- View-row labels are scaled to fit each button separately, so their sizes differ.
+
+### Books library refinement (FT.4C)
+
+FT.4C makes the Books library usable for a collection of hundreds of books. It reuses D.1's
+discovery, the D.1B preview worker and cache, the D.3 settings panel and the Home screen's search
+keyboard. The EPUB, PDF and CBZ readers are unchanged apart from reporting a finished session.
+
+#### What the library shows
+
+- **Top bar:** NOTEBOOKS (back to Home), SEARCH (or the applied search in quotes), SETTINGS.
+- **Filter row:** ALL, EPUB, PDF, CBZ; the sort order (tap to cycle TITLE, READ, ADDED);
+  REFRESH, or CLEAR while a search is applied.
+- **CONTINUE READING:** a card for the most recently read book in the folder, with its cover,
+  title, author and progress. It is hidden while searching and when there is no history.
+- **Books:** five rows with the card, six without. Each shows the cover, the title, the author
+  and format, and a progress bar with a percentage when progress is known.
+- **Pager:** PREV, "page/pages · N BOOKS", NEXT. Swipes also page.
+- **States:**
+  - an empty folder says where books go;
+  - a search or filter with no results says so;
+  - a book that vanished since the list was read is refused with "That book is no longer in the
+    Books folder." and the list is refreshed;
+  - a book whose preview failed shows UNREADABLE on its placeholder;
+  - a book whose preview succeeded without a cover shows NO COVER.
+
+#### Design decisions
+
+- **Reading activity is a separate, advisory record.**
+  - What it is: `reading-activity-v1.json` in the reader root
+    (`library/activity.rs`). Each entry holds the book's content identity (SHA-256 and length,
+    the position store's key), the file stamp that identity was computed for, the last file
+    name, the time it was read, and optional progress.
+  - How the library uses it: it matches files by stamp, so entering the library only `stat`s
+    files. Nothing is opened, hashed or rendered.
+  - When it is written: once, after a clean close, best-effort. The position store and its
+    anchors are untouched.
+  - Limits: at most 512 books (least recently read dropped) and 256 KB, written atomically.
+    Symlinks are refused.
+  - *Alternative:* hashing every book on entry to look up the position store. That is too slow
+    for hundreds of books, and the position store holds anchors, not percentages.
+- **Progress is never invented.**
+  - What is recorded: the page the reader saved, out of the page total under the layout the
+    book was read in. For EPUB that is what the reader's own status line showed. It is never
+    recomputed for another layout.
+  - When nothing new is recorded:
+    - the close did not confirm a durable save;
+    - the position was a protected fallback;
+    - no page was shown.
+
+    In those cases the earlier value stands, or there is none.
+  - When nothing is shown: a file whose stamp changed (rewritten, or renamed where the file
+    system updates the change time) shows no progress until it is opened again. Opening it
+    restores its position through the content-keyed store, as before.
+- **Identity is content, not file name.** A renamed book keeps one entry, which moves to the new
+  stamp when it is next read. File names are only for display.
+- **Sorting uses metadata every book has.**
+  - TITLE: the file name, case-insensitive, with numbers in natural order (Vol 2 before Vol 10).
+    Embedded titles arrive lazily, so ordering by them would reshuffle the list while browsing.
+  - READ: the activity record; unread books follow by title.
+  - ADDED: the file's status-change time, which reflects when it arrived on the device.
+- **Search.**
+  - Matching: the query matches the file name and any known embedded title or author, all
+    terms, case-insensitive.
+  - How titles become known: while searching, the preview worker also answers "text-only"
+    requests from the preview cache, reading our cache records and never a book. So titles of
+    books previewed before become searchable; never-previewed books match by file name.
+  - Input: the Home search keyboard (`TitleEditor`, `KeyboardLayout::docked`) is reused.
+    Results update as you type, DONE keeps the search, CANCEL clears it.
+- **Previews are keyed by file name.**
+  - Matching: results carry the generation and the file name, not a list position. A result
+    that arrives after sorting, filtering or paging lands on the same book, and a refresh
+    rejects anything in flight.
+  - Memory: at most 18 previews (the least recently used off-screen one goes first), plus the
+    text of books seen this session.
+  - Failures: a failed preview is remembered and not retried until REFRESH.
+- **The preview cache holds the whole library.**
+  - Size: one slot per book the library can admit (512, by a 16-bit path hash). Thumbnails are
+    stored at the panel's 16 gray levels, one hex digit per pixel, about 36 KB per book
+    instead of about 130 KB.
+  - Compatibility: the schema moved to 2, so older records are ignored and overwritten in place
+    (slots 0 to 63 keep their names).
+  - Why: with 64 single-record slots a large library rendered most covers again on every visit.
+- **Non-ASCII titles.**
+  - Text the 5x7 bitmap font can show uses it, consistent with the rest of Ignite.
+  - Other text uses the Source Sans 3 face already embedded for notebook text, rasterised by
+    `fontdue` (`app/label.rs`). That covers Latin, Greek and Cyrillic; CJK and other scripts
+    still show replacement marks.
+  - No font file or dependency was added; the face is parsed once, on first use.
+- **Quieter refreshes and idle loop.**
+  - Refreshes: page and mode changes use a full refresh. Typing, filter and sort changes, and
+    arriving covers use a partial one.
+  - Polling: the library loop uses the reader's adaptive polling (2 ms while active, 12 ms after
+    a quiet second) instead of a constant 2 ms.
+  - No new thread: the preview worker is the D.1B worker, alive only while Books is open.
+
+#### Tests
+
+Host tests cover:
+- activity records: round trip by stamp, identity across renames, progress kept when not
+  re-saved, the size bound, corrupt and oversized files, and symlink refusal;
+- the screen's reading record after a clean close, and none before a page is confirmed;
+- format filters, every sort order, natural order, the CONTINUE READING card and progress
+  from activity, and progress disappearing for a rewritten file;
+- search through the docked keyboard, DONE and CANCEL, CLEAR, and titles learned from cached
+  text;
+- previews attached by name across sorting and paging, rejection after refresh, bounded memory,
+  and unreadable books not retried;
+- vanished books, the empty-folder state, thumbnail scaling and inversion;
+- cache encoding at 16 levels, text-only lookups that never open books, and slot capacity;
+- non-ASCII titles drawn inside their box, and ellipsis fitting.
+
+#### Not established
+
+- No physical qualification: library entry time with hundreds of books, preview cache behaviour
+  on the Kindle file system, refresh quality and the TTF titles were not measured on the device.
+- The device clock orders READ; a wrong clock orders recent books wrongly but changes no
+  progress.
+- Duplicate copies of the same content share one activity entry, so only the copy read most
+  recently shows progress.
+- Search covers embedded titles only for books previewed before; others match by file name.
+- CJK and other scripts outside Source Sans 3 still show replacement marks.
+
+### In-book links (FT.5A)
+
+Found during personal acceptance: tapping a chapter link on a contents page (Project Gutenberg's
+War & Peace has twelve pages of them) turned the page instead. EPUB pages now follow internal links.
+
+- **Links win, taps stay.** On the reading page a tap (finger or pen) on a link jumps to its page,
+  remembering the page left for RETURN like any contents jump. A tap within 24 px of a link
+  follows the nearest one, for finger-sized taps on small text. Every other tap keeps the
+  thirds: previous, controls, next. Swipes always turn pages. While the controls or a panel are
+  open, links are inert. A link to the page already shown consumes the tap.
+- **Only internal links.** Links to another page of the current layout are kept. Web addresses
+  and links MuPDF cannot resolve are dropped, so a tap there turns the page as before. An unknown
+  `#fragment` resolves to the start of its chapter (MuPDF's behaviour).
+- **Collected with the render.** The worker reads the page's links (`Book::page_links`) right
+  after rendering it and returns them in the page's pixels. At most 256 are kept per page, out of
+  at most 1,024 examined, in reading order. A failure to read links shows the page without them.
+  The screen keeps the links of the presented page mapped to the panel and offers them only while
+  that page is the displayed one: not while suspended, during a relayout, or before the first page.
+- **Reflowable only.** PDFs and comics have no link targets yet: zoom, crop and panning would need
+  the frame's mapping, and their taps keep the FT.4B behaviour.
+- **Fork fix.** The vendored `Page::links` iterator panicked when a destination could not be
+  resolved; it now yields such links without a destination (see `vendor/README.md`).
+- **Log.** `reader_link_followed from=<page> to=<page>`.
+
+Tests: link resolution, order, scaling, relayout and dropping (engine); hit priority, slop,
+nearest link, same-page taps, gestures, swipes and open controls (UI); placement on the panel and
+lifetime with the displayed page (display). Checked against War & Peace on the host: every
+contents line leads to its chapter.
 
 ### Physical baseline and follow-up (E.1 / E.1A)
 
@@ -1452,6 +1863,95 @@ E.2 must requalify the changed binary and visual/latency behavior on hardware.
 E.4 retains the physical gesture gate and E.6 the extended memory/lifecycle
 soak. The reader remains off by default.
 
+##### E.2B.2: hosted Books admission (private developer build)
+
+This slice uses the E.2B.2a device evidence. It applies on FW 5.18.6:
+- powerd exposes a readable string `state` with the values `active`, `screenSaver`, `readyToSuspend`, `suspended` and `activeCoveron`;
+- `state` becomes `active` before `exitingScreenSaver` is delivered.
+
+**Lifecycle host** (only with `--experimental-display-monitor`):
+- Installs the monitor *before* subscribing, so a transition delivered between subscription and the property read is observed, not lost.
+- After both powerd subscriptions succeed, it reads `com.lab126.powerd state` once via `LipcGetStringProperty`.
+  - Only `active` seeds `awake`.
+  - `screenSaver`, `readyToSuspend` and `suspended` seed `asleep`.
+  - Anything else stays `unknown`: `activeCoveron`, an unexpected value, a failed read, or a library without the optional symbols.
+- A transition observed before the seed wins, and later events override the seed.
+- Missing subscription authority is never upgraded by the property read.
+- The seed is taken under the child-supervisor lock, which orders it with relay and snapshot delivery.
+- Ordinary launches without the option are unchanged.
+
+**Child** (`reader` feature only):
+- Accepts `--reader-display-library` in hosted (`--display-events-stdin`) mode and selects the hosted observation source.
+- The direct-book diagnostic remains standalone-only.
+- Books entry is refused (`books_refused`) unless the observation is monitored and awake. Loss or invalidation after entry keeps the existing fatal or interrupt behaviour.
+- Hosted mode is the installed app, so the standalone D2 rule does not apply to its own `--device-dir`/`--sync-dir`. That rule requires disposable state separate from production.
+- The reader root is still validated against notebook data and every protected application root.
+- If the reader root is missing or unusable in hosted mode, the session starts **without Books** (`reader_library_unavailable`) rather than refusing notebooks.
+- Ordinary builds still reject every reader option.
+
+**Not established:**
+- No provider-loss detection: a powerd restart is not observed, as before.
+- No atomic exclusion between an authority check and a framebuffer write.
+- Sustained-use, memory and hibernation qualification of the hosted reader (see the physical
+  record below for what was checked).
+
+**Private build:**
+- `tools/reader-private/build-private.sh` wraps the unmodified official packager with:
+  - a reader-enabled release `scribe-app`, from the validator's `IGNITE_READER_BUILD_APP_RELEASE=1` path;
+  - the customer-build `scribe-lifecycle`;
+  - a host script derived from the customer script by inserting only the two opt-in options.
+- The result is a normal recoverable install with LKG retention, pending-health qualification and an untouched notebook tree.
+- It is developer-only, never published, and customer packaging is unchanged. `check_reader_isolation.sh` remains in force.
+- The reproducible build procedure is in [`tools/reader-private/README.md`](../tools/reader-private/README.md).
+  `build-private.sh` refuses a reader app older than any `scribe-app` source file (it previously
+  checked only `runtime.rs`, which let an unrelated edit go unnoticed).
+
+##### Comic inversion for a system-inverted panel (FT.3)
+
+On the FT.3 device, Kindle Dark Mode inverts the whole panel after Ignite writes the framebuffer.
+A framebuffer capture showed Ignite's own pixels correct (black text on white, comic captions
+white) while the panel showed their negative. Text-only content reads as an ordinary dark mode,
+but comic artwork appears as a photographic negative. Ignite cannot read or change that system
+setting, so the reader offers an explicit, user-controlled compensation:
+
+- `ReadingPreferences::invert_comics` (default off; `#[serde(default)]`, so records written before
+  it existed still load with it off, and the record version stays 1).
+- SETTINGS shows an INVERT COMICS OFF/ON toggle in row 4; Apply persists it with the other values.
+- `for_book` applies it to `.cbz` only: EPUB and PDF are never inverted.
+- `Viewport::with_inverted_pages` inverts only the rendered page pixels during composition; the
+  reader bar and the rest of the screen are unchanged. CBZ cover thumbnails in Books follow the
+  committed setting.
+- The panel waveform and refresh flags are unchanged (GC16, flags 0).
+
+Host tests cover defaults, legacy-record loading, CBZ-only application, the toggle hit target and
+Apply, negative page composition with untouched chrome, and inverted thumbnails.
+
+##### Physical record (FT.1–FT.3, one Kindle Scribe, FW 5.18.6, 2026-12-05)
+
+Completed (operator-supervised, log- and framebuffer-confirmed):
+- Off-device backup of notebook data and app state, verified against the reference tree hash.
+- v0.9.25 health qualification through an ordinary session, then `0.9.25-reader.1` installed over
+  SSH: `install_ok`, notebook data untouched, v0.9.25 retained as `previous-release`.
+- First hosted launch started under the screensaver: the host logged
+  `display_monitor_initial power_state=screenSaver` and `display-monitor-v1 ready asleep`; on wake
+  the child restored Home. Exit via Home committed the pending-health record
+  (`qualify_committed pending_health_retired`).
+- Books discovered six user files (EPUB, and CBZ up to 955 MB, mixed-case extensions). EPUB and CBZ
+  opened, paginated and turned pages; positions saved (`reader_save status=Saved`). CBZ page turns
+  measured 0.59–0.87 s render plus about 0.37 s GC16 refresh.
+- The Dark Mode inversion above was diagnosed from a framebuffer capture; `0.9.25-reader.2`
+  (comic inversion) was installed: `install_ok`, installed `scribe-app` hash matches the build.
+
+Deferred (not yet observed or reported; not passed):
+- `0.9.25-reader.2` health qualification session and physical confirmation of the toggle.
+- PDF on the device (no PDF was loaded), font-size change and reopen, position restore after
+  relaunch, Books↔Notebooks round trip with a stroke, sleep/wake while reading, and Exit from the
+  reader.
+- Deferred findings F-1 (first finger tap after wake may be dropped), F-2 (suspected pen-proximity
+  suppression) and F-3 (stuck "Opening" tile after an interrupted launch).
+- USB resilience (U1, on `feat/u1-runtime-residency`): close Ignite before USB data connections.
+- Benchmarks, hibernation cycles and soak: out of scope for the private build.
+
 ### Document identity ownership
 
 `Book::open_path_identified(path, known)` binds the identity while opening. The existing path
@@ -1724,13 +2224,16 @@ still need review before any build containing the reader ships.
   source immutable.
 - **Production distribution and licensing notices:** component inventory, provenance, and notices
   in the release pipeline remain unresolved. Reader artifacts are experimental validation output.
-- **EPUB anchors:** an experimental content-anchor API with host tests; see
-  [Reading positions](#reading-positions-experimental). Not measured on the Kindle.
-- **Book catalog and stable identity:** separate a file's identity (content hash) from the logical
-  book it holds; no storage or catalog is part of Phase 0.
-- **Reading-position persistence:** no store or committed record format exists.
-- **Reader UI:** no UI or application call site exists.
-- **Hardware acceptance:** three initial physical smoke tests now exist, but one cycle
-  per format is insufficient for sustained-use acceptance. Multipage navigation,
-  retained-memory trends, real-world content and normal Ignite integration have
-  not been qualified.
+- **EPUB anchors:** content anchors (C.1) are saved on the Kindle in the private build (FT.3).
+  Restoration after relaunch and across layout changes is host-tested; physical restore after
+  relaunch is still a deferred FT.3 check.
+- **Book catalog and stable identity:** the Books library (D.1) lists files; positions are keyed
+  by content hash. There is no catalog that relates editions or copies of the same book.
+- **Reading-position persistence:** the device-local two-slot store (C.2B) syncs each record and
+  its directory, but the Kindle user-storage filesystem's real sync, rename and lock behaviour has
+  not been physically qualified.
+- **Reader UI:** the Books library and reader run inside the installed app only in the private
+  developer build (E.2B.2); customer builds keep the reader disabled.
+- **Hardware acceptance:** E.1 and the FT.1–FT.3 private-build checks cover functional use on one
+  device (see the E.2B.2 physical record). Retained-memory trends, sustained use, hibernation
+  and USB resilience are not qualified.

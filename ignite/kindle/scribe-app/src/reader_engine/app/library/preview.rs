@@ -18,15 +18,45 @@ use super::ReaderPaths;
 pub const THUMB_WIDTH: u32 = 160;
 pub const THUMB_HEIGHT: u32 = 224;
 const MAX_TEXT_CHARS: usize = 200;
-const CACHE_SLOTS: usize = 64;
+/// One cached preview per slot; as many slots as the library holds books (FT.4C), so a full
+/// library is not re-rendered on every visit. Thumbnails are stored at 16 gray levels (the
+/// panel's), one hex digit per pixel: at most about 36 KB per slot.
+const CACHE_SLOTS: usize = 512;
 const MAX_CACHE_BYTES: usize = 160 * 1024;
-const CACHE_SCHEMA: u32 = 1;
+const CACHE_SCHEMA: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thumbnail {
     pub width: u32,
     pub height: u32,
+    #[serde(with = "gray16")]
     pub pixels: Vec<u8>,
+}
+
+/// Thumbnail pixels as one hex digit (16 gray levels) each. Reading expands `n` to `n * 17`, so
+/// stored thumbnails come back as exact panel gray levels.
+mod gray16 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(pixels: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let text: String = pixels
+            .iter()
+            .map(|value| DIGITS[usize::from((u16::from(*value) + 8) / 17).min(15)] as char)
+            .collect();
+        serializer.serialize_str(&text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.chars()
+            .map(|ch| {
+                ch.to_digit(16)
+                    .map(|level| level as u8 * 17)
+                    .ok_or_else(|| serde::de::Error::custom("invalid thumbnail pixel"))
+            })
+            .collect()
+    }
 }
 
 impl Thumbnail {
@@ -117,7 +147,7 @@ fn cache_location(
     let stamp = identity.stamp().filter(|stamp| stamp_is_settled(*stamp))?;
     let cache = paths.preview_cache().ok()?;
     let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
-    let slot = usize::from(digest[0]) % CACHE_SLOTS;
+    let slot = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % CACHE_SLOTS;
     let key = format!("{digest:x}:{stamp:?}");
     Some((cache.join(format!("slot-{slot:02}.json")), key))
 }
@@ -183,6 +213,19 @@ fn file_identity(path: &Path) -> Result<FileIdentity, ReaderError> {
     Ok(FileIdentity::from_metadata(&regular_file_metadata(path)?))
 }
 
+/// The cached title and author of `name`, without opening the book (search, FT.4C). `None`
+/// when the book has no valid cache record for its current file stamp.
+fn cached_text(paths: &ReaderPaths, name: &Path) -> Option<Preview> {
+    let path = paths.book(name).ok()?;
+    let before = file_identity(&path).ok()?;
+    let (slot, key) = cache_location(paths, &path, &before)?;
+    let cached = load_cache(&slot, &key)?;
+    Some(Preview {
+        thumbnail: None,
+        ..cached
+    })
+}
+
 fn preview(paths: &ReaderPaths, name: &Path) -> Result<Preview, ReaderError> {
     let path = paths.book(name).map_err(ReaderError)?;
     let before = file_identity(&path)?;
@@ -207,11 +250,14 @@ fn preview(paths: &ReaderPaths, name: &Path) -> Result<Preview, ReaderError> {
     Ok(result)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// A preview request. Results are matched back by `generation` and the book's file `name`,
+/// never by its position in a list, so sorting or filtering cannot attach them to another book.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub generation: u64,
-    pub index: usize,
     pub name: PathBuf,
+    /// Only the cached title and author (no book is opened or rendered).
+    pub text_only: bool,
 }
 
 pub struct Response {
@@ -234,11 +280,12 @@ impl Worker {
             .name("book-preview".into())
             .spawn(move || {
                 while let Ok(request) = requests.recv() {
-                    let result = preview(&paths, &request.name);
-                    let response = Response {
-                        request,
-                        preview: result.ok(),
+                    let preview = if request.text_only {
+                        cached_text(&paths, &request.name)
+                    } else {
+                        preview(&paths, &request.name).ok()
                     };
+                    let response = Response { request, preview };
                     if responses.send(response).is_err() {
                         break;
                     }

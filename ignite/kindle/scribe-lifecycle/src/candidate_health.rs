@@ -817,9 +817,12 @@ struct WorkerResources {
 }
 
 impl EvidenceObserver {
+    /// `lifecycle` names the installed lifecycle executable whose identity is verified; `None`
+    /// verifies the running executable (unstaged hosts).
     pub fn start<F>(
         update_dir: PathBuf,
         app: PathBuf,
+        lifecycle: Option<PathBuf>,
         attempt: LaunchAttempt,
         started_at: Instant,
         initial: InitialEvidence,
@@ -832,7 +835,7 @@ impl EvidenceObserver {
             update_dir,
             app,
             WorkerResources {
-                lifecycle: None,
+                lifecycle,
                 activity: None,
             },
             attempt,
@@ -845,6 +848,7 @@ impl EvidenceObserver {
     pub fn start_tracked<F>(
         update_dir: PathBuf,
         app: PathBuf,
+        lifecycle: Option<PathBuf>,
         attempt: LaunchAttempt,
         started_at: Instant,
         initial: InitialEvidence,
@@ -858,7 +862,7 @@ impl EvidenceObserver {
             update_dir,
             app,
             WorkerResources {
-                lifecycle: None,
+                lifecycle,
                 activity: Some(activity),
             },
             attempt,

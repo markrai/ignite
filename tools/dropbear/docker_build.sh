@@ -41,7 +41,8 @@ pin_mismatch() {
 
 check_out() {
   local have_sha have_bytes
-  [ -f "$OUT/dropbearmulti" ] && [ -f "$OUT/elf.sha256" ] && [ -f "$OUT/provenance.txt" ] || return 1
+  [ -f "$OUT/dropbearmulti" ] && [ -f "$OUT/elf.sha256" ] && [ -f "$OUT/provenance.txt" ] \
+    && [ -f "$OUT/LICENSE" ] || return 1
   have_sha="$(sha256sum "$OUT/dropbearmulti" | awk '{print $1}')"
   have_bytes="$(wc -c <"$OUT/dropbearmulti" | tr -d ' ')"
   [ "$have_sha" = "$want_sha" ] && [ "$have_bytes" = "$want_bytes" ] || return 1
@@ -82,6 +83,7 @@ docker run --rm \
     cp -a /work/dropbear-out/dropbearmulti "/src/$IGNITE_DROPBEAR_REL/dropbearmulti"
     cp -a /work/dropbear-out/elf.sha256 "/src/$IGNITE_DROPBEAR_REL/elf.sha256"
     cp -a /work/dropbear-out/provenance.txt "/src/$IGNITE_DROPBEAR_REL/provenance.txt"
+    cp -a /work/dropbear-out/LICENSE "/src/$IGNITE_DROPBEAR_REL/LICENSE"
     chmod 0755 "/src/$IGNITE_DROPBEAR_REL/dropbearmulti"
   '
 

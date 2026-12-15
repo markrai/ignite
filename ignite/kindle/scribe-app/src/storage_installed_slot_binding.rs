@@ -32,7 +32,7 @@ const MAX_PENDING_BYTES: u64 = 4 * 1024;
 const MAX_INVENTORY_BYTES: u64 = 32 * 1024;
 const MAX_COMMIT_BYTES: u64 = 512;
 const MAX_DIRECTORY_ENTRIES: usize = 64;
-const TOTAL_COMPONENTS: usize = 22;
+const TOTAL_COMPONENTS: usize = 24;
 
 const INVENTORY_NAMES: [&str; 18] = [
     "scribe-app",
@@ -459,6 +459,8 @@ fn expected_component_path(config: &SlotBindingConfig, role: &str) -> Option<Pat
                 Some(app.join("assets/licenses/noto-emoji/upstream_info.md"))
             }
             "license-source-sans-3" => Some(app.join("assets/licenses/source-sans-3/OFL.txt")),
+            "license-ignite" => Some(app.join("assets/licenses/ignite/LICENSE")),
+            "notices-ignite" => Some(app.join("assets/licenses/ignite/NOTICES.txt")),
             "install-runtime" => Some(app.join("tools/ignite-release/lib/install-runtime.sh")),
             "uninstall-runtime" => Some(app.join("tools/ignite-release/lib/uninstall-runtime.sh")),
             "backup-runtime" => Some(app.join("tools/ignite-release/lib/backup-runtime.sh")),
@@ -936,8 +938,13 @@ fn verify_candidate_closed_directories(config: &SlotBindingConfig) -> Result<(),
     verify_closed_mixed_directory(
         &config.app_root.join("assets/licenses"),
         &[],
-        &["noto-emoji", "source-sans-3"],
+        &["ignite", "noto-emoji", "source-sans-3"],
         "candidate-licenses-directory",
+    )?;
+    verify_closed_directory(
+        &config.app_root.join("assets/licenses/ignite"),
+        &["LICENSE", "NOTICES.txt"],
+        "candidate-ignite-license-directory",
     )?;
     verify_closed_directory(
         &config.app_root.join("assets/licenses/noto-emoji"),

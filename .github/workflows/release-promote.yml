@@ -1,9 +1,12 @@
 # Promote previously built CI artifacts to a GitHub Release without rebuilding.
 # Publication requires successful CI, recorded artifact identity, and authenticated promotion.
-# Slice 3k: also requires offline evidence+binding under
-# IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR and a provisioned production pin.
-# While tools/release/kindle-release-public-key.hex remains UNPROVISIONED, verify
-# refuses and no Release is created. Fixture-signed assets never qualify.
+# Slice 3k: also requires the offline ceremony's publication evidence, binding and binding
+# signature, verified against the repository production pin. FT.5B.3a: no files are handed
+# to this workflow. Promotion rebuilds evidence and binding from the CI run's own Scriptlet
+# and packaging measurement (cross-checked against the recorded commit and run) and attaches
+# the two offline content signatures. CI identity is verified separately, not signed by these
+# Kindle signatures. Missing, content-mismatched or tampered signatures refuse; nothing private
+# ever reaches GitHub. Fixture-signed assets never qualify.
 # Inputs reach shell steps through env only, never through ${{ }} inside run scripts.
 name: Promote release
 
@@ -30,8 +33,16 @@ on:
         description: 128-character Ed25519 signature hex from the offline signing helper
         required: true
         type: string
+      kindle_binding_signature:
+        description: 128-character Ed25519 publication-binding signature hex from the offline ceremony
+        required: true
+        type: string
       linux_sha256:
         description: SHA-256 of the verified CI-produced ignite-server-*-linux-x86_64.tar.gz
+        required: true
+        type: string
+      source_sha256:
+        description: SHA-256 of the verified CI-produced ignite-X.Y.Z-source.tar.gz (complete corresponding source)
         required: true
         type: string
       confirm:
@@ -61,7 +72,9 @@ jobs:
       IGNITE_PROMOTE_COMMIT: ${{ inputs.commit }}
       IGNITE_PROMOTE_KINDLE_SHA256: ${{ inputs.kindle_sha256 }}
       IGNITE_PROMOTE_KINDLE_SIGNATURE: ${{ inputs.kindle_signature }}
+      IGNITE_PROMOTE_KINDLE_BINDING_SIGNATURE: ${{ inputs.kindle_binding_signature }}
       IGNITE_PROMOTE_LINUX_SHA256: ${{ inputs.linux_sha256 }}
+      IGNITE_PROMOTE_SOURCE_SHA256: ${{ inputs.source_sha256 }}
       IGNITE_PROMOTE_CONFIRM: ${{ inputs.confirm }}
       IGNITE_PROMOTE_WORK: ${{ github.workspace }}/promote-work
       GH_TOKEN: ${{ github.token }}

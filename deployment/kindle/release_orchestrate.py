@@ -182,7 +182,10 @@ def stage_nine_file_candidate(
     signed: SignedBundle,
     dest: Path,
 ) -> Path:
-    """Assemble the nine publication assets into ``dest`` (must be unused)."""
+    """Assemble the eleven publication assets into ``dest`` (must be unused).
+
+    The function keeps its historical name; FT.5B.3 added the corresponding-source pair.
+    """
     if dest.exists():
         raise OrchestrateError("nine-file destination must be unused")
     dest.mkdir(parents=True, exist_ok=False)
@@ -211,6 +214,10 @@ def stage_nine_file_candidate(
         identity.linux_bundle_name: acquired.linux_dir / identity.linux_bundle_name,
         f"{identity.linux_bundle_name}.sha256": (
             acquired.linux_dir / f"{identity.linux_bundle_name}.sha256"
+        ),
+        identity.source_archive_name: acquired.source_dir / identity.source_archive_name,
+        f"{identity.source_archive_name}.sha256": (
+            acquired.source_dir / f"{identity.source_archive_name}.sha256"
         ),
     }
     for name, src in mapping.items():
@@ -245,6 +252,8 @@ def promote_env_from_bundles(
         raise OrchestrateError("kindle sha malformed")
     if not _HEX64.fullmatch(identity.linux_bundle_sha256):
         raise OrchestrateError("linux sha malformed")
+    if not _HEX64.fullmatch(identity.source_archive_sha256):
+        raise OrchestrateError("source sha malformed")
     tag = identity.tag
     run_id = str(identity.ci_run_id)
     conf = confirm or f"publish {tag} from run {run_id}"
@@ -262,6 +271,7 @@ def promote_env_from_bundles(
             "IGNITE_PROMOTE_CONFIRM": conf,
             "IGNITE_PROMOTE_KINDLE_SHA256": identity.scriptlet_sha256,
             "IGNITE_PROMOTE_LINUX_SHA256": identity.linux_bundle_sha256,
+            "IGNITE_PROMOTE_SOURCE_SHA256": identity.source_archive_sha256,
             "IGNITE_PROMOTE_KINDLE_SIGNATURE": sig_hex,
             # Forward slashes: Git Bash + sha256sum mishandle backslash Windows paths.
             "IGNITE_PROMOTE_AUTHENTICATED_ASSETS_DIR": _bash_friendly_path(

@@ -68,6 +68,10 @@ for process_dir in /proc/[0-9]*; do
       die "Ignite is running as PID $process_pid. Open Home, then run Uninstall Ignite again."
       ;;
   esac
+  # U1B.1: staged (tmpfs) executables are Ignite too.
+  if ignite_exe_is_ignite "$process_exe"; then
+    die "Ignite is running as PID $process_pid. Open Home, then run Uninstall Ignite again."
+  fi
 done
 
 if [ -f "$APPREG" ]; then
@@ -86,6 +90,8 @@ rm -f "$APP_ROOT/bin/scribe-app" \
   "$APP_ROOT/assets/licenses/noto-emoji/DESCRIPTION.en_us.html" \
   "$APP_ROOT/assets/licenses/noto-emoji/upstream_info.md" \
   "$APP_ROOT/assets/licenses/source-sans-3/OFL.txt" \
+  "$APP_ROOT/assets/licenses/ignite/LICENSE" \
+  "$APP_ROOT/assets/licenses/ignite/NOTICES.txt" \
   "$SCRIPTLET" \
   "$DOCS/Install Ignite v@@IGNITE_PACKAGE_VERSION@@.sh" \
   "$DOCS/Install-Ignite.sh" \
@@ -97,8 +103,13 @@ rm -f "$APP_ROOT/bin/scribe-app" \
   "$DOCS/Diagnose Ignite.sh" \
   "$DOCS/Diagnose-Ignite.sh"
 
+rmdir "$APP_ROOT/assets/licenses/ignite" 2>/dev/null || true
+
 # Remove installed release helper tree (not logs/state/appreg-backups)
 rm -rf "$APP_ROOT/tools/ignite-release"
+
+# U1B.1a: staged executables and RAM logs (logs are appended to $APP_ROOT/logs first).
+ignite_remove_runtime_residue
 
 # Recovery client is not on FSP. Never follow a symlink. Preserve notebooks.
 if [ -L "${IGNITE_RECOVERY_ROOT:-/var/local/ignite-recovery}" ]; then
@@ -121,6 +132,8 @@ if [ "$PURGE_DATA" -eq 1 ]; then
 else
   log "notebooks preserved at $DATA_DIR (pass --purge-data to delete)"
 fi
+# Books and reading data are never removed, with or without --purge-data.
+log "books and reading data preserved at ${IGNITE_READER_ROOT:-/mnt/us/ignite-reader}"
 
 sync
 log "uninstall_ok"

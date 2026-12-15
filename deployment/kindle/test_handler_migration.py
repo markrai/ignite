@@ -254,6 +254,8 @@ def test_uninstall_after_migration_removes_both_keeps_data(tmp_path: Path) -> No
             "IGNITE_RECOVERY_ROOT": _to_posix_path(kindle / "var" / "local" / "ignite-recovery"),
             "IGNITE_SKIP_PROC_CHECK": "1",
             "IGNITE_UPDATER_LOCK_HELPER": lock_env["IGNITE_UPDATER_LOCK_HELPER"],
+            "IGNITE_RUNTIME_DIR": lock_env["IGNITE_RUNTIME_DIR"],
+            "IGNITE_RAM_LOG_DIR": lock_env["IGNITE_RAM_LOG_DIR"],
         }
     )
     # install-recovery sourced by uninstall needs helpers present

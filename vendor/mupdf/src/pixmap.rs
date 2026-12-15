@@ -520,6 +520,14 @@ impl Pixmap {
         .map(|inner| unsafe { Buffer::from_raw(inner) })
     }
 
+    /// Ignite (FT.4D RC): a baseline JPEG of this pixmap from MuPDF's bundled IJG libjpeg,
+    /// `quality` 1..=100.
+    pub fn to_jpeg(&self, quality: u8) -> Result<Buffer, Error> {
+        let quality = i32::from(quality.clamp(1, 100));
+        unsafe { ffi_try!(mupdf_pixmap_to_jpeg(context(), self.inner, quality)) }
+            .map(|inner| unsafe { Buffer::from_raw(inner) })
+    }
+
     pub fn write_to<W: Write>(&self, w: &mut W, format: ImageFormat) -> Result<u64, Error> {
         let mut buf = self.get_image_data(format)?;
         Ok(io::copy(&mut buf, w)?)

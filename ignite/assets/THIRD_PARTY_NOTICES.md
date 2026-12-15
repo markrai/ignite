@@ -73,6 +73,57 @@ remains disabled in product code (`LIVE_NON_LOOPBACK_POST_ENABLED = false`).
 
 ---
 
+## MuPDF reader engine (official Kindle builds)
+
+The Books reader (EPUB, PDF, CBZ) links MuPDF statically into `scribe-app`. The official Kindle
+build (`tools/docker_build_armv7hf.sh`) enables the `reader` feature; developer and host builds
+without that feature contain none of the components in this section
+(`tools/ci/check_reader_production.sh`).
+
+| | |
+|---|---|
+| Upstream | [MuPDF](https://mupdf.com/), Artifex Software, Inc. |
+| Version | 1.28.6, commit `da5f5eb890d7b3fb76903160b5f7f48ba1301492` (submodule `vendor/mupdf-sys/mupdf`, with its recorded third-party submodules) |
+| Copyright | Copyright (c) 2006-2026 Artifex Software, Inc. |
+| License | GNU Affero General Public License v3 or later (`vendor/mupdf-sys/mupdf/COPYING`); used by Ignite under AGPL-3.0 |
+| Modifications | None to the native sources. The build applies verified patches to a build copy only (font fallback, store reaping, a CVE-2026-112036 backport, gzip handler gating); see `vendor/README.md` and `vendor/mupdf-sys/build.rs` |
+
+**Rust bindings.** `vendor/mupdf` and `vendor/mupdf-sys` are modified forks of the `mupdf` and
+`mupdf-sys` 0.8.0 crates (`messense/mupdf-rs` commit `deaacc87c4cea6a2146e90e00e0d5658c911277b`),
+licensed AGPL-3.0 (`vendor/mupdf/LICENSE`). Ignite's changes are listed in `vendor/README.md`.
+
+**Components compiled into MuPDF for Ignite** (from the submodule's `thirdparty/` and
+`resources/` directories; each keeps its own license file there):
+
+| Component | License | License file |
+|---|---|---|
+| FreeType | FreeType License (FTL). Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved. | `thirdparty/freetype/LICENSE.TXT` |
+| HarfBuzz | "Old MIT" | `thirdparty/harfbuzz/COPYING` |
+| Gumbo HTML parser | Apache-2.0 | `thirdparty/gumbo-parser/COPYING` |
+| jbig2dec | AGPL-3.0-or-later (Artifex) | `thirdparty/jbig2dec/LICENSE` |
+| Little CMS (lcms2mt) | MIT | `thirdparty/lcms2/LICENSE` |
+| OpenJPEG | BSD-2-Clause | `thirdparty/openjpeg/LICENSE` |
+| zlib | zlib License | `thirdparty/zlib/LICENSE` |
+| libjpeg (IJG) | IJG License. This software is based in part on the work of the Independent JPEG Group. | `thirdparty/libjpeg/README` |
+| URW base-14 fonts (Nimbus, Dingbats, Standard Symbols) | SIL Open Font License 1.1, copyright (URW)++ Design & Development | `resources/fonts/urw/OFL.txt` |
+
+MuPDF's other optional components (Brotli, MuJS, extract, Tesseract, Leptonica, zxing-cpp, zint,
+cmark-gfm, curl, freeglut, CJK/Noto/emoji/SIL fonts) are disabled in the build and not
+distributed.
+
+**Corresponding source.** Every release is accompanied by its complete corresponding source,
+`ignite-<version>-source.tar.gz` (built and verified by `tools/release/corresponding_source.py`):
+the repository and every submodule, including MuPDF and its recursive third-party submodules at
+the recorded revisions, the build scripts and the build-time patches. GitHub's automatic source
+archives omit submodules and are not the corresponding source; see `docs/release-packaging.md`.
+
+**On the Kindle.** The installer places Ignite's `LICENSE` and `NOTICES.txt` in
+`/mnt/us/scribe-app/assets/licenses/ignite/`. `NOTICES.txt` is generated for each release by
+`deployment/kindle/release_notices.py`: Ignite's NOTICE, this file, and the full license texts of
+every component listed here and of every Rust crate linked into the shipped executables.
+
+---
+
 ## Rust / Cargo dependencies
 
 Workspace crates pull crates.io dependencies declared in `Cargo.toml` /
@@ -84,8 +135,10 @@ cargo install cargo-license   # optional
 cargo license -d
 ```
 
-CI does not currently fail on dependency license changes; review `Cargo.lock`
-updates before release.
+The Kindle payload's `NOTICES.txt` carries the license files of every crate in the linked
+(normal, non-proc-macro) dependency closure of `scribe-app` and `scribe-lifecycle`; packaging fails
+if a linked crate ships no license file. CI does not judge license compatibility; review
+`Cargo.lock` updates before release.
 
 ---
 

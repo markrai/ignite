@@ -125,7 +125,7 @@ release_manifest_bytes=<canonical positive decimal>
 release_manifest_sha256=<64 lowercase hex>
 capabilities_bytes=<canonical positive decimal>
 capabilities_sha256=<64 lowercase hex>
-component_count=22
+component_count=24
 component=<fixed-role>|file|<canonical positive decimal>|<64 lowercase hex>
 ... one line for every closed component role, in the schema order below ...
 data_compatibility=unknown
@@ -209,7 +209,7 @@ scribe-app --inspect-release-provenance --subject A|B --expected-tag vX.Y.Z \
   --record ABSOLUTE_PATH --record-signature ABSOLUTE_PATH \
   --release-manifest ABSOLUTE_PATH --release-manifest-signature ABSOLUTE_PATH \
   --capabilities ABSOLUTE_PATH \
-  --component ROLE=ABSOLUTE_PATH ...exactly 22 roles...
+  --component ROLE=ABSOLUTE_PATH ...exactly 24 roles...
 ```
 
 The `--subject` label is not signed and is not active-slot, canonical-root, or pending-transaction

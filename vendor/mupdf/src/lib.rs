@@ -107,7 +107,7 @@ pub use glyph::Glyph;
 pub use image::{DisplayListImage, Image};
 pub use link::Link;
 pub use matrix::Matrix;
-pub use outline::Outline;
+pub use outline::{Outline, OutlineItem};
 pub use page::Page;
 pub use path::{Path, PathWalker};
 pub use pdf::{

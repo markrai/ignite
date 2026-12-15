@@ -44,6 +44,10 @@ type FnLipcRegisterStringProperty = unsafe extern "C" fn(
 type FnLipcSetStringProperty =
     unsafe extern "C" fn(LipcHandle, *const c_char, *const c_char, *const c_char) -> LIPCcode;
 type FnLipcGetErrorString = unsafe extern "C" fn(LIPCcode) -> *const c_char;
+type FnLipcGetStringProperty =
+    unsafe extern "C" fn(LipcHandle, *const c_char, *const c_char, *mut *mut c_char) -> LIPCcode;
+type FnLipcFreeString = unsafe extern "C" fn(*mut c_char);
+type FnLipcGetIntParam = unsafe extern "C" fn(*mut c_void, *mut c_int) -> LIPCcode;
 type FnLipcSubscribeExt = unsafe extern "C" fn(
     LipcHandle,
     *const c_char,
@@ -60,6 +64,13 @@ pub struct LipcLib {
     set_string: FnLipcSetStringProperty,
     get_error: FnLipcGetErrorString,
     subscribe_ext: FnLipcSubscribeExt,
+    /// Optional: only the experimental display monitor reads a property. A library without these
+    /// symbols still loads; the monitor then reports an unknown initial state.
+    get_string: Option<FnLipcGetStringProperty>,
+    free_string: Option<FnLipcFreeString>,
+    /// Optional: reads an event's integer parameter (volumd `driveModeStateChanged`, FT.5B.2b).
+    /// Without it the storage transition waits for `userstoreUnAvailable` instead.
+    get_int_param: Option<FnLipcGetIntParam>,
 }
 
 impl LipcLib {
@@ -85,6 +96,18 @@ impl LipcLib {
             let subscribe_ext = *lib
                 .get::<FnLipcSubscribeExt>(b"LipcSubscribeExt\0")
                 .map_err(|e| format!("LipcSubscribeExt: {e}"))?;
+            let get_string = lib
+                .get::<FnLipcGetStringProperty>(b"LipcGetStringProperty\0")
+                .ok()
+                .map(|f| *f);
+            let free_string = lib
+                .get::<FnLipcFreeString>(b"LipcFreeString\0")
+                .ok()
+                .map(|f| *f);
+            let get_int_param = lib
+                .get::<FnLipcGetIntParam>(b"LipcGetIntParam\0")
+                .ok()
+                .map(|f| *f);
             Ok(Self {
                 _lib: lib,
                 open_ex,
@@ -93,6 +116,9 @@ impl LipcLib {
                 set_string,
                 get_error,
                 subscribe_ext,
+                get_string,
+                free_string,
+                get_int_param,
             })
         }
     }
@@ -152,6 +178,54 @@ impl LipcLib {
             ));
         }
         Ok(())
+    }
+
+    /// Read a string property published by another service. The returned string is copied and the
+    /// library-owned buffer released with `LipcFreeString`.
+    pub fn get_string(
+        &self,
+        h: LipcHandle,
+        service: &str,
+        property: &str,
+    ) -> Result<String, String> {
+        let (Some(get), Some(free)) = (self.get_string, self.free_string) else {
+            return Err("LipcGetStringProperty/LipcFreeString unavailable".into());
+        };
+        let s = CString::new(service).map_err(|e| e.to_string())?;
+        let p = CString::new(property).map_err(|e| e.to_string())?;
+        let mut value: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { get(h, s.as_ptr(), p.as_ptr(), &mut value) };
+        if code != LIPC_OK {
+            if !value.is_null() {
+                unsafe { free(value) };
+            }
+            return Err(format!(
+                "LipcGetStringProperty({service},{property}) code={code} ({})",
+                self.error_string(code)
+            ));
+        }
+        if value.is_null() {
+            return Err(format!(
+                "LipcGetStringProperty({service},{property}) returned null"
+            ));
+        }
+        let text = unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { free(value) };
+        Ok(text)
+    }
+
+    /// The first integer parameter of an event delivered to an event callback, if the library
+    /// offers `LipcGetIntParam` and the event carries one.
+    pub fn event_int_param(&self, event: *mut c_void) -> Option<i32> {
+        let get = self.get_int_param?;
+        if event.is_null() {
+            return None;
+        }
+        let mut value: c_int = 0;
+        let code = unsafe { get(event, &mut value) };
+        (code == LIPC_OK).then_some(value)
     }
 
     /// Subscribe to one named event from `source` (callbacks run on the LIPC thread).
@@ -225,18 +299,12 @@ pub struct ChildSupervisor {
 
 impl LifecycleState {
     pub fn log(&self, msg: &str) {
-        use std::io::Write;
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let line = format!("ts={secs} {msg}\n");
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .and_then(|mut f| f.write_all(line.as_bytes()));
-        print!("{line}");
-        let _ = std::io::stdout().flush();
+        append_log_line(&self.log_path, msg);
     }
+}
+
+/// Best-effort host log line (see `log_sink::host_line`): never panics; on the RAM route never
+/// touches storage.
+pub fn append_log_line(log_path: &str, msg: &str) {
+    crate::log_sink::host_line(log_path, msg);
 }

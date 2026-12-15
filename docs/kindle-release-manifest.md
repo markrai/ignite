@@ -1,11 +1,13 @@
 # Authenticated Kindle release manifest v1
 
-**Status:** the verifier, offline signing helper, authenticated promotion path, and host tests are
-implemented. Production activation is deliberately blocked: the shared public-key pin contains
-`UNPROVISIONED`, so both promotion and the official Kindle verifier fail closed. Current releases
-still contain the four assets documented in [`release-packaging.md`](release-packaging.md). Do not
-dispatch **Promote release** until the maintainer provisions the genuine public key as described
-below.
+**Status (FT.5B.3a):** the shared public-key pin has been provisioned since 0.9.15 and releases
+carry eleven assets ([`release-packaging.md`](release-packaging.md)). The single-signature flow
+below is now one half of the offline ceremony: `tools/release/ignite_kindle_offline_sign.py sign`
+signs this manifest **and** the publication binding and prints both public promotion inputs
+(`kindle_signature`, `kindle_binding_signature`); promotion rebuilds evidence and binding from the
+CI run itself. Before the first authenticated promotion the maintainer verifies possession of the
+production key offline ([procedure](release-packaging.md#verify-production-key-possession-offline)).
+The historical text below predates provisioning.
 
 This format authenticates the exact Kindle installer selected by a future auto-updater. It does
 not download, install, stop Ignite, alter rollback policy, or write notebook data.

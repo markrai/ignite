@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::fixed::{Frame, Placement};
 use super::location::PositionStore;
 use super::session::{
     OpenStatus, PageLayout, ReaderSession, RenderedPage, SaveStatus, SessionError,
 };
+use super::{ContentsEntry, KnownIdentity, PageLink};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -24,9 +26,16 @@ pub struct PagePixels {
     pub token: DisplayToken,
     pub width: u32,
     pub height: u32,
+    /// Where the pixels sit on the framed page (FT.4B; the whole page for plain renders).
+    pub placement: Placement,
+    /// Internal links on the page, in these pixels (FT.5A).
+    pub links: Vec<PageLink>,
     pub pixels: Box<[u8]>,
     pub render_elapsed: Duration,
     pub copy_elapsed: Duration,
+    /// The page's text, while a TV follows the book (FT.4D.2d).
+    #[cfg(feature = "experimental_roku_cast")]
+    pub span: Option<super::tv::TextSpan>,
 }
 
 #[derive(Debug)]
@@ -37,6 +46,8 @@ pub enum Command {
         layout: PageLayout,
     },
     Navigate(u32),
+    /// Re-lays out the open document and keeps its position ([`ReaderSession::relayout`]).
+    Relayout(PageLayout),
     Render {
         width: u32,
         height: u32,
@@ -52,6 +63,13 @@ pub enum Reply {
         status: OpenStatus,
         page_count: u32,
         selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
+        identity: Option<KnownIdentity>,
+    },
+    Relaid {
+        page_count: u32,
+        selected_page: Option<u32>,
+        contents: Vec<ContentsEntry>,
     },
     Navigated,
     Rendered(PagePixels),
@@ -101,6 +119,7 @@ struct PageRequest {
     page: u32,
     width: u32,
     height: u32,
+    frame: Frame,
 }
 
 enum Work {
@@ -171,6 +190,17 @@ impl ReaderWorker {
         width: u32,
         height: u32,
     ) -> Result<PageRequestId, SubmitError> {
+        self.request_framed_page(page, width, height, Frame::FIT)
+    }
+
+    /// Like [`Self::request_page`], framing a fixed-layout page with `frame` (FT.4B).
+    pub fn request_framed_page(
+        &mut self,
+        page: u32,
+        width: u32,
+        height: u32,
+        frame: Frame,
+    ) -> Result<PageRequestId, SubmitError> {
         if matches!(self.pending, Pending::Control) {
             return Err(SubmitError::Busy);
         }
@@ -183,6 +213,7 @@ impl ReaderWorker {
             page,
             width,
             height,
+            frame,
         };
         self.next_request = id;
         self.wanted.store(id, Ordering::Release);
@@ -293,14 +324,21 @@ impl Drop for ReaderWorker {
 fn run(commands: Receiver<Work>, replies: SyncSender<Response>, wanted: &AtomicU64) {
     let mut session = None;
     while let Ok(work) = commands.recv() {
+        let closing = matches!(work, Work::Control(Command::Close));
         let response = match work {
             Work::Control(command) => execute(&mut session, command),
             Work::Page(request) => Ok(execute_page(&mut session, request, wanted)),
         };
+        if closing {
+            // The book's memory goes back to the system, not only back to this thread's heap.
+            super::release_free_memory();
+        }
         if replies.send(response).is_err() {
             break;
         }
     }
+    drop(session);
+    super::release_free_memory();
 }
 
 fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> PagePixels {
@@ -315,9 +353,13 @@ fn owned_pixels(id: u64, rendered: RenderedPage, render_elapsed: Duration) -> Pa
         },
         width: rendered.image.width,
         height: rendered.image.height,
+        placement: rendered.placement,
+        links: rendered.links,
         pixels,
         render_elapsed,
         copy_elapsed,
+        #[cfg(feature = "experimental_roku_cast")]
+        span: None,
     }
 }
 
@@ -338,13 +380,20 @@ fn execute_page(
             return Ok(None);
         }
         let render_start = Instant::now();
-        let rendered = session.render_selected(request.width, request.height)?;
+        let rendered =
+            session.render_selected_framed(request.width, request.height, &request.frame)?;
         let render_elapsed = render_start.elapsed();
         if !current() {
             session.invalidate_render();
             return Ok(None);
         }
-        Ok(Some(owned_pixels(*id, rendered, render_elapsed)))
+        #[cfg_attr(not(feature = "experimental_roku_cast"), allow(unused_mut))]
+        let mut pixels = owned_pixels(*id, rendered, render_elapsed);
+        #[cfg(feature = "experimental_roku_cast")]
+        if super::tv::CAST_SPANS.load(Ordering::Relaxed) {
+            pixels.span = session.text_span(pixels.page);
+        }
+        Ok(Some(pixels))
     })();
     if !current() {
         return Reply::PageCancelled(request.id);
@@ -380,6 +429,8 @@ fn execute(active: &mut Option<(u64, ReaderSession)>, command: Command) -> Respo
                 status: session.status().clone(),
                 page_count: session.page_count(),
                 selected_page: session.selected_page(),
+                contents: session.contents(),
+                identity: session.known_identity(),
             };
             *active = Some((id, session));
             Ok(reply)
@@ -396,6 +447,14 @@ fn execute(active: &mut Option<(u64, ReaderSession)>, command: Command) -> Respo
                 Command::Navigate(page) => {
                     session.navigate_to(page)?;
                     Ok(Reply::Navigated)
+                }
+                Command::Relayout(layout) => {
+                    session.relayout(layout)?;
+                    Ok(Reply::Relaid {
+                        page_count: session.page_count(),
+                        selected_page: session.selected_page(),
+                        contents: session.contents(),
+                    })
                 }
                 Command::Render { width, height } => {
                     let render_start = Instant::now();

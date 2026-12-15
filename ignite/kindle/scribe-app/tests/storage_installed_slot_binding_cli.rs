@@ -137,6 +137,7 @@ impl Fixture {
             app.join("bin"),
             app.join("assets/licenses/noto-emoji"),
             app.join("assets/licenses/source-sans-3"),
+            app.join("assets/licenses/ignite"),
             app.join("tools/ignite-release/lib"),
             app.join("state/update"),
             app.join("run"),
@@ -245,6 +246,8 @@ fn candidate_path(app: &Path, documents: &Path, recovery: &Path, role: &str) -> 
             app.join("assets/licenses/noto-emoji/upstream_info.md")
         }
         "license-source-sans-3" => app.join("assets/licenses/source-sans-3/OFL.txt"),
+        "license-ignite" => app.join("assets/licenses/ignite/LICENSE"),
+        "notices-ignite" => app.join("assets/licenses/ignite/NOTICES.txt"),
         "install-runtime" => app.join("tools/ignite-release/lib/install-runtime.sh"),
         "uninstall-runtime" => app.join("tools/ignite-release/lib/uninstall-runtime.sh"),
         "backup-runtime" => app.join("tools/ignite-release/lib/backup-runtime.sh"),

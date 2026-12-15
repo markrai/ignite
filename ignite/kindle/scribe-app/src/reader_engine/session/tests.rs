@@ -1,20 +1,26 @@
 use std::fs;
 
 use super::*;
+use crate::reader_engine::fixed::{Frame, PageFit, Pan};
 use crate::reader_engine::location::{
     ContentLocation, Restore, StaleReason, TextAnchor, Unresolved,
 };
-use crate::reader_engine::tests::{cbz_fixture, rectangle_pdf, stored_zip, TempDocumentDir};
+use crate::reader_engine::tests::{
+    cbz_fixture, framed_pdf, rectangle_pdf, stored_zip, TempDocumentDir,
+};
+use crate::reader_engine::typography::TextStyle;
 
 const NARROW: PageLayout = PageLayout {
     width: 260.0,
     height: 360.0,
     em: 18.0,
+    style: crate::reader_engine::typography::TextStyle::BOOK,
 };
 const WIDE: PageLayout = PageLayout {
     width: 550.0,
     height: 720.0,
     em: 10.0,
+    style: crate::reader_engine::typography::TextStyle::BOOK,
 };
 
 fn epub_fixture(extra: &str) -> Vec<u8> {
@@ -443,13 +449,19 @@ fn dropping_session_does_not_autosave() {
 
 #[test]
 fn user_typography_presets_reopen_same_saved_content_anchor() {
-    use crate::reader_engine::app::preferences::{FontSize, Margins, ReadingPreferences};
+    use crate::reader_engine::app::preferences::{
+        FontFamily, FontSize, LineSpacing, Margins, ReadingPreferences, TextAlign,
+    };
     let fixture = Fixture::new("book.epub", &epub_fixture("Typography"));
     let original = ReadingPreferences {
         font: FontSize::ExtraLarge,
         margins: Margins::Wide,
+        family: FontFamily::Sans,
+        line_spacing: LineSpacing::Loose,
+        align: TextAlign::Justify,
+        ..ReadingPreferences::default()
     };
-    let mut session = fixture.open(original.layout());
+    let mut session = fixture.open(original.page_layout(1416, 2200));
     assert!(session.page_count() > 4);
     let page = session.page_count() / 2;
     session.navigate_to(page).unwrap();
@@ -462,9 +474,14 @@ fn user_typography_presets_reopen_same_saved_content_anchor() {
 
     let next = ReadingPreferences {
         font: FontSize::Small,
-        margins: Margins::Default,
+        margins: Margins::Narrow,
+        family: FontFamily::Serif,
+        line_spacing: LineSpacing::Tight,
+        align: TextAlign::Left,
+        book_styles: false,
+        ..ReadingPreferences::default()
     };
-    let mut session = fixture.open(next.layout());
+    let mut session = fixture.open(next.page_layout(1748, 2200));
     assert!(session.page_count() < original_count);
     match session.status() {
         OpenStatus::Saved(Restore::Exact { position, .. }) => assert_eq!(position, &saved),
@@ -473,4 +490,322 @@ fn user_typography_presets_reopen_same_saved_content_anchor() {
     fixture.confirm(&mut session);
     assert_eq!(session.save_displayed().unwrap(), SaveStatus::Unchanged);
     assert_eq!(fixture.store().load(&identity).unwrap(), Some(saved));
+}
+
+fn styled(width: f32, height: f32, em: f32) -> PageLayout {
+    use crate::reader_engine::typography::{FontFamily, LineSpacing, TextAlign};
+    PageLayout {
+        width,
+        height,
+        em,
+        style: TextStyle {
+            font: FontFamily::Serif,
+            line_spacing: LineSpacing::Loose,
+            align: TextAlign::Justify,
+            book_styles: true,
+            managed_margins: true,
+        },
+    }
+}
+
+#[test]
+fn relayout_in_place_keeps_the_displayed_position_exactly() {
+    let fixture = Fixture::new("book.epub", &epub_fixture("Relayout"));
+    let mut session = fixture.open(NARROW);
+    let page = session.page_count() / 2;
+    session.navigate_to(page).unwrap();
+    fixture.confirm(&mut session);
+    assert_eq!(session.save_displayed().unwrap(), SaveStatus::Saved(1));
+    let identity = session.book.identity().unwrap();
+    let saved = fixture.store().load(&identity).unwrap().unwrap();
+    let narrow_count = session.page_count();
+
+    session.relayout(styled(550.0, 720.0, 10.0)).unwrap();
+    assert!(session.page_count() < narrow_count);
+    assert_eq!(session.displayed_page(), None);
+    assert_eq!(
+        session.save_displayed().unwrap(),
+        SaveStatus::NoDisplayedPage,
+        "nothing is displayed until the new layout's page is acknowledged"
+    );
+    let wide_page = session.selected_page().unwrap();
+    assert_eq!(
+        session
+            .book
+            .restore(&saved)
+            .unwrap()
+            .restored()
+            .map(|(p, _)| p),
+        Some(wide_page)
+    );
+    fixture.confirm(&mut session);
+    assert_eq!(session.save_displayed().unwrap(), SaveStatus::Unchanged);
+
+    session.relayout(NARROW).unwrap();
+    assert_eq!(session.page_count(), narrow_count);
+    assert_eq!(session.selected_page(), Some(page));
+    fixture.confirm(&mut session);
+    assert_eq!(session.save_displayed().unwrap(), SaveStatus::Unchanged);
+    assert_eq!(fixture.store().load(&identity).unwrap(), Some(saved));
+}
+
+#[test]
+fn relayout_before_confirmation_anchors_the_selected_page() {
+    let fixture = Fixture::new("book.epub", &epub_fixture("Unconfirmed"));
+    let mut session = fixture.open(NARROW);
+    session.navigate_to(3).unwrap();
+    session.relayout(WIDE).unwrap();
+    session.relayout(NARROW).unwrap();
+    assert_eq!(session.selected_page(), Some(3));
+    let identity = session.book.identity().unwrap();
+    assert_eq!(fixture.store().load(&identity).unwrap(), None);
+}
+
+#[test]
+fn relayout_keeps_a_protected_fallback_protected() {
+    let fixture = Fixture::new("book.epub", &epub_fixture("Protected"));
+    let session = fixture.open(NARROW);
+    let mut position = session.book.save_position(2).unwrap();
+    let identity = position.document;
+    if let ContentLocation::Text(anchor) = &mut position.location {
+        anchor.offset = 987;
+        anchor.text_model = "older-text-model".to_owned();
+        anchor.context = "ThisDoesNotAppearInTheBook123".to_owned();
+    }
+    fixture.store().save(&position).unwrap();
+    drop(session);
+
+    let mut reopened = fixture.open(NARROW);
+    fixture.confirm(&mut reopened);
+    reopened.relayout(styled(550.0, 720.0, 10.0)).unwrap();
+    fixture.confirm(&mut reopened);
+    assert_eq!(
+        reopened.save_displayed().unwrap(),
+        SaveStatus::ProtectedPosition
+    );
+    assert_eq!(fixture.store().load(&identity).unwrap(), Some(position));
+}
+
+#[test]
+fn styles_change_layout_but_not_the_content_units() {
+    let fixture = Fixture::new("book.epub", &epub_fixture("Units"));
+    let mut session = fixture.open(NARROW);
+    let book_style_pages = session.page_count();
+    let anchor = session.book.save_position(5).unwrap();
+    session
+        .relayout(PageLayout {
+            style: TextStyle {
+                managed_margins: true,
+                ..TextStyle::BOOK
+            },
+            ..NARROW
+        })
+        .unwrap();
+    let managed = session.page_count();
+    session.relayout(styled(260.0, 360.0, 18.0)).unwrap();
+    let loose = session.page_count();
+    assert!(
+        managed <= book_style_pages,
+        "zeroed MuPDF page margins widen the text"
+    );
+    assert!(loose > managed, "1.75 line spacing needs more pages");
+    // The anchor saved under the book's own style restores exactly under every override.
+    assert!(matches!(
+        session.book.restore(&anchor).unwrap(),
+        Restore::Exact { .. }
+    ));
+    assert!(!session.contents().is_empty());
+}
+
+#[test]
+fn framed_renders_report_placement_and_keep_the_crop_cache_bounded() {
+    let fixture = Fixture::new("framed.pdf", &framed_pdf());
+    let mut session = fixture.open(NARROW);
+    assert_eq!(
+        session
+            .contents()
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Part One", "Part Two"],
+        "PDF outlines are offered as contents"
+    );
+    let width = Frame {
+        fit: PageFit::Width,
+        pan: Pan::End,
+        ..Frame::FIT
+    };
+    let rendered = session.render_selected_framed(100, 100, &width).unwrap();
+    assert_eq!(
+        (rendered.placement.y, rendered.placement.virtual_height),
+        (100, 200)
+    );
+    session.acknowledge_displayed(rendered.token).unwrap();
+    assert_eq!(session.displayed_page(), Some(0));
+
+    // Cropping many pages remembers at most CROP_CACHE_PAGES of them.
+    let pages: Vec<(String, Vec<u8>)> = (0..CROP_CACHE_PAGES + 4)
+        .map(|i| {
+            (
+                format!("{i:03}.pgm"),
+                b"P5\n2 2\n255\n\x00\xff\xff\xff".to_vec(),
+            )
+        })
+        .collect();
+    let entries: Vec<(&str, &[u8])> = pages
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let comic = Fixture::new("comic.cbz", &stored_zip(&entries));
+    let mut session = comic.open(NARROW);
+    let crop = Frame {
+        crop: true,
+        ..Frame::FIT
+    };
+    for page in 0..CROP_CACHE_PAGES as u32 + 4 {
+        session.navigate_to(page).unwrap();
+        session.render_selected_framed(80, 80, &crop).unwrap();
+        assert!(session.crops.len() <= CROP_CACHE_PAGES);
+    }
+    assert_eq!(session.crops.len(), CROP_CACHE_PAGES);
+    assert_eq!(session.crops.first().map(|(page, _)| *page), Some(4));
+}
+
+#[test]
+fn reflowable_pages_ignore_fixed_framing() {
+    let fixture = Fixture::new("book.epub", &epub_fixture(""));
+    let mut session = fixture.open(NARROW);
+    let zoomed = Frame {
+        fit: PageFit::Width,
+        zoom: 3,
+        crop: true,
+        ..Frame::FIT
+    };
+    let plain = session.render_selected(260, 360).unwrap();
+    let framed = session.render_selected_framed(260, 360, &zoomed).unwrap();
+    assert_eq!(plain.image.pixels(), framed.image.pixels());
+    assert!(!framed.placement.pans());
+    assert!(session.crops.is_empty());
+}
+
+// FT.5B.2b: USB drive mode takes the userstore away while a book is open. Storage loss must
+// never be acknowledged as a durable save, and must never replace the last durable position
+// with anything the reader did not display.
+
+fn three_page_cbz() -> Vec<u8> {
+    stored_zip(&[
+        ("p1.pgm", b"P5\n2 2\n255\n\x00\xff\x80\x40"),
+        ("p2.pgm", b"P5\n2 2\n255\n\xff\x00\x40\x80"),
+        ("p3.pgm", b"P5\n2 2\n255\n\x80\x80\x80\x80"),
+    ])
+}
+
+fn storage_loss_formats() -> [(&'static str, Vec<u8>); 3] {
+    [
+        ("book.epub", epub_fixture("")),
+        ("book.pdf", framed_pdf()),
+        ("book.cbz", three_page_cbz()),
+    ]
+}
+
+fn saved_page(status: &OpenStatus) -> Option<u32> {
+    match status {
+        OpenStatus::Saved(Restore::Exact { page, .. }) => Some(*page),
+        _ => None,
+    }
+}
+
+#[test]
+fn storage_loss_never_replaces_the_last_durable_position() {
+    for (name, bytes) in storage_loss_formats() {
+        let fixture = Fixture::new(name, &bytes);
+        let mut session = fixture.open(NARROW);
+        assert!(session.page_count() >= 3, "{name}");
+        session.navigate_to(1).unwrap();
+        fixture.confirm(&mut session);
+        assert_eq!(
+            session.save_displayed().unwrap(),
+            SaveStatus::Saved(1),
+            "{name}"
+        );
+
+        // The positions directory vanishes (replaced, so nothing can recreate it).
+        let away = fixture.store_root.with_extension("away");
+        fs::rename(&fixture.store_root, &away).unwrap();
+        fs::write(&fixture.store_root, b"").unwrap();
+        session.navigate_to(2).unwrap();
+        fixture.confirm(&mut session);
+        assert!(
+            session.save_displayed().is_err(),
+            "{name}: a failed save is not durable"
+        );
+        assert!(
+            session.save_displayed().is_err(),
+            "{name}: nor is its retry"
+        );
+        drop(session);
+
+        // Storage returns: the last durable position is intact and exact.
+        fs::remove_file(&fixture.store_root).unwrap();
+        fs::rename(&away, &fixture.store_root).unwrap();
+        let reopened = fixture.open(NARROW);
+        assert_eq!(
+            saved_page(reopened.status()),
+            Some(1),
+            "{name}: {:?}",
+            reopened.status()
+        );
+    }
+}
+
+#[test]
+fn an_open_book_whose_storage_vanishes_fails_cleanly_and_saves_only_what_was_displayed() {
+    for (name, bytes) in storage_loss_formats() {
+        let fixture = Fixture::new(name, &bytes);
+        let mut session = fixture.open(NARROW);
+        session.navigate_to(1).unwrap();
+        fixture.confirm(&mut session);
+        assert_eq!(
+            session.save_displayed().unwrap(),
+            SaveStatus::Saved(1),
+            "{name}"
+        );
+
+        // The document's bytes become unreadable through the open handle (same inode).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture.path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let expected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Whatever MuPDF still has cached may render; nothing may panic, and a save may
+            // only record a page that was actually displayed.
+            if session.navigate_to(2).is_err() {
+                return 1;
+            }
+            let Ok(rendered) = session.render_selected(260, 360) else {
+                return 1;
+            };
+            if session.acknowledge_displayed(rendered.token).is_err() {
+                return 1;
+            }
+            match session.save_displayed() {
+                Ok(SaveStatus::Saved(_)) => 2,
+                _ => 1,
+            }
+        }))
+        .unwrap_or_else(|_| panic!("{name}: storage loss panicked the reader"));
+        drop(session);
+
+        // Storage returns with the same content.
+        fs::write(&fixture.path, &bytes).unwrap();
+        let reopened = fixture.open(NARROW);
+        assert_eq!(
+            saved_page(reopened.status()),
+            Some(expected),
+            "{name}: {:?}",
+            reopened.status()
+        );
+    }
 }

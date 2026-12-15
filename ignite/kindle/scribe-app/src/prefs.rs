@@ -2,6 +2,10 @@
 //!
 //! Side-button action is a stable enum. Malformed, unknown, or missing files fail closed to
 //! [`SideButtonAction::NavigationUndo`] (the shipped default).
+//!
+//! [`Experiments`] (FT.4D.2a) are opt-in switches for features compiled only into experimental
+//! builds. They default to off, a file without them loads as all off, and older builds ignore
+//! the field. Saving one preference keeps the others.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -25,10 +29,24 @@ pub enum SideButtonAction {
     CreateLink,
 }
 
+/// Opt-in experiments. Each is honoured only by builds that compile the experiment in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Experiments {
+    /// Ignite TV casting with Roku remote navigation (`experimental_roku_cast` builds).
+    #[serde(default)]
+    pub roku_cast: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PreferencesFile {
     v: u32,
     side_button: SideButtonAction,
+    #[serde(default, skip_serializing_if = "is_default")]
+    experiments: Experiments,
+}
+
+fn is_default(experiments: &Experiments) -> bool {
+    *experiments == Experiments::default()
 }
 
 impl Default for PreferencesFile {
@@ -36,6 +54,7 @@ impl Default for PreferencesFile {
         Self {
             v: PREFERENCES_VERSION,
             side_button: SideButtonAction::NavigationUndo,
+            experiments: Experiments::default(),
         }
     }
 }
@@ -76,11 +95,49 @@ fn parse_bytes(raw: &[u8]) -> PreferencesFile {
     file
 }
 
-/// Persist `side_button`.
+/// Load the experiments. Missing/unreadable/malformed → all off.
+pub fn load_experiments(path: &Path) -> Experiments {
+    load(path).experiments
+}
+
+/// Persist `side_button`, keeping the other preferences.
 pub fn save_side_button(path: &Path, action: SideButtonAction) -> Result<(), String> {
+    save(
+        path,
+        PreferencesFile {
+            side_button: action,
+            ..load(path)
+        },
+    )
+}
+
+/// Persist `experiments`, keeping the other preferences.
+pub fn save_experiments(path: &Path, experiments: Experiments) -> Result<(), String> {
+    save(
+        path,
+        PreferencesFile {
+            experiments,
+            ..load(path)
+        },
+    )
+}
+
+/// Like [`apply_side_button`]: the active value changes only when the write succeeds.
+pub fn apply_experiments(
+    previous: Experiments,
+    path: &Path,
+    next: Experiments,
+) -> (Experiments, Option<String>) {
+    match save_experiments(path, next) {
+        Ok(()) => (next, None),
+        Err(e) => (previous, Some(e)),
+    }
+}
+
+fn save(path: &Path, file: PreferencesFile) -> Result<(), String> {
     let file = PreferencesFile {
         v: PREFERENCES_VERSION,
-        side_button: action,
+        ..file
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
     let dir = path.parent().unwrap_or(path);
@@ -195,6 +252,51 @@ mod tests {
         assert!(update.error.is_some());
         assert_eq!(load_side_button(&good), SideButtonAction::CreateLink);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn experiments_default_off_and_survive_side_button_saves() {
+        let p = temp_path("experiments");
+        assert_eq!(load_experiments(&p), Experiments::default());
+        assert!(!load_experiments(&p).roku_cast);
+        // A file written by an earlier build (no experiments) loads as all off.
+        fs::write(&p, br#"{"v":1,"side_button":"create_link"}"#).unwrap();
+        assert!(!load_experiments(&p).roku_cast);
+        assert_eq!(load_side_button(&p), SideButtonAction::CreateLink);
+        let on = Experiments { roku_cast: true };
+        save_experiments(&p, on).unwrap();
+        assert_eq!(load_side_button(&p), SideButtonAction::CreateLink, "kept");
+        save_side_button(&p, SideButtonAction::NavigationUndo).unwrap();
+        assert_eq!(load_experiments(&p), on, "kept across a side-button save");
+        // Earlier builds read the same version and ignore the extra field.
+        let raw = fs::read(&p).unwrap();
+        #[derive(Deserialize)]
+        struct Earlier {
+            v: u32,
+            side_button: SideButtonAction,
+        }
+        let earlier: Earlier = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            (earlier.v, earlier.side_button),
+            (1, SideButtonAction::NavigationUndo)
+        );
+        // Malformed experiments fail the whole file closed, like any malformed preference.
+        assert_eq!(
+            parse_bytes(
+                br#"{"v":1,"side_button":"create_link","experiments":{"roku_cast":"yes"}}"#
+            ),
+            PreferencesFile::default()
+        );
+        // Turning the experiment off writes no experiments field at all.
+        save_experiments(&p, Experiments::default()).unwrap();
+        assert!(!String::from_utf8(fs::read(&p).unwrap())
+            .unwrap()
+            .contains("experiments"));
+        let (kept, error) =
+            apply_experiments(on, &p.join("not-a-dir").join("x"), Experiments::default());
+        assert_eq!(kept, on);
+        assert!(error.is_some());
+        let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

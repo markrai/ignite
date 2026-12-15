@@ -114,6 +114,23 @@ def _minimal_elf32_le(section_names: list[str]) -> bytes:
     return ehdr + b"".join(shdrs) + strtab
 
 
+# Header-valid NOTICES.txt for packager fixtures (release_notices.header_fields). The official
+# CLI additionally checks the Cargo.lock / MuPDF binding (release_notices.check_current).
+FIXTURE_NOTICES = (
+    b"IGNITE_KINDLE_NOTICES_V1\nschema=1\n"
+    + b"cargo_lock_sha256=" + b"0" * 64 + b"\n"
+    + b"mupdf_revision=" + b"0" * 40 + b"\n"
+    + b"dropbear_license_sha256=" + b"0" * 64 + b"\n"
+    + b"crate_count=0\n\nfixture third-party notices\n"
+)
+
+
+def write_fixture_notices(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(FIXTURE_NOTICES)
+    return path
+
+
 def make_payload(parent: Path, version: str = FIXTURE_VERSION) -> Path:
     pkg = parent / f"Ignite-Kindle-{version}"
     _write_bin(pkg / "bin" / "scribe-app")
@@ -123,8 +140,9 @@ def make_payload(parent: Path, version: str = FIXTURE_VERSION) -> Path:
         "#!/bin/sh\n"
         "exec /mnt/us/scribe-app/bin/scribe-lifecycle --host \\\n"
         "  --service com.markrai.ignite \\\n"
+        "  --experimental-display-monitor \\\n"
         "  --child /mnt/us/scribe-app/bin/scribe-app -- \\\n"
-        "  --confirm-write --data-dir /mnt/us/scribe-data \\\n"
+        "  --confirm-write --reader-display-library --data-dir /mnt/us/scribe-data \\\n"
         "  --sync-dir /mnt/us/scribe-app/state/sync \\\n"
         "  --device-dir /mnt/us/scribe-app/state/device\n",
     )
@@ -149,6 +167,7 @@ def make_payload(parent: Path, version: str = FIXTURE_VERSION) -> Path:
     for name in (
         "assets/licenses/noto-emoji/OFL.txt",
         "assets/licenses/source-sans-3/OFL.txt",
+        "assets/licenses/ignite/LICENSE",
         "lib/install-runtime.sh",
         "lib/backup-runtime.sh",
         "lib/register-helpers.sh",
@@ -170,6 +189,7 @@ def make_payload(parent: Path, version: str = FIXTURE_VERSION) -> Path:
         "name=dropbearmulti\nrole=test-stub\nupstream_version=2024.85\n",
     )
     _write_bin(pkg / "assets" / "scribe-icon.png", size=1280)
+    write_fixture_notices(pkg / "assets" / "licenses" / "ignite" / "NOTICES.txt")
     return pkg
 
 
