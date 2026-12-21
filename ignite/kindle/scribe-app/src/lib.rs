@@ -63,6 +63,8 @@ pub mod nbk_import;
 pub mod notebook;
 pub mod open_page;
 pub mod orch;
+#[cfg(unix)]
+mod orientation_watch;
 pub mod page_label;
 pub mod page_ledger;
 #[cfg(test)]

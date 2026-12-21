@@ -4982,6 +4982,8 @@ pub fn run_page_session(
             }
         }
     }
+    let orientation_watch = crate::orientation_watch::Watcher::start();
+    let mut orientation_repaint = crate::orientation_watch::Repaint::default();
     let code = loop {
         crate::launch_diag::live().maybe_emit_stats();
         if stop.load(Ordering::SeqCst) {
@@ -5074,6 +5076,11 @@ pub fn run_page_session(
                 }
             }
         }
+
+        let orientation = orientation_watch
+            .as_ref()
+            .and_then(crate::orientation_watch::Watcher::take_latest);
+        orientation_repaint.observe(Instant::now(), router.display_valid(), orientation);
 
         // F11.3: the transport paints chrome only while UiState says it is visible.
         ctrl.transport_mut()
@@ -5179,6 +5186,7 @@ pub fn run_page_session(
                             continue;
                         }
                         touch_arb.cancel();
+                        orientation_repaint.clear();
                         let result = reader_display::run_library(
                             paths,
                             reader_display::Devices {
@@ -5227,6 +5235,9 @@ pub fn run_page_session(
                         });
                         match result {
                             Ok(true) => {
+                                let _ = orientation_watch
+                                    .as_ref()
+                                    .and_then(crate::orientation_watch::Watcher::take_latest);
                                 router.display_presented();
                                 continue;
                             }
@@ -5269,6 +5280,25 @@ pub fn run_page_session(
                 }
                 continue;
             }
+        }
+
+        if orientation_repaint.take_due(
+            Instant::now(),
+            structure_eligible
+                && pending_ui.is_none()
+                && matches!(lasso, LassoState::Idle)
+                && !overlay.is_some()
+                && src.backlog() == 0,
+        ) {
+            if let Err(e) = present_ui(&mut ui_exec!(), &mut ctrl, None) {
+                eprintln!("error: orientation repaint: {e}");
+                let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
+                shutdown_safe = safe;
+                stylus_mode_disarm_failed = disarm_fail;
+                break 1;
+            }
+            println!("orientation_interference settled action=repaint");
+            continue;
         }
 
         // F11.3: auto-hide after 3 s without chrome interaction, and keep the panel's chrome
