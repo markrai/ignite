@@ -14,6 +14,7 @@ const history = JSON.stringify({
 
 function context(): VersionedCommitContext {
   const snapshot = structuredClone(snapshotJson) as SyncSnapshotV1;
+  snapshot.library_id = LIB;
   snapshot.folders = [{ folder_id: parent, title: "Parent" }];
   for (const nb of snapshot.notebooks) {
     delete nb.folder_id;
@@ -92,6 +93,40 @@ describe("durable versioned replica boundary", () => {
     expect(loaded.outbox).toEqual([legacy]);
     expect(loaded.replica?.wire_version).toBeUndefined();
     expect(loaded.replica?.last_client_seq).toBe(toSeq20(1n));
+    store.close();
+  });
+
+  it("requires accepted V1 operations to be included in the confirmed checkpoint", async () => {
+    const { b, store, nested } = await setup();
+    const legacy = await store.commitOp(LIB, {
+      kind: "folder",
+      operation_id: b.mintId("operation"),
+      notebook_id: "",
+      page_id: "",
+      folder: { type: "create_folder", folder_id: parent, title: "Parent" },
+    }, await encoderFor());
+    await store.recordAcks(LIB, [{ client_seq: legacy.client_seq, operation_id: legacy.operation_id, server_seq: 1n }]);
+    await expect(store.commitVersionedOp(LIB, nested, context(), b)).rejects.toMatchObject({ code: "outbox_not_drained" });
+    const confirmed = context();
+    confirmed.confirmed_through = "1";
+    confirmed.head.head_server_seq = 1n;
+    const v2 = await store.commitVersionedOp(LIB, nested, confirmed, b);
+    expect(v2.client_seq).toBe(toSeq20(2n));
+    const loaded = await store.versionedRows(LIB);
+    expect(loaded.accepted[0]?.envelope).toBe(legacy.envelope);
+    expect(loaded.outbox).toEqual([v2]);
+    store.close();
+  });
+
+  it("keeps unrelated flat libraries writable after a versioned switch", async () => {
+    const { b, store, nested } = await setup();
+    await store.commitVersionedOp(LIB, nested, context(), b);
+    const other = b.mintId("operation");
+    const rec = await store.ensureReplica(other, () => b.mintId("replica"));
+    const row = await store.commitOp(other, await draft(), await encoderFor(other));
+    expect(row.client_seq).toBe(toSeq20(1n));
+    expect((await store.outbox(other))[0]?.envelope).toBe(row.envelope);
+    expect(rec.wire_version).toBeUndefined();
     store.close();
   });
 

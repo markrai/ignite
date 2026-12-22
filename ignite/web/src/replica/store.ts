@@ -529,17 +529,18 @@ export class ReplicaStore {
       const next = nextSeq(expected);
       if (next === null) throw new StoreError(REPLICA_SEQUENCE_EXHAUSTED, "This browser replica has exhausted its sequence space.");
       const seq = toSeq20(next);
-      const rows = [
+      const rows: { client_seq: string; envelope: string; accepted_server_seq?: string }[] = [
         ...acc.map((row) => ({ client_seq: row.client_seq, envelope: row.envelope, accepted_server_seq: row.server_seq })),
         ...out.map((row) => ({ client_seq: row.client_seq, envelope: row.envelope })),
-      ].sort((a, b) => a.client_seq < b.client_seq ? -1 : a.client_seq > b.client_seq ? 1 : 0);
+      ];
+      rows.sort((a, b) => a.client_seq < b.client_seq ? -1 : a.client_seq > b.client_seq ? 1 : 0);
       const projection: ReplicaProjectionRequest = {
         snapshot_version: context.snapshot_version,
         snapshot: context.snapshot,
         history: context.history,
         confirmed_through: context.confirmed_through,
         replica_id: rec.replica_id,
-        rows: rows.map((row) => ({ envelope: row.envelope, ...("accepted_server_seq" in row ? { accepted_server_seq: row.accepted_server_seq } : {}) })),
+        rows: rows.map((row) => ({ envelope: row.envelope, accepted_server_seq: row.accepted_server_seq })),
       };
       const prepared = bridge.prepareReplicaOperation({
         projection,
