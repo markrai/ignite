@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use sync_protocol::{FolderHierarchy, FolderId, LibraryId, SnapshotFolderV2};
 
 use super::{
-    persist_folders, validate, FolderV1, FoldersFileV1, FOLDERS_DIR, FOLDERS_FILE,
-    FOLDER_WRITE_LOCK,
+    persist_folders, validate, FolderV1, FoldersFileV1, FOLDERS_DIR, FOLDERS_FILE, FOLDER_WRITE_LOCK,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +345,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("scribe-folders-v2-{}", uuid::Uuid::now_v7()));
+            let path =
+                std::env::temp_dir().join(format!("scribe-folders-v2-{}", uuid::Uuid::now_v7()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -428,14 +428,21 @@ mod tests {
     #[test]
     fn moves_and_depth_refusals_leave_candidate_unchanged() {
         let mut data = FoldersFileV2::from_v1(&legacy(), library()).unwrap();
-        let child = data.create(library(), "Child", Some("folder-2"), fd(8)).unwrap();
-        let leaf = data.create(library(), "Leaf", Some(&child), fd(9)).unwrap();
+        let child = data
+            .create(library(), "Child", Some("folder-2"), fd(8))
+            .unwrap();
+        let leaf = data
+            .create(library(), "Leaf", Some(&child), fd(9))
+            .unwrap();
         let before = data.clone();
-        assert!(data.create(library(), "Too deep", Some(&leaf), fd(10)).is_err());
+        assert!(data
+            .create(library(), "Too deep", Some(&leaf), fd(10))
+            .is_err());
         assert!(data.move_folder(library(), "folder-2", Some(&leaf)).is_err());
         assert!(data.move_folder(library(), &child, Some("missing")).is_err());
         assert_eq!(data, before);
-        data.move_folder(library(), &child, Some("folder-7")).unwrap();
+        data.move_folder(library(), &child, Some("folder-7"))
+            .unwrap();
         assert_eq!(data.folders[3].parent_id.as_deref(), Some(child.as_str()));
         assert!(data.into_flat(library()).is_err());
     }
@@ -443,12 +450,20 @@ mod tests {
     #[test]
     fn deleting_nested_parent_promotes_children_and_notebooks() {
         let mut data = FoldersFileV2::from_v1(&legacy(), library()).unwrap();
-        let child = data.create(library(), "Child", Some("folder-2"), fd(8)).unwrap();
-        let leaf = data.create(library(), "Leaf", Some(&child), fd(9)).unwrap();
+        let child = data
+            .create(library(), "Child", Some("folder-2"), fd(8))
+            .unwrap();
+        let leaf = data
+            .create(library(), "Leaf", Some(&child), fd(9))
+            .unwrap();
         let live = vec!["notebook-1".into(), "notebook-2".into(), "notebook-3".into()];
-        data.set_folder(library(), "notebook-3", Some(&child), &live).unwrap();
+        data.set_folder(library(), "notebook-3", Some(&child), &live)
+            .unwrap();
         data.delete(library(), &child).unwrap();
-        assert_eq!(data.folders[0].notebook_ids, ["notebook-2", "notebook-1", "notebook-3"]);
+        assert_eq!(
+            data.folders[0].notebook_ids,
+            ["notebook-2", "notebook-1", "notebook-3"]
+        );
         assert_eq!(data.folders[2].id, leaf);
         assert_eq!(data.folders[2].parent_id.as_deref(), Some("folder-2"));
         data.delete(library(), "folder-2").unwrap();
@@ -461,7 +476,9 @@ mod tests {
     fn projection_preserves_global_parents_and_filters_only_stale_members() {
         let mut data = FoldersFileV2::from_v1(&legacy(), library()).unwrap();
         data.move_folder(library(), "folder-7", Some("folder-2")).unwrap();
-        let (folders, members) = data.snapshot_folders(library(), &["notebook-3".into()]).unwrap();
+        let (folders, members) = data
+            .snapshot_folders(library(), &["notebook-3".into()])
+            .unwrap();
         assert_eq!(folders[1].parent_folder_id, Some(folders[0].folder_id));
         assert_eq!(members.len(), 1);
         assert_eq!(members["notebook-3"], fd(7));
@@ -483,13 +500,17 @@ mod tests {
         assert!(write_versioned(&f.0, library(), &changed, &invalid).is_err());
         assert!(write_versioned(&f.0, library(), &initial, &initial).is_err());
         assert_eq!(f.bytes(), bytes);
-        assert_eq!(read_local(&f.0, library()).unwrap(), LocalFolders::V2(changed));
+        assert_eq!(
+            read_local(&f.0, library()).unwrap(),
+            LocalFolders::V2(changed)
+        );
     }
 
     #[test]
     fn duplicate_derived_identity_and_exhausted_ordinal_are_refused() {
         let mut old = legacy();
-        old.folders[1].sync_id = Some(crate::folders::global_folder_id(library(), &old.folders[0]));
+        old.folders[1].sync_id =
+            Some(crate::folders::global_folder_id(library(), &old.folders[0]));
         assert!(FoldersFileV2::from_v1(&old, library()).is_err());
         old = legacy();
         old.next_folder_ordinal = u64::MAX;
