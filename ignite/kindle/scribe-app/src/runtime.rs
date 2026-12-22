@@ -291,6 +291,21 @@ impl KindleTransport {
         crate::sleep_ui::fingerprint(self.fb.as_slice(), &self.geometry)
     }
 
+    /// OR.2: fresh rotation/geometry read on the open framebuffer (one ioctl, no mmap access).
+    fn fb_query_var(&self) -> Result<kindle_platform::FbVarScreeninfo, String> {
+        self.fb.query_var().map_err(|e| e.to_string())
+    }
+
+    fn fb_query_fix(&self) -> Result<kindle_platform::FbFixScreeninfo, String> {
+        self.fb.query_fix().map_err(|e| e.to_string())
+    }
+
+    /// OR.2: the live layout no longer matches the mapping. Every later pixel copy, update,
+    /// wait and stylus arm on this framebuffer fails without touching the device.
+    fn fence_framebuffer(&mut self, reason: &str) {
+        self.fb.fence(reason);
+    }
+
     /// Paint Home (+ optional dialog) into the live framebuffer and submit one GC16 FULL.
     /// No notebook background or journal is read or written by this path.
     fn render_home(
@@ -1169,6 +1184,28 @@ fn install_opened_notebook(
         ctrl.session.committed_count()
     );
     Ok(())
+}
+
+/// F11.1 screensaver contract, shared by orientation reconciliation (OR.2): drop every gesture
+/// in flight, clear any command already resolved from earlier input and abandon (never commit)
+/// a wet stroke. Committed ink and the journal are untouched. Returns whether ink was wet.
+fn abandon_gestures(
+    ctrl: &mut KindleCtrl,
+    touch_arb: &mut TouchArbiter,
+    pending_ui: &mut Option<UiCommand>,
+    nav: &mut NavGestureState,
+    eraser: &mut EraserGestureState,
+) -> Result<bool, CtrlError> {
+    touch_arb.cancel();
+    *pending_ui = None;
+    nav.clear_on_stream_gap();
+    let _ = eraser.clear_on_stream_gap();
+    let wet = ctrl.session.is_wet_active() || ctrl.is_armed();
+    if wet {
+        ctrl.on_stream_gap(true)?;
+    }
+    ctrl.clear_pending_clean();
+    Ok(wet)
 }
 
 fn finish_shutdown(ctrl: &mut KindleCtrl, stop_requested: bool) -> (i32, bool, bool) {
@@ -4534,6 +4571,8 @@ pub fn run_page_session(
     };
     let g = fb.geometry;
     let fb_rotate = fb.var.rotate;
+    // OR.2: the launch snapshot Gate B validated is the reference for every later rotation read.
+    let mut orient = crate::orientation_reconcile::Reconciler::new(fb.fix, fb.var);
     crate::launch_clock::mark("framebuffer_ready");
 
     crate::launch_clock::mark("loading_paint_submit");
@@ -4984,6 +5023,133 @@ pub fn run_page_session(
     }
     let orientation_watch = crate::orientation_watch::Watcher::start();
     let mut orientation_repaint = crate::orientation_watch::Repaint::default();
+    // OR.2 runtime orientation reconciliation (see `orientation_reconcile`).
+    let mut display_asleep = false;
+    // A supported flip is waiting for the PR #66 settle repaint to re-present (one GC16).
+    let mut orientation_settle_redraw = false;
+    // The next full re-present resolves an orientation change: drop input queued before it.
+    let mut orientation_redraw = false;
+    let mut stale_input = crate::orientation_reconcile::StaleInput::default();
+    let mut finger_down = false;
+    println!(
+        "orientation_reconcile=on rotate={} sensor_checks_ms=30,100,300,1000 admission=down,up hold_limit_s={}",
+        orient.rotate(),
+        crate::orientation_reconcile::HOLD_LIMIT.as_secs()
+    );
+    // One rotation read (one ioctl on the common path). Logged only when it is not current.
+    macro_rules! orientation_check {
+        ($trigger:expr) => {{
+            let t = ctrl.transport();
+            let out = orient.check(Instant::now(), || t.fb_query_var(), || t.fb_query_fix());
+            if out != crate::orientation_reconcile::Outcome::Current {
+                println!("orientation_check trigger={:?} outcome={out:?}", $trigger);
+            }
+            out
+        }};
+    }
+    // Execute the plan for one outcome. Evaluates to `true` when anything was done; the caller
+    // then restarts the iteration (the event that triggered the read is not used).
+    macro_rules! orientation_apply {
+        ($out:expr) => {{
+            use crate::orientation_reconcile::{Outcome, Redraw as OrRedraw};
+            let out = $out;
+            let p = crate::orientation_reconcile::plan(
+                &out,
+                display_asleep,
+                orientation_repaint.pending(),
+            );
+            if p.is_nothing() {
+                false
+            } else {
+                if p.fence_and_stop {
+                    // Fence first: nothing below (stroke abandon, shutdown) may touch the panel.
+                    ctrl.transport_mut().fence_framebuffer("orientation");
+                    sleep_guard = None;
+                }
+                let mut wet = false;
+                if p.cancel_gestures {
+                    lasso.clear();
+                    overlay.clear();
+                    cached_move_ids = None;
+                    let _ = move_coalesce.discard_pending();
+                    match abandon_gestures(
+                        &mut ctrl,
+                        &mut touch_arb,
+                        &mut pending_ui,
+                        &mut nav,
+                        &mut eraser,
+                    ) {
+                        Ok(w) => wet = w,
+                        Err(e) => {
+                            eprintln!("error: orientation stroke cancel: {e}");
+                            let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
+                            shutdown_safe = safe;
+                            stylus_mode_disarm_failed = disarm_fail || e.is_fatal();
+                            break 1;
+                        }
+                    }
+                    // The re-present repaints from durable state; no lasso cleanup paint.
+                    let _ = touch_arb.take_cancelled_action();
+                }
+                if let Some(rotate) = p.apply_rotation {
+                    if let Err(e) = crate::orientation_reconcile::apply_rotation(
+                        rotate,
+                        &mut cal,
+                        touch.as_mut().map(|(_, m)| m),
+                    ) {
+                        // Unreachable for a Gate B rotation; keep the old mapping, fail closed.
+                        eprintln!("error: orientation mapping: {e}");
+                    }
+                }
+                if p.quarantine {
+                    router.invalidate_display();
+                }
+                match p.redraw {
+                    OrRedraw::Now => {
+                        router.request_redraw();
+                        orientation_redraw = true;
+                        orientation_settle_redraw = false;
+                    }
+                    OrRedraw::AtSettle => {
+                        orientation_redraw = true;
+                        orientation_settle_redraw = true;
+                    }
+                    OrRedraw::OnRestore => orientation_redraw = true,
+                    OrRedraw::None => {
+                        orientation_redraw = false;
+                        orientation_settle_redraw = false;
+                        orientation_repaint.clear();
+                    }
+                }
+                match &out {
+                    Outcome::Changed { from, to, epoch } => println!(
+                        "orientation_reconciled from={from} to={to} epoch={epoch} redraw={:?} view={:?} wet_stroke_abandoned={wet}",
+                        p.redraw, ui.view
+                    ),
+                    Outcome::HoldEntered { reason } => {
+                        sleep_guard = None;
+                        println!(
+                            "orientation_hold reason={reason:?} action=pause limit_s={} wet_stroke_abandoned={wet}",
+                            crate::orientation_reconcile::HOLD_LIMIT.as_secs()
+                        )
+                    }
+                    Outcome::HoldReleased { rotate, changed, epoch } => println!(
+                        "orientation_hold_released rotate={rotate} changed={changed} epoch={epoch} redraw={:?}",
+                        p.redraw
+                    ),
+                    Outcome::HoldExpired { reason } | Outcome::Unsafe { reason } => println!(
+                        "orientation_framebuffer_fenced reason={reason:?} expired_hold={} action=exit wet_stroke_abandoned={wet}",
+                        matches!(out, Outcome::HoldExpired { .. })
+                    ),
+                    Outcome::Current | Outcome::HoldContinues => {}
+                }
+                if p.fence_and_stop {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                true
+            }
+        }};
+    }
     let code = loop {
         crate::launch_diag::live().maybe_emit_stats();
         if stop.load(Ordering::SeqCst) {
@@ -5007,22 +5173,25 @@ pub fn run_page_session(
         let display_ev = display_rx.take();
         router.on_display_events(display_ev);
         if display_ev.invalidated {
-            touch_arb.cancel();
-            pending_ui = None;
-            nav.clear_on_stream_gap();
-            let _ = eraser.clear_on_stream_gap();
-            let wet = ctrl.session.is_wet_active() || ctrl.is_armed();
-            if wet {
-                // Abandon (never commit) an interrupted wet stroke; committed ink unchanged.
-                if let Err(e) = ctrl.on_stream_gap(true) {
+            display_asleep = true;
+            orientation_settle_redraw = false;
+            // Abandon (never commit) an interrupted wet stroke; committed ink unchanged.
+            let wet = match abandon_gestures(
+                &mut ctrl,
+                &mut touch_arb,
+                &mut pending_ui,
+                &mut nav,
+                &mut eraser,
+            ) {
+                Ok(wet) => wet,
+                Err(e) => {
                     eprintln!("error: display invalidate stroke cancel: {e}");
                     let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
                     shutdown_safe = safe;
                     stylus_mode_disarm_failed = disarm_fail || e.is_fatal();
                     break 1;
                 }
-            }
-            ctrl.clear_pending_clean();
+            };
             println!(
                 "display_invalidated reason=goingToScreenSaver view={:?} modal={} wet_stroke_abandoned={wet}",
                 ui.view,
@@ -5032,15 +5201,20 @@ pub fn run_page_session(
             // screen, then defend it against blanket's later screensaver paint (sleep guard).
             // Wake re-presents the unchanged UiState (F11.1 restore). Failures are cosmetic
             // and never fatal.
-            sleep_guard = match ctrl.transport_mut().render_sleep() {
-                Ok(fp) => Some(crate::sleep_ui::SleepGuard::new(fp, Instant::now())),
-                Err(e) => {
-                    eprintln!("warning: sleep screen: {e}");
-                    None
+            sleep_guard = if orient.presents_blocked() {
+                None
+            } else {
+                match ctrl.transport_mut().render_sleep() {
+                    Ok(fp) => Some(crate::sleep_ui::SleepGuard::new(fp, Instant::now())),
+                    Err(e) => {
+                        eprintln!("warning: sleep screen: {e}");
+                        None
+                    }
                 }
             };
         }
         if display_ev.restored {
+            display_asleep = false;
             if let Some(g) = sleep_guard.take() {
                 println!(
                     "sleep_screen_guard_end reason=restore reasserts={}",
@@ -5080,7 +5254,26 @@ pub fn run_page_session(
         let orientation = orientation_watch
             .as_ref()
             .and_then(crate::orientation_watch::Watcher::take_latest);
-        orientation_repaint.observe(Instant::now(), router.display_valid(), orientation);
+        let now = Instant::now();
+        if orientation.is_some() {
+            // The sensor only schedules framebuffer reads; its value is never interpreted.
+            orient.on_sensor(now);
+        }
+        orientation_repaint.observe(
+            now,
+            router.display_valid() || orientation_settle_redraw,
+            orientation,
+        );
+        if orient.check_due(now) {
+            let trigger = if orient.holding() {
+                crate::orientation_reconcile::Trigger::Hold
+            } else {
+                crate::orientation_reconcile::Trigger::Sensor
+            };
+            if orientation_apply!(orientation_check!(trigger)) {
+                continue;
+            }
+        }
 
         // F11.3: the transport paints chrome only while UiState says it is visible.
         ctrl.transport_mut()
@@ -5125,7 +5318,29 @@ pub fn run_page_session(
             };
         }
 
-        if idle_disarmed && router.redraw_requested() {
+        if idle_disarmed && router.redraw_requested() && !orient.presents_blocked() {
+            // Backstop before every full re-present (restore, first-contact fail-safe, flip).
+            if orientation_apply!(orientation_check!(
+                crate::orientation_reconcile::Trigger::Present
+            )) {
+                continue;
+            }
+            if orientation_redraw {
+                // Input queued until now was read against the old panel content.
+                stale_input.arm(
+                    src.backlog(),
+                    touch.as_ref().map_or(0, |(pump, _)| pump.backlog()),
+                );
+                orientation_redraw = false;
+                orientation_settle_redraw = false;
+                println!(
+                    "orientation_present rotate={} epoch={} stale_stylus={} stale_touch={}",
+                    orient.rotate(),
+                    orient.epoch(),
+                    src.backlog(),
+                    touch.as_ref().map_or(0, |(pump, _)| pump.backlog())
+                );
+            }
             let reason = if router.display_valid() {
                 "requested"
             } else {
@@ -5185,6 +5400,11 @@ pub fn run_page_session(
                             );
                             continue;
                         }
+                        if orientation_apply!(orientation_check!(
+                            crate::orientation_reconcile::Trigger::ReaderEntry
+                        )) {
+                            continue;
+                        }
                         touch_arb.cancel();
                         orientation_repaint.clear();
                         let result = reader_display::run_library(
@@ -5239,6 +5459,11 @@ pub fn run_page_session(
                                     .as_ref()
                                     .and_then(crate::orientation_watch::Watcher::take_latest);
                                 router.display_presented();
+                                // OR.3 moves this into the reader; until then a flip inside it
+                                // is reconciled on return (one extra present only if it flipped).
+                                let _ = orientation_apply!(orientation_check!(
+                                    crate::orientation_reconcile::Trigger::ReaderReturn
+                                ));
                                 continue;
                             }
                             Ok(false) => {
@@ -5282,6 +5507,13 @@ pub fn run_page_session(
             }
         }
 
+        if orientation_settle_redraw && orientation_repaint.take_due(Instant::now(), idle_disarmed)
+        {
+            // The settle repaint and the orientation re-present are one GC16 FULL.
+            orientation_settle_redraw = false;
+            router.request_redraw();
+            continue;
+        }
         if orientation_repaint.take_due(
             Instant::now(),
             structure_eligible
@@ -5290,6 +5522,11 @@ pub fn run_page_session(
                 && !overlay.is_some()
                 && src.backlog() == 0,
         ) {
+            if orientation_apply!(orientation_check!(
+                crate::orientation_reconcile::Trigger::Present
+            )) {
+                continue;
+            }
             if let Err(e) = present_ui(&mut ui_exec!(), &mut ctrl, None) {
                 eprintln!("error: orientation repaint: {e}");
                 let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
@@ -5658,11 +5895,36 @@ pub fn run_page_session(
         let mut touch_ended = false;
         let mut touch_item_seen = false;
         let mut touch_fatal: Option<String> = None;
+        let mut touch_orientation: Option<crate::orientation_reconcile::Outcome> = None;
         if let Some((pump, mapping)) = touch.as_ref() {
             while let Some((at, item)) = pump.try_next() {
                 touch_item_seen = true;
                 if touch_fatal.is_some() {
                     break;
+                }
+                // OR.2: frames queued before an orientation re-present are dropped; a gesture's
+                // first contact and last lift re-read the rotation (Moves never do).
+                let stale = stale_input.touch_item();
+                if let TouchPoll::Frame(frame) = &item {
+                    let edge =
+                        crate::orientation_reconcile::finger_edge(finger_down, &frame.contacts);
+                    finger_down = !frame.contacts.is_empty();
+                    if stale {
+                        stale_input.dropped_touch += 1;
+                        continue;
+                    }
+                    if edge && !orient.fenced() {
+                        let trigger = if finger_down {
+                            crate::orientation_reconcile::Trigger::FingerDown
+                        } else {
+                            crate::orientation_reconcile::Trigger::FingerUp
+                        };
+                        let out = orientation_check!(trigger);
+                        if out != crate::orientation_reconcile::Outcome::Current {
+                            touch_orientation = Some(out);
+                            break;
+                        }
+                    }
                 }
                 let now_ms = ms_since_start(at);
                 let frame_diag = TouchFrameDiag {
@@ -5926,8 +6188,43 @@ pub fn run_page_session(
             stylus_mode_disarm_failed = disarm_fail;
             break 1;
         }
+        if let Some(out) = touch_orientation {
+            // The frame that triggered the read is rejected with its gesture.
+            if orientation_apply!(out) {
+                continue;
+            }
+        }
+        if orientation_settle_redraw && finger_down {
+            // A finger on the quarantined panel asks for the re-present now (the contact
+            // itself stays consumed, like the pen's first-contact fail-safe).
+            orientation_settle_redraw = false;
+            router.request_redraw();
+        }
 
         let mut polled = src.poll_event();
+        // OR.2: pen items queued before an orientation re-present are dropped; Down (admission)
+        // and Up (commit / tap dispatch) re-read the rotation. Moves and Hovers never do, so
+        // the live ink path is unchanged.
+        if !matches!(polled, Ok(SourcePoll::WouldBlock)) && stale_input.stylus_item() {
+            if let Ok(SourcePoll::Event(ev)) = &polled {
+                if ev.kind != StylusEventKind::Hover {
+                    stale_input.dropped_stylus += 1;
+                    continue;
+                }
+            }
+        }
+        if let Ok(SourcePoll::Event(ev)) = &polled {
+            if matches!(ev.kind, StylusEventKind::Down | StylusEventKind::Up) && !orient.fenced() {
+                let trigger = if ev.kind == StylusEventKind::Down {
+                    crate::orientation_reconcile::Trigger::PenDown
+                } else {
+                    crate::orientation_reconcile::Trigger::PenUp
+                };
+                if orientation_apply!(orientation_check!(trigger)) {
+                    continue;
+                }
+            }
+        }
         match &polled {
             Ok(SourcePoll::Event(ev)) => {
                 last_stylus_us = ctrl.transport().now_us();
@@ -6709,6 +7006,17 @@ pub fn run_page_session(
     );
     println!("final page stroke count={}", ctrl.session.committed_count());
     println!("store stroke count={}", ctrl.store().stroke_count());
+    println!(
+        "orientation_summary rotate={} epoch={} reads={} changes={} holds={} fenced={} stale_dropped_stylus={} stale_dropped_touch={}",
+        orient.rotate(),
+        orient.epoch(),
+        orient.reads,
+        orient.changes,
+        orient.holds,
+        orient.fenced(),
+        stale_input.dropped_stylus,
+        stale_input.dropped_touch
+    );
     println!("EVIOCGRAB released=true");
     println!("shutdown_safe={shutdown_safe}");
     println!("stylus_mode_disarm_failed={stylus_mode_disarm_failed}");

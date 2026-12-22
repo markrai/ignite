@@ -75,6 +75,11 @@ impl Repaint {
         }
     }
 
+    /// A settle repaint is scheduled (OR.2 folds an orientation re-present into it).
+    pub(crate) fn pending(&self) -> bool {
+        self.due.is_some()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.due = None;
     }
