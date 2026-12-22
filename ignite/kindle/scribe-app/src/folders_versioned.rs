@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sync_protocol::{FolderHierarchy, FolderId, LibraryId, SnapshotFolderV2};
 
 use super::{
-    global_folder_id, persist_folders, validate, FolderV1, FoldersFileV1, FOLDERS_DIR, FOLDERS_FILE,
+    persist_folders, validate, FolderV1, FoldersFileV1, FOLDERS_DIR, FOLDERS_FILE,
     FOLDER_WRITE_LOCK,
 };
 
@@ -33,7 +33,11 @@ impl FolderV2 {
     }
 
     pub fn global_id(&self, library: LibraryId) -> FolderId {
-        global_folder_id(library, &self.flat())
+        self.sync_id.unwrap_or_else(|| {
+            let name = format!("scribe-kindle-folder/{}", self.id);
+            FolderId::from_uuid(uuid::Uuid::new_v5(&library.as_uuid(), name.as_bytes()))
+                .expect("UUIDv5 is a valid folder identity")
+        })
     }
 }
 
@@ -288,13 +292,15 @@ pub fn migrate_offline(
     library: LibraryId,
     expected: &FoldersFileV1,
 ) -> Result<FoldersFileV2, String> {
+    let next = FoldersFileV2::from_v1(expected, library)?;
+    let dir = root.join(FOLDERS_DIR);
+    let _admit = crate::sync_verified::note_mutation_from_folders_dir(&dir)?;
     let _guard = FOLDER_WRITE_LOCK
         .lock()
         .map_err(|_| "folder write lock poisoned")?;
-    let next = FoldersFileV2::from_v1(expected, library)?;
     match read_local(root, library)? {
         LocalFolders::V1(current) if &current == expected => {
-            persist_folders(&root.join(FOLDERS_DIR), &next)?;
+            persist_folders(&dir, &next)?;
             Ok(next)
         }
         LocalFolders::V2(current) if current == next => Ok(current),
@@ -308,21 +314,188 @@ pub fn write_versioned(
     expected: &FoldersFileV2,
     next: &FoldersFileV2,
 ) -> Result<(), String> {
+    expected.validate(library)?;
+    next.validate(library)?;
+    let dir = root.join(FOLDERS_DIR);
+    let _admit = crate::sync_verified::note_mutation_from_folders_dir(&dir)?;
     let _guard = FOLDER_WRITE_LOCK
         .lock()
         .map_err(|_| "folder write lock poisoned")?;
-    expected.validate(library)?;
-    next.validate(library)?;
     if next.next_folder_ordinal < expected.next_folder_ordinal {
         return Err("folder ordinal cannot regress".into());
     }
     match read_local(root, library)? {
         LocalFolders::V2(current) if &current == expected => {
             if expected != next {
-                persist_folders(&root.join(FOLDERS_DIR), next)?;
+                persist_folders(&dir, next)?;
             }
             Ok(())
         }
         _ => Err("folder state changed or is not versioned".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sync_engine::testkit::{fd, library};
+
+    use super::*;
+    use crate::folders::{read_folders, write_materialized, FolderStore};
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("scribe-folders-v2-{}", uuid::Uuid::now_v7()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            fs::read(self.0.join(FOLDERS_DIR).join(FOLDERS_FILE)).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn legacy() -> FoldersFileV1 {
+        FoldersFileV1 {
+            v: 1,
+            next_folder_ordinal: 8,
+            folders: vec![
+                FolderV1 {
+                    id: "folder-2".into(),
+                    title: "Work".into(),
+                    notebook_ids: vec!["notebook-2".into(), "notebook-1".into()],
+                    sync_id: None,
+                },
+                FolderV1 {
+                    id: "folder-7".into(),
+                    title: "Home".into(),
+                    notebook_ids: vec!["notebook-3".into()],
+                    sync_id: Some(fd(7)),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn migration_preserves_ordinals_membership_order_and_implicit_ids() {
+        let f = Fixture::new();
+        let old = legacy();
+        write_materialized(&f.0, &old).unwrap();
+        let mut stale = FolderStore::open(&f.0);
+        let next = migrate_offline(&f.0, library(), &old).unwrap();
+        assert_eq!(next.clone().into_flat(library()).unwrap(), old);
+        assert_eq!(
+            next.folders[0].global_id(library()),
+            crate::folders::global_folder_id(library(), &old.folders[0])
+        );
+        assert_eq!(next.folders[1].global_id(library()), fd(7));
+        assert_eq!(next.next_folder_ordinal, 8);
+        assert_eq!(
+            read_local(&f.0, library()).unwrap(),
+            LocalFolders::V2(next.clone())
+        );
+        let bytes = f.bytes();
+        assert_eq!(migrate_offline(&f.0, library(), &old).unwrap(), next);
+        assert!(read_folders(&f.0).is_err());
+        assert!(write_materialized(&f.0, &old).is_err());
+        assert!(stale.create("Stale", &[]).is_err());
+        assert_eq!(f.bytes(), bytes);
+    }
+
+    #[test]
+    fn compare_before_replace_refuses_stale_and_corrupt_files() {
+        let f = Fixture::new();
+        let old = legacy();
+        write_materialized(&f.0, &old).unwrap();
+        let mut changed = old.clone();
+        changed.folders[0].title = "Changed".into();
+        assert!(migrate_offline(&f.0, library(), &changed).is_err());
+        assert_eq!(read_folders(&f.0).unwrap(), old);
+        let path = f.0.join(FOLDERS_DIR).join(FOLDERS_FILE);
+        fs::write(&path, b"{bad json").unwrap();
+        assert!(migrate_offline(&f.0, library(), &old).is_err());
+        assert!(write_materialized(&f.0, &old).is_err());
+        assert_eq!(f.bytes(), b"{bad json");
+    }
+
+    #[test]
+    fn moves_and_depth_refusals_leave_candidate_unchanged() {
+        let mut data = FoldersFileV2::from_v1(&legacy(), library()).unwrap();
+        let child = data.create(library(), "Child", Some("folder-2"), fd(8)).unwrap();
+        let leaf = data.create(library(), "Leaf", Some(&child), fd(9)).unwrap();
+        let before = data.clone();
+        assert!(data.create(library(), "Too deep", Some(&leaf), fd(10)).is_err());
+        assert!(data.move_folder(library(), "folder-2", Some(&leaf)).is_err());
+        assert!(data.move_folder(library(), &child, Some("missing")).is_err());
+        assert_eq!(data, before);
+        data.move_folder(library(), &child, Some("folder-7")).unwrap();
+        assert_eq!(data.folders[3].parent_id.as_deref(), Some(child.as_str()));
+        assert!(data.into_flat(library()).is_err());
+    }
+
+    #[test]
+    fn deleting_nested_parent_promotes_children_and_notebooks() {
+        let mut data = FoldersFileV2::from_v1(&legacy(), library()).unwrap();
+        let child = data.create(library(), "Child", Some("folder-2"), fd(8)).unwrap();
+        let leaf = data.create(library(), "Leaf", Some(&child), fd(9)).unwrap();
+        let live = vec!["notebook-1".into(), "notebook-2".into(), "notebook-3".into()];
+        data.set_folder(library(), "notebook-3", Some(&child), &live).unwrap();
+        data.delete(library(), &child).unwrap();
+        assert_eq!(data.folders[0].notebook_ids, ["notebook-2", "notebook-1", "notebook-3"]);
+        assert_eq!(data.folders[2].id, leaf);
+        assert_eq!(data.folders[2].parent_id.as_deref(), Some("folder-2"));
+        data.delete(library(), "folder-2").unwrap();
+        assert!(data.folders.iter().all(|f| f.parent_id.is_none()));
+        assert!(data.folders.iter().all(|f| f.notebook_ids.is_empty()));
+        assert_eq!(data.next_folder_ordinal, 10);
+    }
+
+    #[test]
+    fn projection_preserves_global_parents_and_filters_only_stale_members() {
+        let mut data = FoldersFileV2::from_v1(&legacy(), library()).unwrap();
+        data.move_folder(library(), "folder-7", Some("folder-2")).unwrap();
+        let (folders, members) = data.snapshot_folders(library(), &["notebook-3".into()]).unwrap();
+        assert_eq!(folders[1].parent_folder_id, Some(folders[0].folder_id));
+        assert_eq!(members.len(), 1);
+        assert_eq!(members["notebook-3"], fd(7));
+        assert_eq!(data.folders[0].notebook_ids.len(), 2);
+    }
+
+    #[test]
+    fn versioned_write_validates_before_replacement_and_rejects_stale_candidate() {
+        let f = Fixture::new();
+        let old = legacy();
+        write_materialized(&f.0, &old).unwrap();
+        let initial = migrate_offline(&f.0, library(), &old).unwrap();
+        let mut changed = initial.clone();
+        changed.move_folder(library(), "folder-7", Some("folder-2")).unwrap();
+        write_versioned(&f.0, library(), &initial, &changed).unwrap();
+        let bytes = f.bytes();
+        let mut invalid = changed.clone();
+        invalid.folders[0].parent_id = Some("folder-7".into());
+        assert!(write_versioned(&f.0, library(), &changed, &invalid).is_err());
+        assert!(write_versioned(&f.0, library(), &initial, &initial).is_err());
+        assert_eq!(f.bytes(), bytes);
+        assert_eq!(read_local(&f.0, library()).unwrap(), LocalFolders::V2(changed));
+    }
+
+    #[test]
+    fn duplicate_derived_identity_and_exhausted_ordinal_are_refused() {
+        let mut old = legacy();
+        old.folders[1].sync_id = Some(crate::folders::global_folder_id(library(), &old.folders[0]));
+        assert!(FoldersFileV2::from_v1(&old, library()).is_err());
+        old = legacy();
+        old.next_folder_ordinal = u64::MAX;
+        let mut data = FoldersFileV2::from_v1(&old, library()).unwrap();
+        let before = data.clone();
+        assert!(data.create(library(), "No reuse", None, fd(8)).is_err());
+        assert_eq!(data, before);
     }
 }

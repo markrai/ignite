@@ -143,6 +143,7 @@ pub fn read_folders(library_root: &Path) -> Result<FoldersFileV1, String> {
 /// Validate and write atomically (temp file, fsync, rename, directory fsync).
 fn write_folders(dir: &Path, next: &FoldersFileV1) -> Result<(), String> {
     validate(next)?;
+    let _admit = crate::sync_verified::note_mutation_from_folders_dir(dir)?;
     let _guard = FOLDER_WRITE_LOCK
         .lock()
         .map_err(|_| "folder write lock poisoned")?;
@@ -152,7 +153,6 @@ fn write_folders(dir: &Path, next: &FoldersFileV1) -> Result<(), String> {
 }
 
 fn persist_folders<T: Serialize>(dir: &Path, next: &T) -> Result<(), String> {
-    let _admit = crate::sync_verified::note_mutation_from_folders_dir(dir)?;
     fs::create_dir_all(dir).map_err(|e| format!("create folders dir: {e}"))?;
     let tmp = dir.join(format!("{FOLDERS_FILE}.tmp"));
     let mut bytes = serde_json::to_vec_pretty(next).map_err(|e| e.to_string())?;
