@@ -13,7 +13,7 @@ export class JsonSyntaxError extends Error {
   }
 }
 
-export function parseLossless(text: string): unknown {
+export function parseLossless(text: string, sequenceKeys: ReadonlySet<string> = SEQUENCE_KEYS): unknown {
   let i = 0;
   const fail = (m: string): never => {
     throw new JsonSyntaxError(`${m} at ${i}`);
@@ -90,7 +90,7 @@ export function parseLossless(text: string): unknown {
     const m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i));
     if (!m) return fail("unexpected token");
     i += m[0].length;
-    if (key !== null && SEQUENCE_KEYS.has(key)) {
+    if (key !== null && sequenceKeys.has(key)) {
       if (m[2] || m[3] || m[0].startsWith("-")) fail(`${key} must be a non-negative integer literal`);
       return BigInt(m[0]);
     }
