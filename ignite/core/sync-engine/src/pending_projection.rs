@@ -58,7 +58,9 @@ impl AuthoringVersion {
             || head.nested_folders_active != (head.snapshot_version == NESTED_SNAPSHOT_VERSION)
             || !matches!(head.protocol_version, 1 | 2)
         {
-            return Err(invalid("refresh confirmed state and negotiated capabilities"));
+            return Err(invalid(
+                "refresh confirmed state and negotiated capabilities",
+            ));
         }
         if head.nested_folders_active || request_activation {
             if head.protocol_version != 2 || !head.accept_nested_folders || pending_v1 {
