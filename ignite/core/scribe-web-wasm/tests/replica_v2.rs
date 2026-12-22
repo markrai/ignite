@@ -103,7 +103,9 @@ fn sequence_above_javascript_integer_range_survives_preparation() {
     let output: Value = serde_json::from_str(result["ok"].as_str().unwrap()).unwrap();
     let envelope = output["envelope"].as_str().unwrap();
     assert_eq!(
-        SyncEnvelopeV2::parse(envelope.as_bytes()).unwrap().client_seq,
+        SyncEnvelopeV2::parse(envelope.as_bytes())
+            .unwrap()
+            .client_seq,
         next.client_seq
     );
 }

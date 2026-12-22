@@ -4,8 +4,8 @@ use sync_engine::{
     LibraryStateV2, PendingEnvelope, PendingProjection, ProjectionState,
 };
 use sync_protocol::{
-    OperationId, ReplicaId, SyncOperationV2, SyncSnapshotV1, SyncSnapshotV2, NESTED_SNAPSHOT_VERSION,
-    SNAPSHOT_VERSION,
+    OperationId, ReplicaId, SyncOperationV2, SyncSnapshotV1, SyncSnapshotV2,
+    NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 
 #[derive(Deserialize)]
