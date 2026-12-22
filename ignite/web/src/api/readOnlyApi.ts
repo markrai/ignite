@@ -104,6 +104,7 @@ export async function negotiatedLibraryHead(
   if (
     protocol_version !== 2 ||
     (snapshot_version !== 1 && snapshot_version !== 2) ||
+    typeof nested_folders_active !== "boolean" ||
     nested_folders_active !== (snapshot_version === 2) ||
     typeof accept_nested_folders !== "boolean" ||
     typeof accept_replace_stroke_lineages !== "boolean"

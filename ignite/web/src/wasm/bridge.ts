@@ -99,7 +99,9 @@ export class ProtocolBridge {
   }
 
   prepareReplicaOperation(request: PrepareReplicaRequest): PreparedReplicaOperation {
-    return JSON.parse(this.must({ fn: "prepare_replica_operation", request })) as PreparedReplicaOperation;
+    const { protocol_version, snapshot_version, nested_folders_active, accept_nested_folders } = request.head;
+    const head = { protocol_version, snapshot_version, nested_folders_active, accept_nested_folders };
+    return JSON.parse(this.must({ fn: "prepare_replica_operation", request: { ...request, head } })) as PreparedReplicaOperation;
   }
 
   /** Exact canonical SyncEnvelopeV1 text (AddStroke only) — store and resend verbatim. */
