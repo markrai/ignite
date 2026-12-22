@@ -94,6 +94,16 @@ export class ProtocolBridge {
     return this.must({ fn: "mint_id", kind, unix_ms: String(Math.floor(now())), random_hex: hex });
   }
 
+  projectReplicaPending(request: ReplicaProjectionRequest): ReplicaProjection {
+    return JSON.parse(this.must({ fn: "project_replica_pending", request })) as ReplicaProjection;
+  }
+
+  prepareReplicaOperation(request: PrepareReplicaRequest): PreparedReplicaOperation {
+    const { protocol_version, snapshot_version, nested_folders_active, accept_nested_folders } = request.head;
+    const head = { protocol_version, snapshot_version, nested_folders_active, accept_nested_folders };
+    return JSON.parse(this.must({ fn: "prepare_replica_operation", request: { ...request, head } })) as PreparedReplicaOperation;
+  }
+
   /** Exact canonical SyncEnvelopeV1 text (AddStroke only) — store and resend verbatim. */
   encodeAddStroke(req: AddStrokeRequest): string {
     return this.must({
@@ -205,6 +215,48 @@ export class ProtocolBridge {
     const out = this.must({ fn: "project_texts", texts, ops });
     return JSON.parse(out) as { texts: SyncText[]; changed: boolean[] };
   }
+}
+
+export interface ReplicaProjectionRequest {
+  snapshot_version: 1 | 2;
+  snapshot: string;
+  history: string;
+  confirmed_through: string;
+  replica_id: string;
+  rows: readonly { envelope: string; accepted_server_seq?: string }[];
+}
+
+export interface ReplicaProjection {
+  snapshot_version: 1 | 2;
+  snapshot: string;
+  history: string;
+  outcomes: ("applied" | "noop" | null)[];
+}
+
+export interface NestedAuthoringHead {
+  protocol_version: 2;
+  snapshot_version: 1 | 2;
+  nested_folders_active: boolean;
+  accept_nested_folders: boolean;
+}
+
+export type VersionedOperation =
+  | { type: "legacy"; operation: Record<string, unknown> }
+  | { type: "create_nested_folder"; folder_id: string; title: string; parent_folder_id?: string }
+  | { type: "move_folder"; folder_id: string; parent_folder_id?: string };
+
+export interface PrepareReplicaRequest {
+  projection: ReplicaProjectionRequest;
+  head: NestedAuthoringHead;
+  request_activation: boolean;
+  operation_id: string;
+  client_seq: string;
+  operation: VersionedOperation;
+}
+
+export interface PreparedReplicaOperation {
+  envelope: string;
+  projection: ReplicaProjection;
 }
 
 export interface EraseRegionRequest {

@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2b.2c.1 shared replica authoring and pending projection contract. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.2c.2a browser protocol boundary. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -155,6 +155,22 @@ operation can be applied to the V2 projection. No existing envelope is rewritten
 This checkpoint is a shared contract, not live client integration. The Kindle and web outboxes,
 negotiation, persistence and materialization remain unchanged. No product feature is enabled.
 
+### NF.2b.2c.2a browser protocol boundary
+
+The Rust/WASM bridge exposes version-aware pending projection and prospective envelope
+preparation. Both require the confirmed snapshot and identity history; neither guesses
+tombstones from visible content. Pending envelope text and decimal sequence strings cross
+the bridge unchanged. The prospective authoring request uses the shared authoring gate,
+validates its existing projection, and refuses a new operation if the combined projection
+fails. An outstanding V2 projection cannot author a V1 suffix. The caller still owns
+transactional sequence allocation and persistence; preparation does not mutate IndexedDB.
+
+The browser API can explicitly negotiate a V2 head and submit a homogeneous V2 batch to
+the existing operations route with `protocol=2`. V1 remains the default. These are
+integration boundaries for the future durable replica coordinator; the production app
+does not select them yet. The existing browser coordinator, Kindle journal, backup and
+materialization paths continue to use V1. No activation or feature exposure is enabled.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -173,7 +189,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2a: durable ledger activation, original-byte replay and downgrade fencing.
 - NF.2b.2b: negotiated API access (this checkpoint).
 - NF.2b.2c.1: shared replica authoring and pending projection contract (this checkpoint).
-- NF.2b.2c.2: wire the contract into negotiated client/outbox paths.
+- NF.2b.2c.2a: browser protocol and WASM integration boundary (this checkpoint).
+- NF.2b.2c.2b: durable negotiated client/outbox integration, including Kindle and web restart.
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.

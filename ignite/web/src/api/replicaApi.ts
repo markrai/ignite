@@ -88,11 +88,23 @@ function validateAck(body: unknown, libraryId: string, sent: readonly { operatio
   return { head_server_seq: b.head_server_seq as bigint, results };
 }
 
-export function createReplicaApi(token: string | null, fetchFn: FetchLike = (i, init) => fetch(i, init)): ReplicaApi {
+export function createReplicaApi(
+  token: string | null,
+  fetchFn: FetchLike = (i, init) => fetch(i, init),
+  protocol: 1 | 2 = 1,
+): ReplicaApi {
+  if (protocol !== 1 && protocol !== 2) throw new RefusedError(0, "unsupported_protocol", "Unsupported replica protocol", null);
   return {
     async submit(libraryId, batch) {
       const id = checkUuid(libraryId, "library id");
       if (batch.length === 0 || batch.length > MAX_BATCH) throw new RefusedError(0, "invalid_batch_size", "internal: bad batch size", null);
+      if (protocol === 2) {
+        for (const e of batch) {
+          if (!e.envelope.startsWith('{"v":2,')) {
+            throw new RefusedError(0, "mixed_envelope_version", "V2 submission requires original V2 envelope bytes", null);
+          }
+        }
+      }
       // Exact bytes: each envelope is the stored canonical text, joined without re-encoding.
       const body = `{"envelopes":[${batch.map((e) => e.envelope).join(",")}]}`;
       // D1: the CSRF marker is required for cookie-authenticated mutations (harmless otherwise).
@@ -100,7 +112,8 @@ export function createReplicaApi(token: string | null, fetchFn: FetchLike = (i, 
       if (token) headers.Authorization = `Bearer ${token}`;
       let resp: Response;
       try {
-        resp = await fetchFn(`/v1/libraries/${id}/operations`, {
+        const path = `/v1/libraries/${id}/operations`;
+        resp = await fetchFn(protocol === 2 ? `${path}?protocol=2` : path, {
           method: "POST",
           headers,
           body,

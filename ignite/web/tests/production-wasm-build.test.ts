@@ -296,7 +296,7 @@ describe("production build script wiring", () => {
     expect(sh).toContain("exec node");
   });
 
-  it("build-production.mjs fails closed when Cargo fails (no Vite success)", () => {
+  it("build-production.mjs fails closed when Cargo fails (no Vite success)", { timeout: 30_000 }, () => {
     const realWasm = join(webDir, "src", "wasm", "scribe_web_wasm.wasm");
     const before = existsSync(realWasm) ? readFileSync(realWasm) : null;
     const targetDir = join(tempDir("ignite-wasm-prod-fail-"), "target");
@@ -316,8 +316,11 @@ describe("production build script wiring", () => {
         ),
         encoding: "utf8",
         shell: false,
+        timeout: 20_000,
       },
     );
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBeNull();
     expect(result.status).not.toBe(0);
     const out = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
     expect(out).toMatch(/Cargo build of scribe-web-wasm failed/);

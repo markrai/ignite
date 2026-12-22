@@ -79,6 +79,46 @@ async function json(resp: Response): Promise<unknown> {
   }
 }
 
+export interface NegotiatedLibraryHead extends LibraryHead {
+  protocol_version: 2;
+  snapshot_version: 1 | 2;
+  nested_folders_active: boolean;
+  accept_nested_folders: boolean;
+  accept_replace_stroke_lineages: boolean;
+}
+
+export async function negotiatedLibraryHead(
+  token: string | null,
+  libraryId: string,
+  fetchFn: FetchLike = (i, init) => fetch(i, init),
+): Promise<NegotiatedLibraryHead> {
+  const id = checkUuid(libraryId, "library id");
+  const raw = await json(await get(fetchFn, token, `/v1/libraries/${id}?protocol=2`));
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ApiError(0, "Malformed negotiated library head");
+  }
+  const {
+    protocol_version, snapshot_version, nested_folders_active,
+    accept_nested_folders, accept_replace_stroke_lineages, ...base
+  } = raw as Record<string, unknown>;
+  if (
+    protocol_version !== 2 ||
+    (snapshot_version !== 1 && snapshot_version !== 2) ||
+    typeof nested_folders_active !== "boolean" ||
+    nested_folders_active !== (snapshot_version === 2) ||
+    typeof accept_nested_folders !== "boolean" ||
+    typeof accept_replace_stroke_lineages !== "boolean"
+  ) {
+    throw new ApiError(0, "Malformed negotiated library capabilities");
+  }
+  const head = validateLibraryHead(base);
+  if (head.library_id !== id) throw new ApiError(0, "library id mismatch");
+  return {
+    ...head, protocol_version, snapshot_version, nested_folders_active,
+    accept_nested_folders, accept_replace_stroke_lineages,
+  };
+}
+
 export function createReadOnlyApi(token: string | null, fetchFn: FetchLike = (i, init) => fetch(i, init)): ReadOnlyApi {
   return {
     async listLibraries() {
