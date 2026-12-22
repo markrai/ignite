@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2b.2c.2b.2 Kindle versioned journal boundary. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2c.1 local folder format and migration primitive. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -223,6 +223,32 @@ runtime remains unchanged. No production caller initializes a V2 journal, and no
 activation is enabled. Negotiated live upload, confirmed-log replay, checkpoint migration,
 materialization and web push coordination remain to be integrated.
 
+### NF.2c.1 local folder format and explicit offline migration
+
+The versioned local representation keeps the existing `.scribe-folders/folders.json`
+location, creation order, monotonic local ordinals, notebook membership and optional
+global sync IDs. V2 adds `parent_id`, a logical local folder identity; no notebook or
+folder directory moves. Conversion preserves missing sync IDs and their existing
+library-derived UUIDv5 identities. Parent links are validated using the shared
+`FolderHierarchy` and exported as global parent IDs for V2 snapshots.
+
+A strict version-dispatched reader accepts V1 or V2; the existing V1 reader refuses
+V2. Migration is explicit, offline and compare-before-replace: the caller supplies
+the expected V1 state and must stop other processes, sync and authoring beforehand.
+A retry after a completed identical migration is idempotent. Versioned writes
+validate the complete candidate and require the exact expected current state.
+The existing atomic folder writer and mutation invalidation path are reused.
+A process-local lock serializes both writer entry points; a stale V1 writer
+in the current binary refuses to overwrite V2 or malformed data.
+
+This checkpoint provides the local representation, candidate mutation operations,
+migration primitive and snapshot folder projection. It does not automatically
+migrate a production library, implement the epoch/checkpoint transaction, switch
+Home or the sync runtime, or change backup formats. Older binaries must still be
+excluded before migration; the new local file is not safe to expose to them.
+No production call site invokes migration. Materialization, backup and restore
+are next, followed by coordinated runtime integration.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -245,7 +271,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.1: durable browser outbox and downgrade barrier (this checkpoint).
 - NF.2b.2c.2b.2: Kindle versioned journal and restart contract (this checkpoint).
 - NF.2b.2c.2b.3: verified client checkpoint and negotiated push integration (depends on NF.2c storage).
-- NF.2c: versioned local storage, materialization, migration and backup/restore integration.
+- NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
+- NF.2c.2: versioned materialization, backup/restore and coordinated migration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.

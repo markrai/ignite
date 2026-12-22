@@ -32,6 +32,11 @@ use crate::library::validate_title;
 pub const FOLDERS_DIR: &str = ".scribe-folders";
 pub const FOLDERS_FILE: &str = "folders.json";
 
+#[path = "folders_versioned.rs"]
+pub mod versioned;
+
+static FOLDER_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FolderV1 {
@@ -138,6 +143,15 @@ pub fn read_folders(library_root: &Path) -> Result<FoldersFileV1, String> {
 /// Validate and write atomically (temp file, fsync, rename, directory fsync).
 fn write_folders(dir: &Path, next: &FoldersFileV1) -> Result<(), String> {
     validate(next)?;
+    let _guard = FOLDER_WRITE_LOCK
+        .lock()
+        .map_err(|_| "folder write lock poisoned")?;
+    let root = dir.parent().ok_or("folder directory has no library root")?;
+    read_folders(root)?;
+    persist_folders(dir, next)
+}
+
+fn persist_folders<T: Serialize>(dir: &Path, next: &T) -> Result<(), String> {
     let _admit = crate::sync_verified::note_mutation_from_folders_dir(dir)?;
     fs::create_dir_all(dir).map_err(|e| format!("create folders dir: {e}"))?;
     let tmp = dir.join(format!("{FOLDERS_FILE}.tmp"));
