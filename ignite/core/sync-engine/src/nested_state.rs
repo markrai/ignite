@@ -90,6 +90,10 @@ impl LibraryStateV2 {
         Ok(snapshot)
     }
 
+    pub fn library_id(&self) -> sync_protocol::LibraryId {
+        self.base.snapshot.library_id
+    }
+
     pub fn history(&self) -> &HistoryV1 {
         &self.base.history
     }
