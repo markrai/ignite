@@ -75,6 +75,17 @@ impl TouchMapping {
         Self::with_axis_reversal(x, y, geo, reverse_axes)
     }
 
+    /// The same device ranges and panel for another framebuffer rotation (runtime
+    /// reconciliation). Fails closed exactly like [`Self::for_rotation`].
+    pub fn with_rotation(&self, rotate: u32) -> Result<Self, String> {
+        let reverse_axes = rotate_reverses_input_axes(rotate)
+            .ok_or_else(|| format!("REFUSE TOUCH: unsupported framebuffer rotate={rotate}"))?;
+        Ok(Self {
+            reverse_axes,
+            ..*self
+        })
+    }
+
     fn with_axis_reversal(
         x: (i32, i32),
         y: (i32, i32),

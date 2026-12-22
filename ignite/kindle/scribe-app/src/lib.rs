@@ -64,6 +64,7 @@ pub mod notebook;
 pub mod open_page;
 pub mod orch;
 #[cfg(unix)]
+mod orientation_reconcile;
 mod orientation_watch;
 pub mod page_label;
 pub mod page_ledger;

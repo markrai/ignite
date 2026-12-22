@@ -195,6 +195,9 @@ pub struct MappedFramebuffer {
     complement: bool,
     last_flush: Option<FlushCopyStats>,
     last_send: Option<MxcfbRect>,
+    /// Permanent output fence (see [`Self::fence`]): once set, no mmap access and no update,
+    /// wait or stylus-arm ioctl is issued again on this framebuffer.
+    fence: Option<String>,
 }
 
 impl MappedFramebuffer {
@@ -257,7 +260,47 @@ impl MappedFramebuffer {
             ),
             last_flush: None,
             last_send: None,
+            fence: None,
         })
+    }
+
+    /// Fresh `FBIOGET_VSCREENINFO` on the open descriptor (no mmap access, no refresh).
+    ///
+    /// `self.var` / `self.geometry` keep the snapshot this mapping was validated and mapped
+    /// with; the caller compares the two to detect a rotation or layout change.
+    pub fn query_var(&self) -> PlatformResult<FbVarScreeninfo> {
+        get_var_screeninfo(&self.fd)
+    }
+
+    /// Fresh `FBIOGET_FSCREENINFO` on the open descriptor (no mmap access, no refresh).
+    pub fn query_fix(&self) -> PlatformResult<FbFixScreeninfo> {
+        get_fix_screeninfo(&self.fd)
+    }
+
+    /// Permanently stop all framebuffer output: the live layout no longer matches the
+    /// mapping, so writing through it (or asking the controller to refresh from it) is unsafe.
+    ///
+    /// After this, mmap copies, `SEND_UPDATE`, `WAIT_FOR_UPDATE_COMPLETE`, hardware sampling
+    /// and stylus-mode *arming* fail without touching the device. Stylus-mode **disarm**
+    /// (mode 0) stays allowed: it reads no pixel memory and returns the controller to its
+    /// stock state. The logical (heap) buffer is unaffected; `munmap` on drop still runs.
+    pub fn fence(&mut self, reason: impl Into<String>) {
+        if self.fence.is_none() {
+            self.fence = Some(reason.into());
+        }
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.fence.is_some()
+    }
+
+    fn output_allowed(&self) -> PlatformResult<()> {
+        match &self.fence {
+            None => Ok(()),
+            Some(reason) => Err(PlatformError::Io(format!(
+                "framebuffer output fenced: {reason}"
+            ))),
+        }
     }
 
     pub fn map_len(&self) -> usize {
@@ -276,6 +319,7 @@ impl MappedFramebuffer {
 
     /// Copy a virtual-space rectangle from the logical buffer into mmap, encoded.
     fn flush_virtual_rect(&mut self, vx: u32, vy: u32, w: u32, h: u32) -> PlatformResult<()> {
+        self.output_allowed()?;
         let stride = self.geometry.line_length;
         let complement = self.complement;
         let map = unsafe { std::slice::from_raw_parts_mut(self.map, self.map_len) };
@@ -305,6 +349,13 @@ impl MappedFramebuffer {
 
     /// Partial visible-grid agreement after a WAIT. Read-only; never writes mmap or logical.
     pub fn sample_visible_agreement(&self) -> FbGridSample {
+        if self.output_allowed().is_err() {
+            return FbGridSample {
+                points: Vec::new(),
+                mismatch: 0,
+                regions: "fenced",
+            };
+        }
         let hw = unsafe { std::slice::from_raw_parts(self.map, self.map_len) };
         sample_visible_grid(
             &self.logical,
@@ -417,6 +468,7 @@ impl MappedFramebuffer {
     }
 
     fn send_raw_update(&mut self, update: MxcfbUpdateDataMtk) -> PlatformResult<SendUpdateResult> {
+        self.output_allowed()?;
         let region = update.update_region;
         let (vx, vy) = self.virtual_xy(region.left, region.top)?;
         self.flush_virtual_rect(vx, vy, region.width, region.height)?;
@@ -445,6 +497,9 @@ impl MappedFramebuffer {
 
     /// Wait for a previously submitted update marker to complete.
     pub fn wait_for_update(&mut self, marker: u32) -> PlatformResult<WaitUpdateResult> {
+        // An outstanding marker is never waited on once fenced: the controller may be
+        // re-laying out the panel, and nothing Ignite submitted is worth blocking for.
+        self.output_allowed()?;
         let mut wait = MxcfbUpdateMarkerData {
             update_marker: marker,
             collision_test: 0,
@@ -524,6 +579,9 @@ impl MappedFramebuffer {
     /// stock WetInk DU SEND only while mode `1` is active (Gate E1.2).
     pub fn set_stylus_mode(&mut self, mode: u32) -> PlatformResult<StylusModeIoctlResult> {
         validate_e1_stylus_mode(mode)?;
+        if mode != crate::hwtcon_abi::stylus_mode::DISABLED {
+            self.output_allowed()?;
+        }
         let mut arg = mode;
         let clock = LinuxMonotonicClock;
         let t0 = clock.now_us();
@@ -639,5 +697,125 @@ impl FastInkMode for LinuxFastInk {
         Err(PlatformError::Unsupported(
             "stylus / fast-ink mode out of scope (no MXCFB_SET_STYLUS_MODE)",
         ))
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    /// A mapping over anonymous memory with `/dev/null` as the descriptor: every pixel write
+    /// lands in `map`, and any ioctl that is actually issued fails with ENOTTY, which the
+    /// tests tell apart from the fence refusal.
+    fn host_framebuffer(w: u32, h: u32) -> MappedFramebuffer {
+        let fd = OwnedFd::open_read_write("/dev/null", false).expect("/dev/null");
+        let fix = FbFixScreeninfo {
+            line_length: w,
+            smem_len: w * h,
+            ..Default::default()
+        };
+        let var = FbVarScreeninfo {
+            xres: w,
+            yres: h,
+            xres_virtual: w,
+            yres_virtual: h,
+            bits_per_pixel: 8,
+            grayscale: 2,
+            ..Default::default()
+        };
+        let map_len = (w * h) as usize;
+        let map = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        unsafe { ptr::write_bytes(map as *mut u8, 0x5A, map_len) };
+        MappedFramebuffer {
+            fd,
+            path: "/dev/null".into(),
+            fix,
+            var,
+            geometry: FbGeometry::from_infos(&fix, &var),
+            map: map as *mut u8,
+            map_len,
+            next_marker: 1,
+            logical: vec![0xFF; map_len],
+            complement: false,
+            last_flush: None,
+            last_send: None,
+            fence: None,
+        }
+    }
+
+    fn hw(fb: &MappedFramebuffer) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(fb.map, fb.map_len) }.to_vec()
+    }
+
+    fn fenced(e: PlatformError) -> bool {
+        e.to_string().contains("framebuffer output fenced")
+    }
+
+    fn rect(w: u32, h: u32) -> MxcfbRect {
+        MxcfbRect {
+            top: 0,
+            left: 0,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn unfenced_writes_reach_the_mapping() {
+        let mut fb = host_framebuffer(16, 8);
+        fb.fill_rect(0, 0, 4, 4, 0x00).unwrap();
+        assert_ne!(hw(&fb), vec![0x5A; 16 * 8]);
+        // The update ioctl itself is attempted (ENOTTY on /dev/null), not fenced.
+        assert!(!fenced(fb.send_update_gc16(rect(4, 4)).unwrap_err()));
+    }
+
+    #[test]
+    fn fence_blocks_every_pixel_and_update_path() {
+        let mut fb = host_framebuffer(16, 8);
+        fb.fence("geometry changed");
+        let before = hw(&fb);
+        assert!(fenced(fb.fill_rect(0, 0, 16, 8, 0x00).unwrap_err()));
+        assert!(fenced(
+            fb.restore_rect(0, 0, 2, 2, &[0, 0, 0, 0]).unwrap_err()
+        ));
+        assert!(fenced(fb.send_update_gc16(rect(16, 8)).unwrap_err()));
+        assert!(fenced(fb.send_update_gc16_full(rect(16, 8)).unwrap_err()));
+        assert!(fenced(fb.send_update_wetink_du(rect(16, 8)).unwrap_err()));
+        assert!(fenced(fb.send_update_wait_full(rect(16, 8)).unwrap_err()));
+        assert!(fenced(fb.wait_for_update(1).unwrap_err()));
+        assert!(fenced(
+            fb.set_stylus_mode(crate::hwtcon_abi::stylus_mode::WITH_NO_TPS)
+                .unwrap_err()
+        ));
+        assert_eq!(fb.sample_visible_agreement().regions, "fenced");
+        assert_eq!(
+            hw(&fb),
+            before,
+            "no byte of the mapping may change once fenced"
+        );
+        assert!(fb.last_send_region().is_none());
+    }
+
+    #[test]
+    fn fence_still_allows_stylus_disarm_and_info_queries() {
+        let mut fb = host_framebuffer(16, 8);
+        fb.fence("geometry changed");
+        // Disarm is attempted (ENOTTY here), never refused by the fence.
+        let e = fb
+            .set_stylus_mode(crate::hwtcon_abi::stylus_mode::DISABLED)
+            .unwrap_err();
+        assert!(!fenced(e));
+        assert!(!fenced(fb.query_var().unwrap_err()));
+        assert!(fb.is_fenced());
     }
 }
