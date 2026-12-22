@@ -4990,12 +4990,7 @@ pub fn run_page_session(
             ) {
                 return Err("reader handoff lost display ownership".into());
             }
-            reader_display::validate_handoff(
-                &mut orient,
-                &mut ctrl,
-                &mut cal,
-                touch.as_mut(),
-            )?;
+            reader_display::validate_handoff(&mut orient, &mut ctrl, &mut cal, touch.as_mut())?;
             ctrl.transport_mut().render_home(
                 &launch_cards,
                 &ui.folders,

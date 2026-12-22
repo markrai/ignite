@@ -164,7 +164,9 @@ impl Devices<'_> {
             self.check_orientation(trigger)?;
         }
         if !self.orient.presents_blocked()
-            && self.orientation_repaint.take_due(now, awake && repaint_eligible)
+            && self
+                .orientation_repaint
+                .take_due(now, awake && repaint_eligible)
         {
             self.check_orientation(Trigger::Present)?;
             self.orientation_dirty = true;
@@ -209,7 +211,8 @@ pub(super) fn validate_handoff(
 ) -> Result<(), String> {
     read_orientation(orient, ctrl, calibration, touch, Trigger::ReaderReturn)?;
     if orient.presents_blocked() {
-        ctrl.transport_mut().fence_framebuffer("reader handoff orientation");
+        ctrl.transport_mut()
+            .fence_framebuffer("reader handoff orientation");
         return Err("reader handoff framebuffer not safe to present".into());
     }
     Ok(())
@@ -283,7 +286,10 @@ impl ReaderTouch {
             self.tracker.poison_active();
         }
         for _ in 0..64 {
-            let Some((at, item)) = devices.touch.as_deref().and_then(|(pump, _)| pump.try_next())
+            let Some((at, item)) = devices
+                .touch
+                .as_deref()
+                .and_then(|(pump, _)| pump.try_next())
             else {
                 break;
             };
