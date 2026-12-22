@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2b.2c.2a browser protocol boundary. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.2c.2b.1 durable browser outbox boundary. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -171,6 +171,32 @@ integration boundaries for the future durable replica coordinator; the productio
 does not select them yet. The existing browser coordinator, Kindle journal, backup and
 materialization paths continue to use V1. No activation or feature exposure is enabled.
 
+### NF.2b.2c.2b.1 durable browser outbox
+
+Explicit versioned opening upgrades the existing IndexedDB database to schema 2; older
+schema-1 clients cannot reopen it. Existing clients opening normally do not initiate this
+upgrade, and current code closes its database on a version-change request. The schema
+upgrade does not rewrite existing rows or replica IDs. Flat libraries continue using the
+existing V1 path even in schema 2.
+
+Versioned commit locks the replica, accepted and outbox stores in one transaction. Before
+the first V2 write it requires explicit activation (or a negotiated active V2 head),
+a drained V1 outbox and inclusion of accepted V1 rows in the supplied verified checkpoint.
+The caller must provide matching fresh negotiated head, snapshot and identity history.
+The existing Rust bridge validates pending operations and the prospective operation.
+The sequence, sticky per-library V2 marker and original envelope are persisted atomically;
+an aborted preparation consumes no sequence. The marker fences legacy authoring, overlay,
+acknowledgement, compaction and conflict mutation for that library. V2 acknowledgement
+moves exact rows into the accepted store atomically and rejects mismatched duplicates.
+Restart inspection reads the three stores together, without re-encoding any envelope.
+
+This is an opt-in storage boundary, not a running V2 coordinator. Verified checkpoint
+acquisition, durable checkpoint/compaction coordination, versioned push-loop selection,
+and Kindle journal/materialization migration remain outstanding. Versioned accepted rows
+are deliberately retained until checkpoint persistence and compaction can be made safe.
+The default production app continues to use V1 and does not call the versioned entry
+points. Do not enable the server gate.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -190,7 +216,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2b: negotiated API access (this checkpoint).
 - NF.2b.2c.1: shared replica authoring and pending projection contract (this checkpoint).
 - NF.2b.2c.2a: browser protocol and WASM integration boundary (this checkpoint).
-- NF.2b.2c.2b: durable negotiated client/outbox integration, including Kindle and web restart.
+- NF.2b.2c.2b.1: durable browser outbox and downgrade barrier (this checkpoint).
+- NF.2b.2c.2b.2: Kindle journal and verified client checkpoint/push integration, including restart.
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.

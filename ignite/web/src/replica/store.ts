@@ -20,10 +20,13 @@
 //   * Accepted rows are compacted once a displayed snapshot's through_server_seq ≥ server_seq.
 
 import type { BackgroundRef, PageSpec, SyncStroke, SyncText } from "../model/types";
+import type { NegotiatedLibraryHead } from "../api/readOnlyApi";
+import { parseLossless, SEQUENCE_KEYS } from "../model/lossless";
+import type { ProtocolBridge, ReplicaProjectionRequest, VersionedOperation } from "../wasm/bridge";
 import { fromSeq20, nextSeq, REPLICA_SEQUENCE_EXHAUSTED, SequenceError, toSeq20 } from "./seq";
 
 export const DB_NAME = "scribe-web-sync";
-const DB_VERSION = 1;
+const VERSIONED_DB_VERSION = 2;
 
 export interface ConflictInfo {
   client_seq: string;
@@ -42,6 +45,9 @@ export interface ReplicaRecord {
   acked_client_seq: string;
   /** Fail-closed state: set on a semantic/sequencing refusal. Pending rows are preserved. */
   conflict: ConflictInfo | null;
+  wire_version?: 2;
+  versioned_through?: string;
+  versioned_snapshot_version?: 1 | 2;
 }
 
 /** The semantic intent of one erase gesture (`EraseRegion`; radius is fixed by Rust). */
@@ -152,6 +158,63 @@ export type PendingOp = OpDraft & {
 
 export type AcceptedOp = PendingOp & { server_seq: string };
 
+export interface VersionedOutboxRow {
+  library_id: string;
+  client_seq: string;
+  operation_id: string;
+  envelope: string;
+}
+
+export interface VersionedAcceptedRow extends VersionedOutboxRow {
+  server_seq: string;
+}
+
+export interface VersionedReplicaRows {
+  replica: ReplicaRecord | null;
+  outbox: VersionedOutboxRow[];
+  accepted: VersionedAcceptedRow[];
+}
+
+export interface VersionedCommitContext {
+  head: NegotiatedLibraryHead;
+  snapshot_version: 1 | 2;
+  snapshot: string;
+  history: string;
+  confirmed_through: string;
+  request_activation: boolean;
+}
+
+export interface VersionedDraft {
+  operation_id: string;
+  operation: VersionedOperation;
+}
+
+function requireMode(rec: ReplicaRecord | undefined | null, version: 1 | 2): void {
+  if ((rec?.wire_version ?? 1) !== version) {
+    throw new StoreError("replica_version_mismatch", "This library requires a compatible replica protocol.");
+  }
+}
+
+const ENVELOPE_SEQUENCE_KEYS = new Set([...SEQUENCE_KEYS, "client_seq"]);
+
+function requireEnvelopeIdentity(row: VersionedOutboxRow, replicaId: string): void {
+  const value = parseLossless(row.envelope, ENVELOPE_SEQUENCE_KEYS);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new StoreError("invalid_envelope", "Invalid prepared operation.");
+  }
+  const env = value as Record<string, unknown>;
+  if (
+    env.v !== 2 ||
+    env.library_id !== row.library_id ||
+    env.replica_id !== replicaId ||
+    env.operation_id !== row.operation_id ||
+    env.client_seq !== fromSeq20(row.client_seq)
+  ) {
+    throw new StoreError("invalid_envelope", "Prepared operation identity does not match the outbox.");
+  }
+}
+
+
 export function isErase(op: OpDraft): op is EraseDraft {
   return op.kind === "erase";
 }
@@ -239,18 +302,43 @@ export class ReplicaStore {
   private constructor(private readonly db: IDBDatabase) {}
 
   static async open(factory: IDBFactory = indexedDB): Promise<ReplicaStore> {
+    return ReplicaStore.openDatabase(factory);
+  }
+
+  static async openVersioned(factory: IDBFactory = indexedDB): Promise<ReplicaStore> {
+    return ReplicaStore.openDatabase(factory, VERSIONED_DB_VERSION);
+  }
+
+  private static async openDatabase(factory: IDBFactory, version?: number): Promise<ReplicaStore> {
     let last: unknown;
     for (let i = 0; i < OPEN_RETRIES; i++) {
       try {
-        const open = factory.open(DB_NAME, DB_VERSION);
+        const open = version === undefined ? factory.open(DB_NAME) : factory.open(DB_NAME, version);
         open.onupgradeneeded = () => {
           const db = open.result;
           if (!db.objectStoreNames.contains("replica")) db.createObjectStore("replica", { keyPath: "library_id" });
           if (!db.objectStoreNames.contains("outbox")) db.createObjectStore("outbox", { keyPath: ["library_id", "client_seq"] });
           if (!db.objectStoreNames.contains("accepted")) db.createObjectStore("accepted", { keyPath: ["library_id", "client_seq"] });
         };
-        const db = await req(open);
-        return new ReplicaStore(db);
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          let blocked = false;
+          open.onblocked = () => {
+            blocked = true;
+            reject(new StoreError("upgrade_blocked", "Close older Ignite tabs before upgrading replica storage."));
+          };
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            if (blocked) open.result.close();
+            else resolve(open.result);
+          };
+        });
+        if (db.version > VERSIONED_DB_VERSION) {
+          db.close();
+          throw new StoreError("unsupported_storage_version", "Replica storage requires a newer Ignite version.");
+        }
+        const store = new ReplicaStore(db);
+        db.onversionchange = () => store.close();
+        return store;
       } catch (e) {
         last = e;
         if (!isRetryableOpen(e) || i === OPEN_RETRIES - 1) throw e;
@@ -308,6 +396,7 @@ export class ReplicaStore {
       try {
         const rec = g.result as ReplicaRecord | undefined;
         if (!rec) throw new StoreError("no_replica", "No browser replica for this library.");
+        requireMode(rec, 1);
         if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
         const next = nextSeq(fromSeq20(rec.last_client_seq));
         if (next === null) throw new StoreError(REPLICA_SEQUENCE_EXHAUSTED, "This browser replica has exhausted its sequence space.");
@@ -331,13 +420,184 @@ export class ReplicaStore {
   }
 
   async outbox(lib: string, limit?: number): Promise<PendingOp[]> {
-    const tx = this.db.transaction("outbox", "readonly");
-    return (await req(tx.objectStore("outbox").getAll(range(lib), limit))) as PendingOp[];
+    const tx = this.db.transaction(["replica", "outbox"], "readonly");
+    const [rec, rows] = await Promise.all([
+      req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
+      req(tx.objectStore("outbox").getAll(range(lib), limit)) as Promise<PendingOp[]>,
+    ]);
+    requireMode(rec, 1);
+    return rows;
   }
 
   async accepted(lib: string): Promise<AcceptedOp[]> {
-    const tx = this.db.transaction("accepted", "readonly");
-    return (await req(tx.objectStore("accepted").getAll(range(lib)))) as AcceptedOp[];
+    const tx = this.db.transaction(["replica", "accepted"], "readonly");
+    const [rec, rows] = await Promise.all([
+      req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
+      req(tx.objectStore("accepted").getAll(range(lib))) as Promise<AcceptedOp[]>,
+    ]);
+    requireMode(rec, 1);
+    return rows;
+  }
+
+  async versionedRows(lib: string): Promise<VersionedReplicaRows> {
+    const tx = this.db.transaction(["replica", "outbox", "accepted"], "readonly");
+    const [replica, outbox, accepted] = await Promise.all([
+      req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
+      req(tx.objectStore("outbox").getAll(range(lib))) as Promise<VersionedOutboxRow[]>,
+      req(tx.objectStore("accepted").getAll(range(lib))) as Promise<VersionedAcceptedRow[]>,
+    ]);
+    return { replica: replica ?? null, outbox, accepted };
+  }
+
+  private async editVersionedRows<T>(
+    lib: string,
+    edit: (rec: ReplicaRecord, out: VersionedOutboxRow[], acc: VersionedAcceptedRow[], tx: IDBTransaction) => T,
+  ): Promise<T> {
+    if (this.db.version !== VERSIONED_DB_VERSION) {
+      throw new StoreError("upgrade_required", "Open versioned replica storage explicitly.");
+    }
+    const tx = this.db.transaction(["replica", "outbox", "accepted"], "readwrite");
+    let failure: unknown;
+    let result: T;
+    const replica = tx.objectStore("replica").get(lib);
+    const outbox = tx.objectStore("outbox").getAll(range(lib));
+    const accepted = tx.objectStore("accepted").getAll(range(lib));
+    let remaining = 3;
+    const ready = () => {
+      if (--remaining !== 0) return;
+      try {
+        const rec = replica.result as ReplicaRecord | undefined;
+        if (!rec) throw new StoreError("no_replica", "No browser replica for this library.");
+        result = edit(rec, outbox.result as VersionedOutboxRow[], accepted.result as VersionedAcceptedRow[], tx);
+      } catch (e) {
+        failure = e;
+        tx.abort();
+      }
+    };
+    replica.onsuccess = ready;
+    outbox.onsuccess = ready;
+    accepted.onsuccess = ready;
+    try {
+      await done(tx);
+    } catch (e) {
+      throw failure ?? e;
+    }
+    return result!;
+  }
+
+  async commitVersionedOp(
+    lib: string,
+    draft: VersionedDraft,
+    context: VersionedCommitContext,
+    bridge: Pick<ProtocolBridge, "prepareReplicaOperation">,
+  ): Promise<VersionedOutboxRow> {
+    return this.editVersionedRows(lib, (rec, out, acc, tx) => {
+      if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
+      const through = fromSeq20(context.confirmed_through);
+      if (
+        context.head.library_id !== lib ||
+        context.head.head_server_seq !== through ||
+        context.snapshot_version !== context.head.snapshot_version ||
+        (rec.versioned_through !== undefined && through < fromSeq20(rec.versioned_through)) ||
+        (rec.versioned_snapshot_version === 2 && context.snapshot_version !== 2)
+      ) {
+        throw new StoreError("stale_confirmed_state", "Refresh the verified confirmed state before writing.");
+      }
+      if (rec.wire_version === undefined) {
+        if (!context.request_activation && !context.head.nested_folders_active) {
+          throw new StoreError("activation_required", "Versioned authoring requires explicit activation.");
+        }
+        if (out.length !== 0 || rec.last_client_seq !== rec.acked_client_seq ||
+            acc.some((row) => fromSeq20(row.server_seq) > through)) {
+          throw new StoreError("outbox_not_drained", "Drain and confirm the V1 outbox before switching protocols.");
+        }
+      } else {
+        requireMode(rec, 2);
+      }
+      let expected = fromSeq20(rec.acked_client_seq);
+      for (const row of out) {
+        const next = nextSeq(expected);
+        if (next === null || fromSeq20(row.client_seq) !== next) {
+          throw new StoreError("outbox_gap", "The durable outbox has a sequence gap.");
+        }
+        requireEnvelopeIdentity(row, rec.replica_id);
+        expected = next;
+      }
+      if (expected !== fromSeq20(rec.last_client_seq)) {
+        throw new StoreError("outbox_gap", "The durable sequence does not match the outbox.");
+      }
+      const next = nextSeq(expected);
+      if (next === null) throw new StoreError(REPLICA_SEQUENCE_EXHAUSTED, "This browser replica has exhausted its sequence space.");
+      const seq = toSeq20(next);
+      const rows = [
+        ...acc.map((row) => ({ client_seq: row.client_seq, envelope: row.envelope, accepted_server_seq: row.server_seq })),
+        ...out.map((row) => ({ client_seq: row.client_seq, envelope: row.envelope })),
+      ].sort((a, b) => a.client_seq < b.client_seq ? -1 : a.client_seq > b.client_seq ? 1 : 0);
+      const projection: ReplicaProjectionRequest = {
+        snapshot_version: context.snapshot_version,
+        snapshot: context.snapshot,
+        history: context.history,
+        confirmed_through: context.confirmed_through,
+        replica_id: rec.replica_id,
+        rows: rows.map((row) => ({ envelope: row.envelope, ...("accepted_server_seq" in row ? { accepted_server_seq: row.accepted_server_seq } : {}) })),
+      };
+      const prepared = bridge.prepareReplicaOperation({
+        projection,
+        head: context.head,
+        request_activation: true,
+        operation_id: draft.operation_id,
+        client_seq: seq,
+        operation: draft.operation,
+      });
+      if (prepared.projection.snapshot_version !== 2) {
+        throw new StoreError("replica_version_mismatch", "Prepared projection did not retain V2.");
+      }
+      const row = { library_id: lib, client_seq: seq, operation_id: draft.operation_id, envelope: prepared.envelope };
+      requireEnvelopeIdentity(row, rec.replica_id);
+      tx.objectStore("outbox").add(row);
+      tx.objectStore("replica").put({
+        ...rec, last_client_seq: seq, wire_version: 2,
+        versioned_through: toSeq20(through), versioned_snapshot_version: context.snapshot_version,
+      });
+      return row;
+    });
+  }
+
+  async recordVersionedAcks(lib: string, acks: readonly { client_seq: string; operation_id: string; server_seq: bigint }[]): Promise<void> {
+    await this.editVersionedRows(lib, (rec, out, acc, tx) => {
+      requireMode(rec, 2);
+      let acked = fromSeq20(rec.acked_client_seq);
+      let lastServer = acc.reduce((max, row) => {
+        const seq = fromSeq20(row.server_seq);
+        return seq > max ? seq : max;
+      }, 0n);
+      const bySeq = new Map(out.map((row) => [row.client_seq, row]));
+      const accepted = new Map(acc.map((row) => [row.client_seq, row]));
+      for (const ack of acks) {
+        const clientSeq = fromSeq20(ack.client_seq);
+        const key = toSeq20(clientSeq);
+        const prior = accepted.get(key);
+        if (prior) {
+          if (prior.operation_id !== ack.operation_id || fromSeq20(prior.server_seq) !== ack.server_seq) {
+            throw new StoreError("ack_mismatch", "Conflicting duplicate acknowledgement.");
+          }
+          continue;
+        }
+        const row = bySeq.get(key);
+        if (!row || row.operation_id !== ack.operation_id || nextSeq(acked) !== clientSeq || ack.server_seq <= lastServer) {
+          throw new StoreError("ack_mismatch", "Acknowledgement does not match the next durable operation.");
+        }
+        requireEnvelopeIdentity(row, rec.replica_id);
+        const entry = { ...row, server_seq: toSeq20(ack.server_seq) };
+        tx.objectStore("accepted").add(entry);
+        tx.objectStore("outbox").delete([lib, key]);
+        bySeq.delete(key);
+        accepted.set(key, entry);
+        acked = clientSeq;
+        lastServer = ack.server_seq;
+      }
+      tx.objectStore("replica").put({ ...rec, acked_client_seq: toSeq20(acked) });
+    });
   }
 
   async pendingCount(lib: string): Promise<number> {
@@ -359,6 +619,13 @@ export class ReplicaStore {
     const g = rs.get(lib);
     g.onsuccess = () => {
       const rec = g.result as ReplicaRecord;
+      try {
+        requireMode(rec, 1);
+      } catch (e) {
+        failure = e;
+        tx.abort();
+        return;
+      }
       let acked = rec.acked_client_seq;
       let pending = acks.length;
       if (pending === 0) return;
@@ -390,33 +657,59 @@ export class ReplicaStore {
   /** Drop accepted rows the displayed snapshot already contains. */
   async compact(lib: string, throughServerSeq: bigint): Promise<number> {
     const through = toSeq20(throughServerSeq);
-    const tx = this.db.transaction("accepted", "readwrite");
+    const tx = this.db.transaction(["replica", "accepted"], "readwrite");
     const s = tx.objectStore("accepted");
     let n = 0;
-    const cur = s.openCursor(range(lib));
-    cur.onsuccess = () => {
-      const c = cur.result;
-      if (!c) return;
-      if ((c.value as AcceptedOp).server_seq <= through) {
-        c.delete();
-        n++;
+    let failure: unknown;
+    const g = tx.objectStore("replica").get(lib);
+    g.onsuccess = () => {
+      try {
+        requireMode(g.result as ReplicaRecord | undefined, 1);
+      } catch (e) {
+        failure = e;
+        tx.abort();
+        return;
       }
-      c.continue();
+      const cur = s.openCursor(range(lib));
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) return;
+        if ((c.value as AcceptedOp).server_seq <= through) {
+          c.delete();
+          n++;
+        }
+        c.continue();
+      };
     };
-    await done(tx);
+    try {
+      await done(tx);
+    } catch (e) {
+      throw failure ?? e;
+    }
     return n;
   }
 
   /** Fail closed. The outbox is preserved untouched. */
-  async setConflict(lib: string, conflict: ConflictInfo | null): Promise<void> {
+  async setConflict(lib: string, conflict: ConflictInfo | null, version: 1 | 2 = 1): Promise<void> {
     const tx = this.db.transaction("replica", "readwrite");
     const s = tx.objectStore("replica");
     const g = s.get(lib);
+    let failure: unknown;
     g.onsuccess = () => {
       const rec = g.result as ReplicaRecord | undefined;
-      if (rec) s.put({ ...rec, conflict });
+      try {
+        requireMode(rec, version);
+        if (rec) s.put({ ...rec, conflict });
+      } catch (e) {
+        failure = e;
+        tx.abort();
+      }
     };
-    await done(tx);
+    try {
+      await done(tx);
+    } catch (e) {
+      throw failure ?? e;
+    }
   }
 
   /**
@@ -425,11 +718,13 @@ export class ReplicaStore {
    */
   async overlay(lib: string, throughServerSeq: bigint): Promise<PendingOp[]> {
     const through = toSeq20(throughServerSeq);
-    const tx = this.db.transaction(["accepted", "outbox"], "readonly");
-    const [acc, out] = await Promise.all([
+    const tx = this.db.transaction(["replica", "accepted", "outbox"], "readonly");
+    const [rec, acc, out] = await Promise.all([
+      req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
       req(tx.objectStore("accepted").getAll(range(lib))) as Promise<AcceptedOp[]>,
       req(tx.objectStore("outbox").getAll(range(lib))) as Promise<PendingOp[]>,
     ]);
+    requireMode(rec, 1);
     return [...acc.filter((a) => a.server_seq > through), ...out].sort((a, b) => (a.client_seq < b.client_seq ? -1 : a.client_seq > b.client_seq ? 1 : 0));
   }
 }
