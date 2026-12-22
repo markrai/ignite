@@ -238,8 +238,7 @@ impl State {
                 accepted_server_seq: None,
             }))
             .collect();
-        project_pending(confirmed, through, self.epoch.replica_id, &rows)
-            .map_err(|e| e.to_string())
+        project_pending(confirmed, through, self.epoch.replica_id, &rows).map_err(|e| e.to_string())
     }
 }
 
@@ -306,7 +305,9 @@ impl VersionedJournal {
             let mut line = Vec::new();
             loop {
                 line.clear();
-                let n = reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+                let n = reader
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| e.to_string())?;
                 if n == 0 {
                     break false;
                 }
@@ -373,8 +374,8 @@ impl VersionedJournal {
         operation: SyncOperationV2,
     ) -> Result<Vec<u8>, String> {
         let projected = self.project(confirmed, through)?;
-        let version = AuthoringVersion::select(confirmed, head, false, true)
-            .map_err(|e| e.to_string())?;
+        let version =
+            AuthoringVersion::select(confirmed, head, false, true).map_err(|e| e.to_string())?;
         let bytes = version
             .encode(
                 EnvelopeIdentity {
@@ -410,7 +411,11 @@ impl VersionedJournal {
         }
         let mut bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        if let Err(e) = self.file.write_all(&bytes).and_then(|_| self.file.sync_data()) {
+        if let Err(e) = self
+            .file
+            .write_all(&bytes)
+            .and_then(|_| self.file.sync_data())
+        {
             self.poisoned = true;
             return Err(e.to_string());
         }
@@ -446,5 +451,264 @@ impl VersionedJournal {
         record.operation_id = Some(operation_id);
         record.server_seq = Some(server_seq);
         self.append(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use sync_engine::testkit::{fd, genesis, library, replica, Author};
+    use sync_engine::{LibraryState, Outcome};
+    use sync_protocol::{snapshot_sha256, SyncOperationV1};
+
+    use super::*;
+
+    struct Fixture {
+        dir: PathBuf,
+        epoch: SyncStateV1,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = super::super::tests::tmp("versioned-outbox");
+            fs::create_dir_all(&dir).unwrap();
+            let epoch = SyncStateV1 {
+                v: VERSIONED_EPOCH,
+                library_id: library(),
+                replica_id: replica(1),
+                genesis_sha256: snapshot_sha256(&genesis()).unwrap(),
+                genesis_uploaded: true,
+                acked_client_seq: 0,
+                next_client_seq: 1,
+                server_base_url: None,
+                server_cursor: 0,
+                server_id: None,
+            };
+            super::super::write_json(&dir, STATE_FILE, &epoch).unwrap();
+            Self { dir, epoch }
+        }
+
+        fn initialize(&self) -> VersionedJournal {
+            VersionedJournal::initialize(&self.dir).unwrap()
+        }
+
+        fn reopen(&self) -> VersionedJournal {
+            VersionedJournal::open(&self.dir).unwrap()
+        }
+
+        fn journal_bytes(&self) -> Vec<u8> {
+            fs::read(self.dir.join(OUTBOX_FILE)).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn operation(author: &mut Author, id: u64, parent: Option<u64>) -> SyncEnvelopeV2 {
+        let old = author.env(SyncOperationV1::CreateFolder {
+            folder_id: fd(id),
+            title: format!("Folder {id}"),
+        });
+        let mut env = SyncEnvelopeV2::from_v1(old).unwrap();
+        env.operation = SyncOperationV2::CreateNestedFolder {
+            folder_id: fd(id),
+            title: format!("Folder {id}"),
+            parent_folder_id: parent.map(fd),
+        };
+        env
+    }
+
+    fn flat() -> ProjectionState {
+        ProjectionState::V1(LibraryState::genesis(genesis()).unwrap())
+    }
+
+    fn head() -> AuthoringHead {
+        AuthoringHead {
+            protocol_version: 2,
+            snapshot_version: 1,
+            nested_folders_active: false,
+            accept_nested_folders: true,
+        }
+    }
+
+    #[test]
+    fn refuses_legacy_epoch_and_never_overwrites_existing_journal() {
+        let f = Fixture::new();
+        let mut legacy = f.epoch.clone();
+        legacy.v = 2;
+        super::super::write_json(&f.dir, STATE_FILE, &legacy).unwrap();
+        assert!(VersionedJournal::initialize(&f.dir).is_err());
+        assert!(!f.dir.join(OUTBOX_FILE).exists());
+        super::super::write_json(&f.dir, STATE_FILE, &f.epoch).unwrap();
+        fs::write(f.dir.join(OUTBOX_FILE), b"original journal").unwrap();
+        assert!(VersionedJournal::initialize(&f.dir).is_err());
+        assert_eq!(f.journal_bytes(), b"original journal");
+    }
+
+    #[test]
+    fn durable_ack_replays_original_bytes_and_refuses_conflicting_duplicate() {
+        let f = Fixture::new();
+        let mut author = Author::new(replica(1));
+        let first = operation(&mut author, 1, None);
+        let second = operation(&mut author, 2, Some(1));
+        let a = first.to_canonical_bytes().unwrap();
+        let b = second.to_canonical_bytes().unwrap();
+        {
+            let mut journal = f.initialize();
+            journal.append_operation(&a, false).unwrap();
+            journal.append_operation(&b, false).unwrap();
+            journal.acknowledge(1, first.operation_id, 5).unwrap();
+            assert_eq!(journal.acked_client_seq(), 1);
+        }
+        let mut journal = f.reopen();
+        assert_eq!(journal.next_client_seq(), Some(3));
+        assert_eq!(journal.accepted()[0].op.bytes, a);
+        assert_eq!(journal.pending()[0].bytes, b);
+        let before = f.journal_bytes();
+        journal.acknowledge(1, first.operation_id, 5).unwrap();
+        assert!(journal.acknowledge(1, first.operation_id, 6).is_err());
+        assert!(journal.acknowledge(2, first.operation_id, 6).is_err());
+        assert_eq!(f.journal_bytes(), before);
+        journal.acknowledge(2, second.operation_id, 7).unwrap();
+        assert_eq!(journal.acked_client_seq(), 2);
+        assert!(journal.pending().is_empty());
+    }
+
+    #[test]
+    fn unresolved_prepare_survives_restart_and_abort_reuses_sequence() {
+        let f = Fixture::new();
+        let mut author = Author::new(replica(1));
+        let first = operation(&mut author, 1, None);
+        let bytes = first.to_canonical_bytes().unwrap();
+        {
+            let mut journal = f.initialize();
+            journal.append_operation(&bytes, true).unwrap();
+        }
+        let mut journal = f.reopen();
+        assert!(journal.pending().is_empty());
+        assert_eq!(journal.unresolved_prep().unwrap().bytes, bytes);
+        assert!(journal.project(&flat(), 0).is_err());
+        assert!(journal.append_operation(&bytes, false).is_err());
+        journal.resolve_prep(false).unwrap();
+        assert_eq!(journal.next_client_seq(), Some(1));
+        journal.append_operation(&bytes, true).unwrap();
+        journal.resolve_prep(true).unwrap();
+        drop(journal);
+        let journal = f.reopen();
+        assert!(journal.unresolved_prep().is_none());
+        assert_eq!(journal.pending()[0].bytes, bytes);
+        assert_eq!(journal.next_client_seq(), Some(2));
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_but_complete_corruption_is_preserved() {
+        let f = Fixture::new();
+        let mut author = Author::new(replica(1));
+        let bytes = operation(&mut author, 1, None)
+            .to_canonical_bytes()
+            .unwrap();
+        {
+            let mut journal = f.initialize();
+            journal.append_operation(&bytes, true).unwrap();
+        }
+        let intact = f.journal_bytes();
+        let path = f.dir.join(OUTBOX_FILE);
+        let mut torn = intact.clone();
+        torn.extend_from_slice(b"{\"v\":2");
+        fs::write(&path, torn).unwrap();
+        let journal = f.reopen();
+        assert_eq!(journal.unresolved_prep().unwrap().bytes, bytes);
+        assert_eq!(f.journal_bytes(), intact);
+        drop(journal);
+        let mut corrupt = intact;
+        corrupt.extend_from_slice(b"not json\n");
+        fs::write(&path, &corrupt).unwrap();
+        assert!(VersionedJournal::open(&f.dir).is_err());
+        assert_eq!(f.journal_bytes(), corrupt);
+    }
+
+    #[test]
+    fn refuses_noncanonical_foreign_and_gapped_operations_without_writing() {
+        let f = Fixture::new();
+        let mut journal = f.initialize();
+        let mut author = Author::new(replica(1));
+        let first = operation(&mut author, 1, None);
+        let mut foreign = first.clone();
+        foreign.replica_id = replica(2);
+        assert!(journal
+            .append_operation(&foreign.to_canonical_bytes().unwrap(), false)
+            .is_err());
+        let mut gap = first.clone();
+        gap.client_seq = 2;
+        assert!(journal
+            .append_operation(&gap.to_canonical_bytes().unwrap(), false)
+            .is_err());
+        let mut noncanonical = first.to_canonical_bytes().unwrap();
+        noncanonical.push(b' ');
+        assert!(journal.append_operation(&noncanonical, false).is_err());
+        assert!(f.journal_bytes().is_empty());
+        assert_eq!(journal.next_client_seq(), Some(1));
+    }
+
+    #[test]
+    fn projection_checks_hierarchy_gate_and_preserves_accepted_version() {
+        let f = Fixture::new();
+        let mut journal = f.initialize();
+        let mut author = Author::new(replica(1));
+        let parent = operation(&mut author, 1, None);
+        let child = operation(&mut author, 2, Some(1));
+        let mut denied = head();
+        denied.accept_nested_folders = false;
+        assert!(journal
+            .prepare_operation(
+                &flat(),
+                0,
+                denied,
+                parent.operation_id,
+                parent.operation.clone(),
+            )
+            .is_err());
+        let a = journal
+            .prepare_operation(&flat(), 0, head(), parent.operation_id, parent.operation)
+            .unwrap();
+        journal.append_operation(&a, false).unwrap();
+        let b = journal
+            .prepare_operation(&flat(), 0, head(), child.operation_id, child.operation)
+            .unwrap();
+        journal.append_operation(&b, false).unwrap();
+        journal.acknowledge(1, parent.operation_id, 1).unwrap();
+        let projected = journal.project(&flat(), 0).unwrap();
+        assert_eq!(
+            projected.outcomes,
+            vec![Some(Outcome::Applied), Some(Outcome::Applied)]
+        );
+        let ProjectionState::V2(state) = projected.state else {
+            panic!("expected V2");
+        };
+        assert_eq!(
+            state.snapshot().unwrap().folders[1].parent_folder_id,
+            Some(fd(1))
+        );
+        assert!(journal.project(&flat(), 1).is_err());
+    }
+
+    #[test]
+    fn lock_excludes_a_second_writer_and_legacy_parser_refuses_v2_records() {
+        let f = Fixture::new();
+        let mut journal = f.initialize();
+        assert!(VersionedJournal::open(&f.dir).is_err());
+        let mut author = Author::new(replica(1));
+        let bytes = operation(&mut author, 1, None)
+            .to_canonical_bytes()
+            .unwrap();
+        journal.append_operation(&bytes, false).unwrap();
+        assert!(super::super::parse_journal(&f.journal_bytes()).is_err());
+        drop(journal);
+        assert_eq!(f.reopen().pending()[0].bytes, bytes);
     }
 }
