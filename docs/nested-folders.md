@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2b.2c.2b.1 durable browser outbox boundary. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.2c.2b.2 Kindle versioned journal boundary. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -197,6 +197,32 @@ are deliberately retained until checkpoint persistence and compaction can be mad
 The default production app continues to use V1 and does not call the versioned entry
 points. Do not enable the server gate.
 
+### NF.2b.2c.2b.2 Kindle versioned journal
+
+The versioned Kindle journal is a separate, explicit entry point over the existing outbox
+filename and sync lock. It requires an already migrated epoch marker (sync-state version 3),
+an uploaded genesis and a drained baseline sequence. The V1 runtime refuses version 3.
+This checkpoint does not write the epoch marker or migrate existing files; initialization
+uses create-new and cannot overwrite a V1 journal. Migration must prove the legacy outbox,
+accepted bridge and local materialization are consistent before archiving them and publishing
+the new epoch. The version-3 state is an immutable baseline for this journal format.
+
+Version-2 journal records retain the exact canonical envelope text, with explicit
+operation, prepare, commit, abort and ACK transitions. A durable ACK moves an operation
+from pending to accepted by appending one record, rather than rewriting separate files.
+Sequence gaps, foreign identities, noncanonical bytes and conflicting ACKs are refused.
+A restart replays complete records and truncates only an incomplete final line after
+validating the prefix. Unresolved prepares require explicit local reconciliation; no
+automatic commit or abort is inferred. Failed writes poison the open handle until reopen.
+The journal retains accepted rows until safe checkpoint compaction is implemented.
+
+Shared authoring and pending projection are available for the versioned journal.
+The caller supplies a verified confirmed state and fresh negotiated capabilities, and must
+verify actual local materialization before resolving a prepare. The existing V1 notebook
+runtime remains unchanged. No production caller initializes a V2 journal, and no
+activation is enabled. Negotiated live upload, confirmed-log replay, checkpoint migration,
+materialization and web push coordination remain to be integrated.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -217,7 +243,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.1: shared replica authoring and pending projection contract (this checkpoint).
 - NF.2b.2c.2a: browser protocol and WASM integration boundary (this checkpoint).
 - NF.2b.2c.2b.1: durable browser outbox and downgrade barrier (this checkpoint).
-- NF.2b.2c.2b.2: Kindle journal and verified client checkpoint/push integration, including restart.
+- NF.2b.2c.2b.2: Kindle versioned journal and restart contract (this checkpoint).
+- NF.2b.2c.2b.3: verified client checkpoint and negotiated push integration (depends on NF.2c storage).
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
