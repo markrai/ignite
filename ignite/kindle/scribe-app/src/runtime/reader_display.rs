@@ -1,5 +1,7 @@
 use super::*;
 use crate::display_events::{ReaderDisplaySource, ReaderObservation};
+use crate::orientation_reconcile::{self, Outcome, Reconciler, Trigger};
+use crate::orientation_watch::{Repaint, Watcher};
 use crate::reader_engine::app::display::{self, Notice, Presentation, ReaderScreen, Viewport};
 use crate::reader_engine::app::gesture::{Gesture, Tracker};
 use crate::reader_engine::app::library::{
@@ -104,10 +106,14 @@ impl Launch {
 pub(super) struct Devices<'a> {
     pub ctrl: &'a mut KindleCtrl,
     pub input: &'a mut InputPump,
-    pub touch: Option<&'a (TouchPump, TouchMapping)>,
+    pub touch: Option<&'a mut (TouchPump, TouchMapping)>,
     pub display: &'a mut DisplayEventReceiver,
     pub authority_source: ReaderDisplaySource,
-    pub calibration: &'a DeviceCalibration,
+    pub calibration: &'a mut DeviceCalibration,
+    pub orient: &'a mut Reconciler,
+    pub orientation_watch: Option<&'a Watcher>,
+    pub orientation_repaint: &'a mut Repaint,
+    pub orientation_dirty: bool,
     pub stop: &'a AtomicBool,
     /// FT.4D.2a/b: the application-scoped casting service (it outlives each book). Remote keys
     /// enter the same reader targets as local taps; presented pages go to the TV; the controls
@@ -122,8 +128,91 @@ impl Devices<'_> {
     }
 
     fn retains_authority(&self, expected: ReaderObservation) -> bool {
-        expected.retains_authority(self.observation(), self.stop.load(Ordering::SeqCst))
+        !self.orient.presents_blocked()
+            && expected.retains_authority(self.observation(), self.stop.load(Ordering::SeqCst))
     }
+
+    fn check_orientation(&mut self, trigger: Trigger) -> Result<bool, String> {
+        let outcome = read_orientation(
+            self.orient,
+            self.ctrl,
+            self.calibration,
+            self.touch.as_deref_mut(),
+            trigger,
+        )?;
+        let changed = !matches!(outcome, Outcome::Current | Outcome::HoldContinues);
+        if changed {
+            self.orientation_dirty = true;
+            self.orientation_repaint.clear();
+        }
+        Ok(changed)
+    }
+
+    fn poll_orientation(&mut self, awake: bool, repaint_eligible: bool) -> Result<(), String> {
+        let now = Instant::now();
+        let latest = self.orientation_watch.and_then(Watcher::take_latest);
+        if latest.is_some() {
+            self.orient.on_sensor(now);
+        }
+        self.orientation_repaint.observe(now, awake, latest);
+        if self.orient.check_due(now) {
+            let trigger = if self.orient.holding() {
+                Trigger::Hold
+            } else {
+                Trigger::Sensor
+            };
+            self.check_orientation(trigger)?;
+        }
+        if !self.orient.presents_blocked()
+            && self.orientation_repaint.take_due(now, awake && repaint_eligible)
+        {
+            self.check_orientation(Trigger::Present)?;
+            self.orientation_dirty = true;
+        }
+        Ok(())
+    }
+}
+
+fn read_orientation(
+    orient: &mut Reconciler,
+    ctrl: &mut KindleCtrl,
+    calibration: &mut DeviceCalibration,
+    touch: Option<&mut (TouchPump, TouchMapping)>,
+    trigger: Trigger,
+) -> Result<Outcome, String> {
+    let transport = ctrl.transport();
+    let outcome = orient.check(
+        Instant::now(),
+        || transport.fb_query_var(),
+        || transport.fb_query_fix(),
+    );
+    match &outcome {
+        Outcome::Changed { to, .. } | Outcome::HoldReleased { rotate: to, .. } => {
+            orientation_reconcile::apply_rotation(*to, calibration, touch.map(|(_, m)| m))?;
+        }
+        Outcome::Unsafe { .. } | Outcome::HoldExpired { .. } => {
+            ctrl.transport_mut().fence_framebuffer("reader orientation");
+        }
+        _ => {}
+    }
+    if outcome != Outcome::Current {
+        println!("reader_orientation trigger={trigger:?} outcome={outcome:?}");
+    }
+    Ok(outcome)
+}
+
+pub(super) fn validate_handoff(
+    orient: &mut Reconciler,
+    ctrl: &mut KindleCtrl,
+    calibration: &mut DeviceCalibration,
+    touch: Option<&mut (TouchPump, TouchMapping)>,
+) -> Result<(), String> {
+    read_orientation(orient, ctrl, calibration, touch, Trigger::ReaderReturn)?;
+    if orient.presents_blocked() {
+        ctrl.transport_mut().fence_framebuffer("reader handoff orientation");
+        return Err("reader handoff framebuffer not safe to present".into());
+    }
+    Ok(())
 }
 
 struct ReaderTouch {
@@ -133,6 +222,7 @@ struct ReaderTouch {
     last_pen: Instant,
     proximity: Option<bool>,
     ended: bool,
+    contact_down: bool,
 }
 
 impl ReaderTouch {
@@ -145,6 +235,7 @@ impl ReaderTouch {
             last_pen: now,
             proximity: None,
             ended: false,
+            contact_down: false,
         };
         result.reset(touch);
         result
@@ -152,8 +243,9 @@ impl ReaderTouch {
 
     fn reset(&mut self, touch: Option<&(TouchPump, TouchMapping)>) {
         self.barrier = Instant::now();
-        self.tracker
-            .reset(touch.and_then(|(pump, _)| pump.contacts_clear()) == Some(true));
+        let clear = touch.and_then(|(pump, _)| pump.contacts_clear()) == Some(true);
+        self.contact_down = !clear;
+        self.tracker.reset(clear);
     }
 
     fn note_pen(&mut self) {
@@ -175,39 +267,58 @@ impl ReaderTouch {
 
     fn poll(
         &mut self,
-        touch: Option<&(TouchPump, TouchMapping)>,
-        input: &InputPump,
+        devices: &mut Devices<'_>,
         visible: bool,
-    ) -> Option<Gesture> {
-        let (pump, mapping) = touch?;
-        if self.ended {
-            return None;
+    ) -> Result<Option<Gesture>, String> {
+        if self.ended || devices.touch.is_none() {
+            return Ok(None);
         }
-        let proximity = input.tool_in_proximity();
+        let proximity = devices.input.tool_in_proximity();
         if proximity != self.proximity {
             self.proximity = proximity;
             self.note_pen();
         }
-        let blocked = !visible || !self.pen_quiet(input);
+        let blocked = !visible || !self.pen_quiet(devices.input);
         if blocked {
             self.tracker.poison_active();
         }
         for _ in 0..64 {
-            let Some((at, item)) = pump.try_next() else {
+            let Some((at, item)) = devices.touch.as_deref().and_then(|(pump, _)| pump.try_next())
+            else {
                 break;
             };
             match item {
                 TouchPoll::Frame(frame) => {
-                    let stale = at <= self.barrier || at.elapsed() > Duration::from_millis(250);
+                    let edge =
+                        orientation_reconcile::finger_edge(self.contact_down, &frame.contacts);
+                    self.contact_down = !frame.contacts.is_empty();
+                    if at <= self.barrier {
+                        continue;
+                    }
+                    if edge {
+                        let trigger = if self.contact_down {
+                            Trigger::FingerDown
+                        } else {
+                            Trigger::FingerUp
+                        };
+                        if devices.check_orientation(trigger)? {
+                            return Ok(None);
+                        }
+                    }
+                    let stale = at.elapsed() > Duration::from_millis(250);
                     let ms = at.saturating_duration_since(self.clock).as_millis() as u64;
                     let blocked = blocked
                         || stale
                         || at.saturating_duration_since(self.last_pen)
                             < Duration::from_millis(crate::touch::STYLUS_QUIET_MS)
-                        || input.tool_in_proximity() != Some(false)
-                        || input.backlog() != 0;
+                        || devices.input.tool_in_proximity() != Some(false)
+                        || devices.input.backlog() != 0
+                        || devices.orient.presents_blocked();
+                    let Some((_, mapping)) = devices.touch.as_deref() else {
+                        break;
+                    };
                     if let Some(gesture) = self.tracker.frame(&frame, mapping, ms, blocked) {
-                        return Some(gesture);
+                        return Ok(Some(gesture));
                     }
                 }
                 TouchPoll::Gap => self.tracker.reset(false),
@@ -219,7 +330,7 @@ impl ReaderTouch {
                 TouchPoll::WouldBlock => {}
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -753,7 +864,7 @@ pub(super) fn run(
         // Before the book opens this only sets how its first page will be framed.
         screen.reframe(view, preferences.frame());
     }
-    let mut finger = ReaderTouch::new(geo.xres, devices.touch);
+    let mut finger = ReaderTouch::new(geo.xres, devices.touch.as_deref());
     let start = Instant::now();
     let mut down: Option<Target> = None;
     let mut visible = false;
@@ -772,24 +883,36 @@ pub(super) fn run(
             .set_cast(service.enabled().then(|| service.is_active()));
     }
 
+    devices.check_orientation(Trigger::ReaderEntry)?;
     while !screen.is_closed() {
         let mut active = false;
         let current = devices.observation();
         if current.generation != observed.generation {
+            devices.check_orientation(Trigger::Present)?;
+        }
+        let repaint_eligible = down.is_none()
+            && !imm.ui.is_open()
+            && finger.idle_for_repaint(devices.touch.as_deref());
+        devices.poll_orientation(current.permits_presentation(), repaint_eligible)?;
+        if current.generation != observed.generation || devices.orientation_dirty {
+            devices.orientation_dirty = false;
             screen.suspend();
             imm.ui.reset();
             imm.forget();
             imm.refresh.force_full = true;
-            finger.reset(devices.touch);
+            finger.reset(devices.touch.as_deref());
             visible = false;
             input_ready = false;
             down = None;
             active = true;
-            if current.permits_presentation() {
+            if current.permits_presentation() && !devices.orient.presents_blocked() {
                 screen.resume();
             }
         }
         observed = current;
+        if devices.orient.fenced() {
+            failure = Some("reader orientation framebuffer fenced".into());
+        }
         if !observed.watcher_alive {
             failure = Some("reader display watcher stopped".to_owned());
         }
@@ -802,12 +925,27 @@ pub(super) fn run(
         }
 
         let mut follow = Follow::None;
-        match devices.input.poll_event() {
+        let polled = if devices.orient.presents_blocked() || failure.is_some() {
+            Ok(SourcePoll::WouldBlock)
+        } else {
+            devices.input.poll_event()
+        };
+        match polled {
             Ok(SourcePoll::Event(event)) => {
+                if matches!(event.kind, StylusEventKind::Down | StylusEventKind::Up) {
+                    let trigger = if event.kind == StylusEventKind::Down {
+                        Trigger::PenDown
+                    } else {
+                        Trigger::PenUp
+                    };
+                    if devices.check_orientation(trigger)? {
+                        continue;
+                    }
+                }
                 active = true;
                 finger.note_pen();
                 let point = UiPoint::from_page(device_to_page(
-                    devices.calibration,
+                    &*devices.calibration,
                     event.device.x,
                     event.device.y,
                 ));
@@ -861,7 +999,15 @@ pub(super) fn run(
         }
 
         let touch_allowed = visible && failure.is_none() && devices.retains_authority(observed);
-        if let Some(gesture) = finger.poll(devices.touch, devices.input, touch_allowed) {
+        let gesture = if devices.orient.presents_blocked() || failure.is_some() {
+            None
+        } else {
+            finger.poll(&mut devices, touch_allowed)?
+        };
+        if devices.orientation_dirty {
+            continue;
+        }
+        if let Some(gesture) = gesture {
             active = true;
             if devices.retains_authority(observed) && finger.pen_quiet(devices.input) {
                 let hit = status(&screen, &imm.title, imm.fixed)
@@ -888,9 +1034,17 @@ pub(super) fn run(
                 let controller = service.controller_mut();
                 controller.set_display_owned(touch_allowed);
                 controller.update(cast_surface(&screen, &imm));
-                remote_target(service)
+                let target = remote_target(service);
+                if touch_allowed {
+                    target
+                } else {
+                    None
+                }
             });
             if let Some(target) = remote {
+                if devices.check_orientation(Trigger::Present)? {
+                    continue;
+                }
                 active = true;
                 follow = activate(
                     target,
@@ -936,8 +1090,13 @@ pub(super) fn run(
         let notice = screen
             .tick_with(start.elapsed(), |pixels, info| {
                 let before = devices.observation();
-                if !observed.retains_authority(before, devices.stop.load(Ordering::SeqCst)) {
+                if !devices.retains_authority(observed) {
                     return Presentation::Interrupted;
+                }
+                match devices.check_orientation(Trigger::Present) {
+                    Ok(false) => {}
+                    Ok(true) => return Presentation::Interrupted,
+                    Err(error) => return Presentation::Failed(error),
                 }
                 let view = info.view;
                 let transport = devices.ctrl.transport_mut();
@@ -996,7 +1155,7 @@ pub(super) fn run(
                     transport.refresh_partial_screen()
                 };
                 let refresh_elapsed = refresh_start.elapsed();
-                finger.reset(devices.touch);
+                finger.reset(devices.touch.as_deref());
                 if !devices.retains_authority(before) {
                     visible = false;
                     input_ready = false;
@@ -1074,7 +1233,7 @@ pub(super) fn run(
             last_activity.elapsed(),
             devices.input.backlog() == 0
                 && devices.input.tool_in_proximity() != Some(true)
-                && finger.idle_for_repaint(devices.touch),
+                && finger.idle_for_repaint(devices.touch.as_deref()),
         ));
     }
     #[cfg(feature = "experimental_roku_cast")]
@@ -1410,7 +1569,6 @@ pub(super) fn run_library(
     paths: &ReaderPaths,
     devices: Devices<'_>,
 ) -> Result<Option<ReaderObservation>, String> {
-    #[cfg(feature = "experimental_roku_cast")]
     let mut devices = devices;
     if devices.ctrl.is_armed() || !devices.ctrl.is_idle() {
         return Err("book library requires idle disarmed ownership".into());
@@ -1420,7 +1578,7 @@ pub(super) fn run_library(
     }
     let geo = devices.ctrl.transport().geometry();
     let mut list = BookList::new(paths);
-    let mut finger = ReaderTouch::new(geo.xres, devices.touch);
+    let mut finger = ReaderTouch::new(geo.xres, devices.touch.as_deref());
     let mut previews = PreviewWorker::start(paths.clone()).ok();
     let mut preview_dirty = false;
     let mut last_paint = Instant::now();
@@ -1439,6 +1597,7 @@ pub(super) fn run_library(
             .controller_mut()
             .enter(crate::cast::remote::Surface::Library);
     }
+    devices.check_orientation(Trigger::ReaderEntry)?;
     loop {
         if devices.stop.load(Ordering::SeqCst) {
             return Ok(None);
@@ -1446,6 +1605,26 @@ pub(super) fn run_library(
         let current = devices.observation();
         if !current.watcher_alive {
             return Err("book library display watcher stopped".into());
+        }
+        let repaint_eligible = down.is_none()
+            && pending.is_none()
+            && finger.idle_for_repaint(devices.touch.as_deref());
+        devices.poll_orientation(current.permits_presentation(), repaint_eligible)?;
+        if devices.orientation_dirty {
+            devices.orientation_dirty = false;
+            pending = None;
+            painted = None;
+            ready = false;
+            down = None;
+            redraw = Redraw::Full;
+            finger.reset(devices.touch.as_deref());
+        }
+        if devices.orient.fenced() {
+            return Err("book library orientation framebuffer fenced".into());
+        }
+        if devices.orient.holding() {
+            thread::sleep(IDLE_POLL);
+            continue;
         }
         #[cfg(feature = "experimental_roku_cast")]
         if let Some(service) = devices.cast.as_deref_mut() {
@@ -1472,6 +1651,9 @@ pub(super) fn run_library(
         if let Some(action) = pending.filter(|_| preview_idle) {
             pending = None;
             if painted == Some(current) && devices.retains_authority(current) {
+                if devices.check_orientation(Trigger::Present)? {
+                    continue;
+                }
                 match action {
                     LibraryAction::Notebooks => return Ok(painted),
                     LibraryAction::Open(index) => {
@@ -1496,10 +1678,14 @@ pub(super) fn run_library(
                             Devices {
                                 ctrl: &mut *devices.ctrl,
                                 input: &mut *devices.input,
-                                touch: devices.touch,
+                                touch: devices.touch.as_deref_mut(),
                                 display: &mut *devices.display,
                                 authority_source: devices.authority_source,
-                                calibration: devices.calibration,
+                                calibration: &mut *devices.calibration,
+                                orient: &mut *devices.orient,
+                                orientation_watch: devices.orientation_watch,
+                                orientation_repaint: &mut *devices.orientation_repaint,
+                                orientation_dirty: false,
                                 stop: devices.stop,
                                 #[cfg(feature = "experimental_roku_cast")]
                                 cast: devices.cast.as_deref_mut(),
@@ -1517,6 +1703,7 @@ pub(super) fn run_library(
                         painted = None;
                         ready = false;
                         down = None;
+                        finger.reset(devices.touch.as_deref());
                         continue;
                     }
                     _ => unreachable!(),
@@ -1528,7 +1715,7 @@ pub(super) fn run_library(
             && down.is_none()
             && devices.input.backlog() == 0
             && devices.input.tool_in_proximity() == Some(false)
-            && finger.idle_for_repaint(devices.touch)
+            && finger.idle_for_repaint(devices.touch.as_deref())
             && last_paint.elapsed() >= Duration::from_millis(750);
         if refresh_previews && redraw == Redraw::None {
             redraw = Redraw::Partial;
@@ -1540,6 +1727,9 @@ pub(super) fn run_library(
             down = None;
             painted = None;
             if devices.retains_authority(current) {
+                if devices.check_orientation(Trigger::Present)? {
+                    continue;
+                }
                 let transport = devices.ctrl.transport_mut();
                 list.paint(transport.fb.as_slice_mut(), &geo)?;
                 if current.retains_authority(
@@ -1553,7 +1743,7 @@ pub(super) fn run_library(
                     } else {
                         transport.refresh_partial_screen()?
                     };
-                    finger.reset(devices.touch);
+                    finger.reset(devices.touch.as_deref());
                     if devices.retains_authority(current) {
                         if collision != 0 {
                             return Err("book library refresh collision".into());
@@ -1568,9 +1758,19 @@ pub(super) fn run_library(
         let mut selected = None;
         match devices.input.poll_event() {
             Ok(SourcePoll::Event(event)) => {
+                if matches!(event.kind, StylusEventKind::Down | StylusEventKind::Up) {
+                    let trigger = if event.kind == StylusEventKind::Down {
+                        Trigger::PenDown
+                    } else {
+                        Trigger::PenUp
+                    };
+                    if devices.check_orientation(trigger)? {
+                        continue;
+                    }
+                }
                 finger.note_pen();
                 let point = UiPoint::from_page(device_to_page(
-                    devices.calibration,
+                    &*devices.calibration,
                     event.device.x,
                     event.device.y,
                 ));
@@ -1609,7 +1809,10 @@ pub(super) fn run_library(
         }
         let touch_allowed =
             painted == Some(current) && pending.is_none() && devices.retains_authority(current);
-        let gesture = finger.poll(devices.touch, devices.input, touch_allowed);
+        let gesture = finger.poll(&mut devices, touch_allowed)?;
+        if devices.orientation_dirty {
+            continue;
+        }
         if selected.is_none() && finger.pen_quiet(devices.input) {
             selected = gesture.and_then(|gesture| list.gesture(&geo, gesture));
         }
@@ -1624,7 +1827,7 @@ pub(super) fn run_library(
                     if redraw != Redraw::None {
                         preview_dirty = false;
                     }
-                    finger.reset(devices.touch);
+                    finger.reset(devices.touch.as_deref());
                 }
                 None => {}
             }
@@ -1652,7 +1855,7 @@ pub(super) fn run_library(
             last_activity.elapsed(),
             devices.input.backlog() == 0
                 && devices.input.tool_in_proximity() != Some(true)
-                && finger.idle_for_repaint(devices.touch),
+                && finger.idle_for_repaint(devices.touch.as_deref()),
         ));
     }
 }

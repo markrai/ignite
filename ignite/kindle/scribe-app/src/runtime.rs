@@ -4955,6 +4955,8 @@ pub fn run_page_session(
     let mut inbound_apply_count = 0u64;
     let mut inbound_apply_max_us = 0u64;
     let mut initial_iteration_gate = crate::launch_health::InitialIterationGate::default();
+    let orientation_watch = crate::orientation_watch::Watcher::start();
+    let mut orientation_repaint = crate::orientation_watch::Repaint::default();
     #[cfg(feature = "reader")]
     if let Some(launch) = cfg.reader_launch {
         let result = reader_display::run(
@@ -4962,10 +4964,14 @@ pub fn run_page_session(
             reader_display::Devices {
                 ctrl: &mut ctrl,
                 input: &mut src,
-                touch: touch.as_ref(),
+                touch: touch.as_mut(),
                 display: &mut display_rx,
                 authority_source: reader_authority_source,
-                calibration: &cal,
+                calibration: &mut cal,
+                orient: &mut orient,
+                orientation_watch: orientation_watch.as_ref(),
+                orientation_repaint: &mut orientation_repaint,
+                orientation_dirty: false,
                 stop: &stop,
                 #[cfg(feature = "experimental_roku_cast")]
                 cast: Some(&mut cast_service),
@@ -4984,6 +4990,12 @@ pub fn run_page_session(
             ) {
                 return Err("reader handoff lost display ownership".into());
             }
+            reader_display::validate_handoff(
+                &mut orient,
+                &mut ctrl,
+                &mut cal,
+                touch.as_mut(),
+            )?;
             ctrl.transport_mut().render_home(
                 &launch_cards,
                 &ui.folders,
@@ -5014,15 +5026,13 @@ pub fn run_page_session(
         });
         match result {
             Ok(true) => println!("reader_display_exit=home"),
-            Ok(false) => return finish_shutdown(&mut ctrl, true).0,
+            Ok(false) => return finish_shutdown(&mut ctrl, !orient.fenced()).0,
             Err(error) => {
                 eprintln!("reader_display_failed detail={error}");
                 return finish_shutdown(&mut ctrl, false).0;
             }
         }
     }
-    let orientation_watch = crate::orientation_watch::Watcher::start();
-    let mut orientation_repaint = crate::orientation_watch::Repaint::default();
     // OR.2 runtime orientation reconciliation (see `orientation_reconcile`).
     let mut display_asleep = false;
     // A supported flip is waiting for the PR #66 settle repaint to re-present (one GC16).
@@ -5325,22 +5335,6 @@ pub fn run_page_session(
             )) {
                 continue;
             }
-            if orientation_redraw {
-                // Input queued until now was read against the old panel content.
-                stale_input.arm(
-                    src.backlog(),
-                    touch.as_ref().map_or(0, |(pump, _)| pump.backlog()),
-                );
-                orientation_redraw = false;
-                orientation_settle_redraw = false;
-                println!(
-                    "orientation_present rotate={} epoch={} stale_stylus={} stale_touch={}",
-                    orient.rotate(),
-                    orient.epoch(),
-                    src.backlog(),
-                    touch.as_ref().map_or(0, |(pump, _)| pump.backlog())
-                );
-            }
             let reason = if router.display_valid() {
                 "requested"
             } else {
@@ -5348,6 +5342,22 @@ pub fn run_page_session(
             };
             match execute_ui_command(UiCommand::Redraw(Redraw::Full), &mut ui_exec!(), &mut ctrl) {
                 Ok(()) => {
+                    if orientation_redraw {
+                        stale_input.arm(
+                            src.backlog(),
+                            touch.as_ref().map_or(0, |(pump, _)| pump.backlog()),
+                        );
+                        orientation_redraw = false;
+                        orientation_settle_redraw = false;
+                        orientation_repaint.clear();
+                        println!(
+                            "orientation_present rotate={} epoch={} stale_stylus={} stale_touch={}",
+                            orient.rotate(),
+                            orient.epoch(),
+                            src.backlog(),
+                            touch.as_ref().map_or(0, |(pump, _)| pump.backlog())
+                        );
+                    }
                     router.display_presented();
                     // Visible chrome gets a fresh 3 s countdown after wake; hidden stays hidden.
                     ui.chrome.display_restored(ms_since_start(Instant::now()));
@@ -5406,16 +5416,19 @@ pub fn run_page_session(
                             continue;
                         }
                         touch_arb.cancel();
-                        orientation_repaint.clear();
                         let result = reader_display::run_library(
                             paths,
                             reader_display::Devices {
                                 ctrl: &mut ctrl,
                                 input: &mut src,
-                                touch: touch.as_ref(),
+                                touch: touch.as_mut(),
                                 display: &mut display_rx,
                                 authority_source: reader_authority_source,
-                                calibration: &cal,
+                                calibration: &mut cal,
+                                orient: &mut orient,
+                                orientation_watch: orientation_watch.as_ref(),
+                                orientation_repaint: &mut orientation_repaint,
+                                orientation_dirty: false,
                                 stop: &stop,
                                 #[cfg(feature = "experimental_roku_cast")]
                                 cast: Some(&mut cast_service),
@@ -5431,6 +5444,12 @@ pub fn run_page_session(
                             ) {
                                 return Err("Books handoff lost display ownership".into());
                             }
+                            reader_display::validate_handoff(
+                                &mut orient,
+                                &mut ctrl,
+                                &mut cal,
+                                touch.as_mut(),
+                            )?;
                             present_ui(&mut ui_exec!(), &mut ctrl, None)?;
                             if !authority.retains_authority(
                                 display_rx.reader_observation_for(reader_authority_source),
@@ -5455,15 +5474,7 @@ pub fn run_page_session(
                         });
                         match result {
                             Ok(true) => {
-                                let _ = orientation_watch
-                                    .as_ref()
-                                    .and_then(crate::orientation_watch::Watcher::take_latest);
                                 router.display_presented();
-                                // OR.3 moves this into the reader; until then a flip inside it
-                                // is reconciled on return (one extra present only if it flipped).
-                                let _ = orientation_apply!(orientation_check!(
-                                    crate::orientation_reconcile::Trigger::ReaderReturn
-                                ));
                                 continue;
                             }
                             Ok(false) => {
@@ -7021,7 +7032,11 @@ pub fn run_page_session(
     println!("shutdown_safe={shutdown_safe}");
     println!("stylus_mode_disarm_failed={stylus_mode_disarm_failed}");
     println!("note: timings are software/ioctl intervals, not physical pen→panel latency");
-    if !shutdown_safe || stylus_mode_disarm_failed || ctrl.totals.persistence_errors > 0 {
+    if orient.fenced()
+        || !shutdown_safe
+        || stylus_mode_disarm_failed
+        || ctrl.totals.persistence_errors > 0
+    {
         1
     } else {
         code
