@@ -64,6 +64,8 @@
 //! operations, the four folder operations, and the five notebook/page structure operations
 //! above. `MovePage` is not encoded here.
 
+mod replica_v2;
+
 use std::collections::BTreeSet;
 
 use notebook_core::ERASER_HIT_RADIUS_CANONICAL;
@@ -201,6 +203,12 @@ fn is_library_op(op: &SyncOperationV1) -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "fn", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ProjectReplicaPending {
+        request: replica_v2::ProjectionRequest,
+    },
+    PrepareReplicaOperation {
+        request: replica_v2::PrepareRequest,
+    },
     MintId {
         kind: String,
         unix_ms: String,
@@ -846,6 +854,8 @@ pub fn handle(request: &str) -> String {
     let result = serde_json::from_str::<Request>(request)
         .map_err(|e| format!("bad request: {e}"))
         .and_then(|r| match r {
+            Request::ProjectReplicaPending { request } => replica_v2::project(request),
+            Request::PrepareReplicaOperation { request } => replica_v2::prepare(request),
             Request::MintId {
                 kind,
                 unix_ms,
