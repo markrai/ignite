@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2b.2b negotiated server API. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2b.2c.1 shared replica authoring and pending projection contract. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -135,6 +135,26 @@ snapshot versions, preserve original envelope bytes, drain their V1 outbox befor
 activation, and use V2 thereafter. Client authoring, pending projection, backup/restore
 and local materialization are still required before enabling activation.
 
+### NF.2b.2c.1 shared replica contract
+
+The portable sync engine now supplies explicit V1/V2 authoring selection and byte-preserving
+pending projection. Authoring must use a negotiated head matching the confirmed snapshot version.
+New V2 bytes require protocol 2, the server gate, and a drained V1 outbox; a flat client stays V1
+unless activation was explicitly requested. A client already on V2 cannot fall back to V1.
+This helper does not enable activation or allocate client sequences; the caller must obtain a fresh
+head, establish replica readiness and persist the original encoded envelope atomically.
+
+Projection accepts one replica's ordered canonical outbox rows and the confirmed server sequence.
+Acknowledged rows already included in the confirmed state are skipped; accepted but not yet
+displayed rows remain in the overlay. Invalid identity, sequence order, acknowledgement order,
+noncanonical bytes, mixed outstanding versions or a reducer refusal abort the projection without
+changing the confirmed state or outbox. The caller must surface the conflict and retain the bytes.
+The first outstanding V2 envelope may project over a drained flat state, but no subsequent V1
+operation can be applied to the V2 projection. No existing envelope is rewritten.
+
+This checkpoint is a shared contract, not live client integration. The Kindle and web outboxes,
+negotiation, persistence and materialization remain unchanged. No product feature is enabled.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -152,7 +172,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.1: versioned envelope, nested reducer, replay and conflict semantics (this checkpoint).
 - NF.2b.2a: durable ledger activation, original-byte replay and downgrade fencing.
 - NF.2b.2b: negotiated API access (this checkpoint).
-- NF.2b.2c: replica authoring compatibility and pending projection integration.
+- NF.2b.2c.1: shared replica authoring and pending projection contract (this checkpoint).
+- NF.2b.2c.2: wire the contract into negotiated client/outbox paths.
 - NF.2c: versioned local storage, materialization, migration and backup/restore integration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
