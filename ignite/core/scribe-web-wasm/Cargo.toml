@@ -18,7 +18,7 @@ sync-engine = { path = "../sync-engine" }
 notebook-core = { workspace = true, default-features = false }
 uuid = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 
 [dev-dependencies]
 # Reducer fixtures as the independent oracle for projection parity.

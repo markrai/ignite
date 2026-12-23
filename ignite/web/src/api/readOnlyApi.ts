@@ -9,6 +9,7 @@
 // never appears in URLs, errors or logs.
 
 import { parseLossless } from "../model/lossless";
+import type { ProtocolBridge, VerifiedReplicaCheckpoint } from "../wasm/bridge";
 import type { LibraryHead, LibrarySummary, SnapshotResponse } from "../model/types";
 import {
   sha256 as checkSha,
@@ -117,6 +118,95 @@ export async function negotiatedLibraryHead(
     ...head, protocol_version, snapshot_version, nested_folders_active,
     accept_nested_folders, accept_replace_stroke_lineages,
   };
+}
+
+export const MAX_REPLAY_BYTES = 32 * 1024 * 1024;
+export const MAX_REPLAY_OPERATIONS = 50_000n;
+
+async function boundedText(resp: Response, remaining: number): Promise<{ text: string; bytes: number }> {
+  const reader = resp.body?.getReader();
+  if (!reader) throw new ApiError(0, "Missing replay response body");
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      bytes += part.value.byteLength;
+      if (bytes > remaining) throw new ApiError(0, "Verified replay exceeds byte limit");
+      text += decoder.decode(part.value, { stream: true });
+    }
+    text += decoder.decode();
+    return { text, bytes };
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error instanceof ApiError ? error : new ApiError(0, "Invalid or interrupted replay response");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function fetchVerifiedCheckpoint(
+  token: string | null,
+  libraryId: string,
+  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay">,
+  fetchFn: FetchLike = (i, init) => fetch(i, init),
+): Promise<{ head: NegotiatedLibraryHead; checkpoint: VerifiedReplicaCheckpoint }> {
+  const id = checkUuid(libraryId, "library id");
+  const head = await negotiatedLibraryHead(token, id, fetchFn);
+  const target = head.head_server_seq;
+  if (target > MAX_REPLAY_OPERATIONS) throw new ApiError(0, "Verified replay exceeds operation limit");
+  const root = `/v1/libraries/${id}`;
+  let remaining = MAX_REPLAY_BYTES;
+  const read = async (path: string): Promise<string> => {
+    const body = await boundedText(await get(fetchFn, token, path), remaining);
+    remaining -= body.bytes;
+    return body.text;
+  };
+  const genesis_response = await read(`${root}/genesis?protocol=2`);
+  const tail_responses: string[] = [];
+  let after = 0n;
+  while (after < target) {
+    const limit = target - after < 100n ? target - after : 100n;
+    const raw = await read(`${root}/operations?protocol=2&after=${after}&limit=${limit}`);
+    let body: Record<string, unknown>;
+    try {
+      const parsed = parseLossless(raw);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error();
+      body = parsed as Record<string, unknown>;
+    } catch {
+      throw new ApiError(0, "Malformed confirmed tail response");
+    }
+    const next = body.next_after;
+    if (
+      body.library_id !== id ||
+      typeof body.head_server_seq !== "bigint" || body.head_server_seq < target ||
+      typeof next !== "bigint" || next <= after || next > target || next - after > limit ||
+      !Array.isArray(body.operations) || BigInt(body.operations.length) !== next - after
+    ) {
+      throw new ApiError(0, "Confirmed tail does not advance toward the captured head");
+    }
+    tail_responses.push(raw);
+    after = next;
+  }
+  const checkpoint = bridge.verifyConfirmedReplay({
+    library_id: id,
+    genesis_sha256: head.genesis_sha256,
+    through_server_seq: target.toString(),
+    snapshot_version: head.snapshot_version,
+    snapshot_sha256: head.snapshot_sha256,
+    genesis_response,
+    tail_responses,
+  });
+  if (
+    checkpoint.library_id !== id ||
+    checkpoint.genesis_sha256 !== head.genesis_sha256 ||
+    checkpoint.confirmed_through !== target.toString() ||
+    checkpoint.snapshot_version !== head.snapshot_version ||
+    checkpoint.snapshot_sha256 !== head.snapshot_sha256
+  ) throw new ApiError(0, "Verified checkpoint identity mismatch");
+  return { head, checkpoint };
 }
 
 export function createReadOnlyApi(token: string | null, fetchFn: FetchLike = (i, init) => fetch(i, init)): ReadOnlyApi {

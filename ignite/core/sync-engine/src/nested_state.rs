@@ -104,7 +104,7 @@ impl LibraryStateV2 {
         Ok((next, outcome))
     }
 
-    fn advance(&mut self, env: &SyncEnvelopeV2) -> Result<Outcome, SemanticError> {
+    pub(crate) fn advance(&mut self, env: &SyncEnvelopeV2) -> Result<Outcome, SemanticError> {
         env.validate()
             .map_err(|e| SemanticError::new(C::InvalidOperation, e))?;
         if env.library_id != self.base.snapshot.library_id {
