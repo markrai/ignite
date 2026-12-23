@@ -405,6 +405,14 @@ export interface ConfirmedReplayRequest {
   snapshot_sha256: string;
   genesis_response: string;
   tail_responses: string[];
+  replica_id?: string;
+}
+
+export interface VerifiedReceipt {
+  client_seq: string;
+  server_seq: string;
+  operation_id: string;
+  envelope: string;
 }
 
 export interface VerifiedReplicaCheckpoint {
@@ -415,4 +423,5 @@ export interface VerifiedReplicaCheckpoint {
   snapshot_sha256: string;
   snapshot: string;
   history: string;
+  replica?: { replica_id: string; operations: VerifiedReceipt[] };
 }

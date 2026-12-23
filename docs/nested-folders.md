@@ -362,6 +362,27 @@ rather than attempting an unbounded allocation. Incremental persisted checkpoint
 catch-up, ACK provenance, outbox coordination and Kindle runtime integration
 remain pending. No production session uses this API yet.
 
+### NF.2b.2c.2b.3b.1 durable browser checkpoint and ACK provenance
+
+The replay bridge can return exact ledger receipts for a requested replica,
+including original envelope bytes, client sequence and server sequence. An
+explicit browser transaction binds the checkpoint to the negotiated head and
+durable replica identity, verifies receipt continuity and the previous
+checkpoint's receipt prefix, and removes only byte-identical confirmed
+outbox/accepted rows. Lost ACKs can advance the acknowledged sequence only
+when their exact durable envelope appears in the verified ledger. Retained
+receipts permit late duplicate ACKs without reauthoring or changing sequences.
+The flat-to-versioned switch still requires a drained V1 replica. The
+checkpoint and sequence/row changes commit atomically across existing stores.
+Authoring through the strict verified entry point uses the persisted snapshot
+and history and rechecks the checkpoint under the write transaction.
+
+Full-replay receipt storage is bounded by the existing browser replay limits;
+incremental replay and compact receipt retention remain future work. The
+previous experimental authoring primitive is retained for compatibility with
+its isolated tests; the production integration must use the strict entry
+point. No existing production session is switched to V2 in this checkpoint.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -384,7 +405,9 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.1: durable browser outbox and downgrade barrier (this checkpoint).
 - NF.2b.2c.2b.2: Kindle versioned journal and restart contract (this checkpoint).
 - NF.2b.2c.2b.3a: verified confirmed replay and negotiated browser catch-up (this checkpoint).
-- NF.2b.2c.2b.3b: durable verified checkpoints, ACK provenance and negotiated push integration.
+- NF.2b.2c.2b.3b.1: durable browser checkpoints and ACK provenance (this checkpoint).
+- NF.2b.2c.2b.3b.2: negotiated browser push and session integration.
+- NF.2b.2c.2b.3b.3: Kindle verified checkpoint and runtime integration.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).

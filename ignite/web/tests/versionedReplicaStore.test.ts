@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ReplicaStore, DB_NAME } from "../src/replica/store";
 import { toSeq20 } from "../src/replica/seq";
 import { bridge, draft, encoderFor, freshIdb, LIB } from "./replicaHelpers";
 import { snapshotJson, manifest } from "./fixtures";
 import type { SyncSnapshotV1 } from "../src/model/types";
-import type { VersionedCommitContext, VersionedDraft } from "../src/replica/store";
+import type { VersionedCommitContext, VersionedDraft, VersionedOutboxRow } from "../src/replica/store";
+import type { ProtocolBridge } from "../src/wasm/bridge";
 
 const parent = "01a0c450-6c11-7401-8203-040506070811";
 const child = "01a0c450-6c12-7401-8203-040506070812";
@@ -177,6 +179,127 @@ describe("durable versioned replica boundary", () => {
     await expect(store.commitVersionedOp(LIB, { ...nested, operation_id: b.mintId("operation") }, context(), b)).rejects.toMatchObject({ code: "stale_confirmed_state" });
     await expect(store.recordVersionedAcks(LIB, [{ client_seq: toSeq20(2n), operation_id: row.operation_id, server_seq: 6n }])).rejects.toMatchObject({ code: "ack_mismatch" });
     expect((await store.versionedRows(LIB)).outbox).toEqual([row]);
+    store.close();
+  });
+});
+
+function hash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function verified(b: ProtocolBridge, replicaId: string, rows: VersionedOutboxRow[] = []) {
+  const ctx = context();
+  const projection = {
+    snapshot_version: ctx.snapshot_version,
+    snapshot: ctx.snapshot,
+    history: ctx.history,
+    confirmed_through: "0",
+    replica_id: replicaId,
+    rows: [],
+  };
+  const initial = b.projectReplicaPending(projection);
+  const final = b.projectReplicaPending({
+    ...projection,
+    snapshot: initial.snapshot,
+    history: initial.history,
+    rows: rows.map((row) => ({ envelope: row.envelope })),
+  });
+  const genesisHash = hash(initial.snapshot);
+  const head = {
+    ...ctx.head,
+    genesis_sha256: genesisHash,
+    snapshot_sha256: hash(final.snapshot),
+    snapshot_version: final.snapshot_version,
+    nested_folders_active: final.snapshot_version === 2,
+    head_server_seq: BigInt(rows.length),
+  };
+  const genesis_response = `{"library_id":"${LIB}","genesis_sha256":"${genesisHash}","snapshot":${initial.snapshot}}`;
+  const operations = rows.map((row, i) => `{"server_seq":${i + 1},"envelope":${row.envelope}}`).join(",");
+  const tail_responses = rows.length ? [
+    `{"library_id":"${LIB}","head_server_seq":${rows.length},"operations":[${operations}],"next_after":${rows.length}}`,
+  ] : [];
+  const checkpoint = b.verifyConfirmedReplay({
+    library_id: LIB,
+    genesis_sha256: genesisHash,
+    snapshot_sha256: head.snapshot_sha256,
+    snapshot_version: head.snapshot_version,
+    through_server_seq: head.head_server_seq.toString(),
+    genesis_response,
+    tail_responses,
+    replica_id: replicaId,
+  });
+  return { head, checkpoint };
+}
+
+describe("durable verified checkpoint publication", () => {
+  it("recovers a lost ACK and compacts confirmed ACKs atomically across reopen", async () => {
+    const { idb, b, rec, store, nested } = await setup();
+    const initial = verified(b, rec.replica_id);
+    await store.publishVerifiedCheckpoint(LIB, initial.head, initial.checkpoint, true);
+    const first = await store.commitVerifiedVersionedOp(LIB, nested, initial.head, b);
+    const second = await store.commitVerifiedVersionedOp(LIB, {
+      operation_id: b.mintId("operation"),
+      operation: { type: "create_nested_folder", folder_id: b.mintId("folder"), title: "Sibling", parent_folder_id: parent },
+    }, initial.head, b);
+    await store.recordVersionedAcks(LIB, [{ client_seq: first.client_seq, operation_id: first.operation_id, server_seq: 1n }]);
+    const caught = verified(b, rec.replica_id, [first, second]);
+    await store.publishVerifiedCheckpoint(LIB, caught.head, caught.checkpoint, false);
+    store.close();
+    const reopened = await ReplicaStore.openVersioned(idb);
+    const state = await reopened.versionedRows(LIB);
+    expect(state.outbox).toEqual([]);
+    expect(state.accepted).toEqual([]);
+    expect(state.replica?.acked_client_seq).toBe(toSeq20(2n));
+    expect(state.replica?.verified_checkpoint).toEqual(caught.checkpoint);
+    await reopened.recordVersionedAcks(LIB, [{ client_seq: second.client_seq, operation_id: second.operation_id, server_seq: 2n }]);
+    await expect(reopened.recordVersionedAcks(LIB, [{ client_seq: second.client_seq, operation_id: second.operation_id, server_seq: 3n }])).rejects.toMatchObject({ code: "ack_mismatch" });
+    await expect(reopened.publishVerifiedCheckpoint(LIB, initial.head, initial.checkpoint, true)).rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    reopened.close();
+  });
+
+  it("aborts compaction if an acknowledged row does not have the exact ledger receipt", async () => {
+    const { b, rec, store, nested } = await setup();
+    const initial = verified(b, rec.replica_id);
+    await store.publishVerifiedCheckpoint(LIB, initial.head, initial.checkpoint, true);
+    const row = await store.commitVerifiedVersionedOp(LIB, nested, initial.head, b);
+    await store.recordVersionedAcks(LIB, [{ client_seq: row.client_seq, operation_id: row.operation_id, server_seq: 2n }]);
+    const caught = verified(b, rec.replica_id, [row]);
+    const before = await store.versionedRows(LIB);
+    await expect(store.publishVerifiedCheckpoint(LIB, caught.head, caught.checkpoint, false)).rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    expect(await store.versionedRows(LIB)).toEqual(before);
+    store.close();
+  });
+
+  it("refuses unverified authoring and checkpoints from another replica", async () => {
+    const { b, rec, store, nested } = await setup();
+    const initial = verified(b, rec.replica_id);
+    await expect(store.commitVerifiedVersionedOp(LIB, nested, initial.head, b)).rejects.toMatchObject({ code: "checkpoint_required" });
+    const other = verified(b, b.mintId("replica"));
+    await expect(store.publishVerifiedCheckpoint(LIB, other.head, other.checkpoint, true)).rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    expect((await store.replica(LIB))?.wire_version).toBeUndefined();
+    store.close();
+  });
+
+  it("keeps an ACKed suffix ahead of the checkpoint until its exact receipt arrives", async () => {
+    const { b, rec, store, nested } = await setup();
+    const initial = verified(b, rec.replica_id);
+    await store.publishVerifiedCheckpoint(LIB, initial.head, initial.checkpoint, true);
+    const first = await store.commitVerifiedVersionedOp(LIB, nested, initial.head, b);
+    const second = await store.commitVerifiedVersionedOp(LIB, {
+      operation_id: b.mintId("operation"),
+      operation: { type: "create_nested_folder", folder_id: b.mintId("folder"), title: "Sibling", parent_folder_id: parent },
+    }, initial.head, b);
+    await store.recordVersionedAcks(LIB, [first, second].map((row, i) => ({
+      client_seq: row.client_seq, operation_id: row.operation_id, server_seq: BigInt(i + 1),
+    })));
+    const caught = verified(b, rec.replica_id, [first]);
+    await store.publishVerifiedCheckpoint(LIB, caught.head, caught.checkpoint, false);
+    const state = await store.versionedRows(LIB);
+    expect(state.accepted).toEqual([{ ...second, server_seq: toSeq20(2n) }]);
+    expect(state.replica?.acked_client_seq).toBe(toSeq20(2n));
+    const final = verified(b, rec.replica_id, [first, second]);
+    await store.publishVerifiedCheckpoint(LIB, final.head, final.checkpoint, false);
+    expect((await store.versionedRows(LIB)).accepted).toEqual([]);
     store.close();
   });
 });

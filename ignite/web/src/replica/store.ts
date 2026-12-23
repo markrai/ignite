@@ -22,7 +22,7 @@
 import type { BackgroundRef, PageSpec, SyncStroke, SyncText } from "../model/types";
 import type { NegotiatedLibraryHead } from "../api/readOnlyApi";
 import { parseLossless, SEQUENCE_KEYS } from "../model/lossless";
-import type { ProtocolBridge, ReplicaProjectionRequest, VersionedOperation } from "../wasm/bridge";
+import type { ProtocolBridge, ReplicaProjectionRequest, VerifiedReplicaCheckpoint, VerifiedReceipt, VersionedOperation } from "../wasm/bridge";
 import { fromSeq20, nextSeq, REPLICA_SEQUENCE_EXHAUSTED, SequenceError, toSeq20 } from "./seq";
 
 export const DB_NAME = "scribe-web-sync";
@@ -48,6 +48,7 @@ export interface ReplicaRecord {
   wire_version?: 2;
   versioned_through?: string;
   versioned_snapshot_version?: 1 | 2;
+  verified_checkpoint?: VerifiedReplicaCheckpoint;
 }
 
 /** The semantic intent of one erase gesture (`EraseRegion`; radius is fixed by Rust). */
@@ -197,14 +198,14 @@ function requireMode(rec: ReplicaRecord | undefined | null, version: 1 | 2): voi
 
 const ENVELOPE_SEQUENCE_KEYS = new Set([...SEQUENCE_KEYS, "client_seq"]);
 
-function requireEnvelopeIdentity(row: VersionedOutboxRow, replicaId: string): void {
+function requireEnvelopeIdentity(row: VersionedOutboxRow, replicaId: string, allowLegacy = false): void {
   const value = parseLossless(row.envelope, ENVELOPE_SEQUENCE_KEYS);
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new StoreError("invalid_envelope", "Invalid prepared operation.");
   }
   const env = value as Record<string, unknown>;
   if (
-    env.v !== 2 ||
+    (env.v !== 2 && !(allowLegacy && env.v === 1)) ||
     env.library_id !== row.library_id ||
     env.replica_id !== replicaId ||
     env.operation_id !== row.operation_id ||
@@ -485,6 +486,143 @@ export class ReplicaStore {
     return result!;
   }
 
+  async publishVerifiedCheckpoint(
+    lib: string,
+    head: NegotiatedLibraryHead,
+    checkpoint: VerifiedReplicaCheckpoint,
+    requestActivation: boolean,
+  ): Promise<void> {
+    await this.editVersionedRows(lib, (rec, out, acc, tx) => {
+      if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
+      const refuse = (message: string): never => {
+        throw new StoreError("checkpoint_mismatch", message);
+      };
+      const through = fromSeq20(checkpoint.confirmed_through);
+      if (
+        head.protocol_version !== 2 || head.library_id !== lib || checkpoint.library_id !== lib ||
+        head.genesis_sha256 !== checkpoint.genesis_sha256 ||
+        head.snapshot_sha256 !== checkpoint.snapshot_sha256 ||
+        head.snapshot_version !== checkpoint.snapshot_version ||
+        head.nested_folders_active !== (checkpoint.snapshot_version === 2) ||
+        head.head_server_seq !== through || checkpoint.replica?.replica_id !== rec.replica_id ||
+        (rec.versioned_through !== undefined && through < fromSeq20(rec.versioned_through)) ||
+        (rec.versioned_snapshot_version === 2 && checkpoint.snapshot_version !== 2)
+      ) refuse("Verified checkpoint does not match the replica or negotiated head.");
+      if (rec.wire_version === undefined) {
+        if ((!requestActivation && !head.nested_folders_active) || !head.accept_nested_folders) {
+          throw new StoreError("activation_required", "Versioned migration requires explicit activation and the server gate.");
+        }
+        if (out.length || rec.last_client_seq !== rec.acked_client_seq ||
+            acc.some((row) => fromSeq20(row.server_seq) > through)) {
+          throw new StoreError("outbox_not_drained", "Drain and confirm the V1 outbox before switching protocols.");
+        }
+      } else {
+        requireMode(rec, 2);
+      }
+      const previous = rec.verified_checkpoint;
+      if (previous && (
+        previous.genesis_sha256 !== checkpoint.genesis_sha256 ||
+        through < fromSeq20(previous.confirmed_through) ||
+        (through === fromSeq20(previous.confirmed_through) && (
+          previous.snapshot !== checkpoint.snapshot || previous.history !== checkpoint.history ||
+          previous.snapshot_sha256 !== checkpoint.snapshot_sha256
+        ))
+      )) refuse("Verified checkpoint regressed or changed at the same cursor.");
+      const proof = checkpoint.replica!;
+      const receipts = new Map<string, VerifiedReceipt>();
+      let client = 0n;
+      let server = 0n;
+      for (const receipt of proof.operations) {
+        const seq = fromSeq20(receipt.client_seq);
+        const at = fromSeq20(receipt.server_seq);
+        if (nextSeq(client) !== seq || at <= server || at > through) {
+          refuse("Invalid verified receipt ordering.");
+        }
+        const key = toSeq20(seq);
+        requireEnvelopeIdentity({ ...receipt, library_id: lib, client_seq: key }, rec.replica_id, true);
+        receipts.set(key, receipt);
+        client = seq;
+        server = at;
+      }
+      for (const old of previous?.replica?.operations ?? []) {
+        const found = receipts.get(toSeq20(fromSeq20(old.client_seq)));
+        if (!found || found.operation_id !== old.operation_id ||
+            found.envelope !== old.envelope || fromSeq20(found.server_seq) !== fromSeq20(old.server_seq)) {
+          refuse("Previously verified ledger receipt changed.");
+        }
+      }
+      const last = fromSeq20(rec.last_client_seq);
+      const acked = fromSeq20(rec.acked_client_seq);
+      if (client > last || acked > last) refuse("Server receipt exceeds local sequence authority.");
+      let acceptedServer = server;
+      let acceptedClient = client;
+      for (const row of acc) {
+        if (row.library_id !== lib) refuse("Wrong accepted library.");
+        const seq = fromSeq20(row.client_seq);
+        const at = fromSeq20(row.server_seq);
+        requireEnvelopeIdentity(row, rec.replica_id, true);
+        if (seq > acked) refuse("Accepted row exceeds acknowledged sequence.");
+        if (at <= through || seq <= client) {
+          const receipt = receipts.get(row.client_seq);
+          if (!receipt || receipt.envelope !== row.envelope || receipt.operation_id !== row.operation_id ||
+              fromSeq20(receipt.server_seq) !== at) refuse("Accepted row has no exact verified receipt.");
+          tx.objectStore("accepted").delete([lib, row.client_seq]);
+        } else {
+          if (nextSeq(acceptedClient) !== seq || at <= acceptedServer) refuse("Accepted suffix has a gap or wrong order.");
+          acceptedClient = seq;
+          acceptedServer = at;
+        }
+      }
+      if (acked > client && acceptedClient !== acked) refuse("Acknowledged sequence lacks durable provenance.");
+      if (previous) {
+        const oldClient = BigInt(previous.replica?.operations.length ?? 0);
+        const acceptedKeys = new Set(acc.map((row) => row.client_seq));
+        const newlyConfirmed = client < acked ? client : acked;
+        for (let seq = oldClient + 1n; seq <= newlyConfirmed; seq++) {
+          if (!acceptedKeys.has(toSeq20(seq))) refuse("Newly confirmed ACK is missing its durable row.");
+        }
+      }
+      let cursor = acked;
+      for (const row of out) {
+        if (row.library_id !== lib || nextSeq(cursor) !== fromSeq20(row.client_seq)) {
+          refuse("Durable outbox sequence gap.");
+        }
+        requireEnvelopeIdentity(row, rec.replica_id);
+        cursor = fromSeq20(row.client_seq);
+        if (cursor <= client) {
+          const receipt = receipts.get(row.client_seq);
+          if (!receipt || receipt.envelope !== row.envelope || receipt.operation_id !== row.operation_id) {
+            refuse("Lost ACK does not match the original durable operation.");
+          }
+          tx.objectStore("outbox").delete([lib, row.client_seq]);
+        }
+      }
+      if (cursor !== last) refuse("Durable sequence does not match the outbox.");
+      const nextAcked = client > acked ? client : acked;
+      tx.objectStore("replica").put({
+        ...rec, wire_version: 2, acked_client_seq: toSeq20(nextAcked),
+        versioned_through: toSeq20(through), versioned_snapshot_version: checkpoint.snapshot_version,
+        verified_checkpoint: checkpoint,
+      });
+    });
+  }
+
+  async commitVerifiedVersionedOp(
+    lib: string,
+    draft: VersionedDraft,
+    head: NegotiatedLibraryHead,
+    bridge: Pick<ProtocolBridge, "prepareReplicaOperation">,
+  ): Promise<VersionedOutboxRow> {
+    const rec = await this.replica(lib);
+    const checkpoint = rec?.verified_checkpoint;
+    if (!checkpoint) throw new StoreError("checkpoint_required", "Publish a verified checkpoint before writing.");
+    return this.commitVersionedOp(lib, draft, {
+      head, snapshot_version: checkpoint.snapshot_version, snapshot: checkpoint.snapshot,
+      history: checkpoint.history, confirmed_through: checkpoint.confirmed_through,
+      request_activation: true,
+    }, bridge);
+  }
+
   async commitVersionedOp(
     lib: string,
     draft: VersionedDraft,
@@ -502,6 +640,16 @@ export class ReplicaStore {
         (rec.versioned_snapshot_version === 2 && context.snapshot_version !== 2)
       ) {
         throw new StoreError("stale_confirmed_state", "Refresh the verified confirmed state before writing.");
+      }
+      const checkpoint = rec.verified_checkpoint;
+      if (checkpoint && (
+        checkpoint.genesis_sha256 !== context.head.genesis_sha256 ||
+        checkpoint.snapshot_sha256 !== context.head.snapshot_sha256 ||
+        checkpoint.snapshot !== context.snapshot || checkpoint.history !== context.history ||
+        fromSeq20(checkpoint.confirmed_through) !== through ||
+        checkpoint.snapshot_version !== context.snapshot_version
+      )) {
+        throw new StoreError("stale_confirmed_state", "Use the durably verified checkpoint before writing.");
       }
       if (rec.wire_version === undefined) {
         if (!context.request_activation && !context.head.nested_folders_active) {
@@ -568,10 +716,13 @@ export class ReplicaStore {
     await this.editVersionedRows(lib, (rec, out, acc, tx) => {
       requireMode(rec, 2);
       let acked = fromSeq20(rec.acked_client_seq);
+      const proof = rec.verified_checkpoint?.replica?.operations ?? [];
+      const compacted = new Map(proof.map((receipt) => [toSeq20(fromSeq20(receipt.client_seq)), receipt]));
+      const confirmed = rec.verified_checkpoint ? fromSeq20(rec.verified_checkpoint.confirmed_through) : 0n;
       let lastServer = acc.reduce((max, row) => {
         const seq = fromSeq20(row.server_seq);
         return seq > max ? seq : max;
-      }, 0n);
+      }, confirmed);
       const bySeq = new Map(out.map((row) => [row.client_seq, row]));
       const accepted = new Map(acc.map((row) => [row.client_seq, row]));
       for (const ack of acks) {
@@ -581,6 +732,13 @@ export class ReplicaStore {
         if (prior) {
           if (prior.operation_id !== ack.operation_id || fromSeq20(prior.server_seq) !== ack.server_seq) {
             throw new StoreError("ack_mismatch", "Conflicting duplicate acknowledgement.");
+          }
+          continue;
+        }
+        const receipt = compacted.get(key);
+        if (receipt) {
+          if (receipt.operation_id !== ack.operation_id || fromSeq20(receipt.server_seq) !== ack.server_seq) {
+            throw new StoreError("ack_mismatch", "Conflicting acknowledgement for a verified operation.");
           }
           continue;
         }
