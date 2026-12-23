@@ -775,7 +775,9 @@ fn path_present(path: &Path) -> Result<bool, String> {
 }
 
 fn ordinary_blocked_on_disk(library_root: &Path, key: &Path) -> Result<bool, String> {
-    if path_present(&maintenance_flag_path(library_root))? {
+    if path_present(&maintenance_flag_path(library_root))?
+        || crate::sync_outbound::nested_migration::migration_present(library_root)?
+    {
         return Ok(true);
     }
     if let Some(sync) = registry().as_ref().and_then(|m| m.get(key).cloned()) {
