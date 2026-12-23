@@ -574,6 +574,14 @@ export class ReplicaStore {
         }
       }
       if (acked > client && acceptedClient !== acked) refuse("Acknowledged sequence lacks durable provenance.");
+      if (previous) {
+        const oldClient = BigInt(previous.replica?.operations.length ?? 0);
+        const acceptedKeys = new Set(acc.map((row) => row.client_seq));
+        const newlyConfirmed = client < acked ? client : acked;
+        for (let seq = oldClient + 1n; seq <= newlyConfirmed; seq++) {
+          if (!acceptedKeys.has(toSeq20(seq))) refuse("Newly confirmed ACK is missing its durable row.");
+        }
+      }
       let cursor = acked;
       for (const row of out) {
         if (row.library_id !== lib || nextSeq(cursor) !== fromSeq20(row.client_seq)) {
