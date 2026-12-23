@@ -105,3 +105,25 @@ fn rejects_reencoded_envelope_even_when_semantics_are_identical() {
         json!(raw.replace("\"envelope\":{", "\"envelope\":{ "));
     assert!(call(&request)["err"].is_string());
 }
+
+#[test]
+fn replica_proof_contains_only_exact_verified_own_receipts() {
+    let (mut request, _) = fixture();
+    request["request"]["replica_id"] = json!(replica(1));
+    let result = call(&request);
+    let checkpoint: Value = serde_json::from_str(result["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(checkpoint["replica"]["replica_id"], json!(replica(1)));
+    let operations = checkpoint["replica"]["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 2);
+    for (i, receipt) in operations.iter().enumerate() {
+        let seq = (i + 1).to_string();
+        assert_eq!(receipt["client_seq"], seq);
+        assert_eq!(receipt["server_seq"], seq);
+        let raw = request["request"]["tail_responses"][i].as_str().unwrap();
+        assert!(raw.contains(receipt["envelope"].as_str().unwrap()));
+    }
+    request["request"]["replica_id"] = json!(replica(2));
+    let result = call(&request);
+    let checkpoint: Value = serde_json::from_str(result["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(checkpoint["replica"]["operations"], json!([]));
+}

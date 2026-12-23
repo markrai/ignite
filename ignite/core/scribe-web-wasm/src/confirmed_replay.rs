@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sync_engine::{ConfirmedHead, ConfirmedReplay};
-use sync_protocol::{LibraryId, ReplicaId, Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2};
+use sync_protocol::{LibraryId, OperationId, ReplicaId, Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +47,7 @@ struct Tail<'a> {
 struct Receipt<'a> {
     client_seq: String,
     server_seq: String,
-    operation_id: sync_protocol::OperationId,
+    operation_id: OperationId,
     envelope: &'a str,
 }
 
