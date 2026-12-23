@@ -1519,7 +1519,12 @@ fn snapshot_version(raw: &[u8]) -> R<u32> {
 }
 
 fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesis> {
-    if !allow_versioned || snapshot_version(raw)? == SNAPSHOT_VERSION {
+    let version = if allow_versioned {
+        snapshot_version(raw)?
+    } else {
+        SNAPSHOT_VERSION
+    };
+    if version == SNAPSHOT_VERSION {
         let prepared = prepare_genesis(raw)?;
         return Ok(RestoreGenesis {
             library_id: prepared.snap.library_id,
@@ -1529,8 +1534,11 @@ fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesi
             nested: false,
         });
     }
-    if snapshot_version(raw)? != NESTED_SNAPSHOT_VERSION {
-        return Err(StoreError::bad("unsupported_version", "unsupported genesis version"));
+    if version != NESTED_SNAPSHOT_VERSION {
+        return Err(StoreError::bad(
+            "unsupported_version",
+            "unsupported genesis version",
+        ));
     }
     let snap = SyncSnapshotV2::parse(raw).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
     let canonical = snap
@@ -1560,7 +1568,10 @@ fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesi
 }
 
 fn mark_nested(tx: &rusqlite::Transaction<'_>, lib: &str) -> R<()> {
-    tx.execute("INSERT INTO nested_libraries (library_id) VALUES (?1)", [lib])?;
+    tx.execute(
+        "INSERT INTO nested_libraries (library_id) VALUES (?1)",
+        [lib],
+    )?;
     tx.execute(
         "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
         [NESTED_SCHEMA_VERSION],
