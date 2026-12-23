@@ -953,7 +953,6 @@ mod tests {
 
     use sync_engine::testkit::{fd, genesis, library, replica, Author};
     use sync_engine::{LibraryState, LibraryStateV2};
-    use sync_protocol::{SyncOperationV1, SyncOperationV2};
 
     use super::*;
     use crate::sync_outbound::{tests::tmp, versioned_journal::VERSIONED_EPOCH, STATE_FILE};
@@ -1348,5 +1347,204 @@ mod tests {
         assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_err());
         assert_eq!(f.actual(), different);
         assert!(read_apply(&f.dir).unwrap().is_none());
+    }
+
+    fn verified_with_local(
+        f: &ApplyFixture,
+        local: Option<&VersionedOp>,
+        enabled: bool,
+    ) -> Verified {
+        let raw = f.flat.to_canonical_bytes().unwrap();
+        let parent = f.flat.folders[0].folder_id;
+        let mut remote = Author::new(replica(2));
+        remote.library = f.epoch.library_id;
+        let mut env = SyncEnvelopeV2::from_v1(remote.env(SyncOperationV1::CreateFolder {
+            folder_id: fd(2),
+            title: "Remote child".into(),
+        }))
+        .unwrap();
+        env.operation = SyncOperationV2::CreateNestedFolder {
+            folder_id: fd(2),
+            title: "Remote child".into(),
+            parent_folder_id: Some(parent),
+        };
+        let mut state =
+            LibraryStateV2::from_v1(LibraryState::genesis(f.flat.clone()).unwrap())
+                .unwrap()
+                .apply(&env)
+                .unwrap()
+                .0;
+        let mut receipts = Vec::new();
+        if let Some(op) = local {
+            state = state.apply(&op.envelope).unwrap().0;
+            receipts.push(Receipt {
+                client_seq: op.envelope.client_seq,
+                server_seq: 2,
+                operation_id: op.envelope.operation_id,
+                envelope: String::from_utf8(op.bytes.clone()).unwrap(),
+            });
+        }
+        let snapshot = state.snapshot().unwrap();
+        let head = ConfirmedHead {
+            library_id: f.epoch.library_id,
+            genesis_sha256: sha256_hex(&raw),
+            through_server_seq: if local.is_some() { 2 } else { 1 },
+            snapshot_version: 2,
+            snapshot_sha256: sha256_hex(&snapshot.to_canonical_bytes().unwrap()),
+        };
+        let mut replay = ConfirmedReplay::new(head, &raw)
+            .unwrap()
+            .advance(1, &env.to_canonical_bytes().unwrap())
+            .unwrap();
+        if let Some(op) = local {
+            replay = replay.advance(2, &op.bytes).unwrap();
+        }
+        Verified {
+            checkpoint: replay.finish().unwrap(),
+            receipts,
+            accept_nested_folders: enabled,
+        }
+    }
+
+    #[test]
+    fn held_sync_recovers_lost_post_without_resending() {
+        let f = ApplyFixture::new();
+        let target = f.stage();
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let op = journal.pending()[0].clone();
+        let result = synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            |_| Ok(verified_with_local(&f, None, true)),
+            |library, batch, body| {
+                assert_eq!(library, f.epoch.library_id);
+                assert_eq!(batch, std::slice::from_ref(&op));
+                let mut exact = b"{\"envelopes\":[".to_vec();
+                exact.extend_from_slice(&op.bytes);
+                exact.extend_from_slice(b"]}");
+                assert_eq!(body, exact);
+                Err("lost POST response".into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(journal.pending()[0].bytes, op.bytes);
+        assert_eq!(f.actual(), target);
+        drop(journal);
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let report = synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            |_| Ok(verified_with_local(&f, Some(&op), true)),
+            |_, _, _| panic!("verified operation must not be resent"),
+        )
+        .unwrap();
+        assert_eq!(report.through, 2);
+        assert_eq!(report.pending, 0);
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(journal.accepted()[0].op.bytes, op.bytes);
+        assert_eq!(f.actual(), target);
+    }
+
+    #[test]
+    fn held_sync_gate_and_missing_receipt_preserve_original_bytes() {
+        let f = ApplyFixture::new();
+        f.stage();
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let op = journal.pending()[0].clone();
+        let report = synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            |_| Ok(verified_with_local(&f, None, false)),
+            |_, _, _| panic!("disabled gate must not upload"),
+        )
+        .unwrap();
+        assert_eq!(report.pending, 1);
+        assert!(!report.accept_nested_folders);
+        assert!(synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            |_| Ok(verified_with_local(&f, None, true)),
+            |_, _, _| Ok(()),
+        )
+        .is_err());
+        assert_eq!(journal.pending()[0].bytes, op.bytes);
+        assert_eq!(journal.acked_client_seq(), 0);
+        let sent = std::cell::Cell::new(false);
+        let report = synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            |_| {
+                let local = sent.get().then_some(&op);
+                Ok(verified_with_local(&f, local, true))
+            },
+            |_, _, _| {
+                sent.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.pending, 0);
+    }
+
+    #[test]
+    fn held_folder_authoring_validates_before_allocating_and_materializes_after_journal() {
+        let f = ApplyFixture::new();
+        f.stage();
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let parent = f.flat.folders[0].folder_id;
+        let operation = SyncOperationV2::CreateNestedFolder {
+            folder_id: fd(3),
+            title: "Local child".into(),
+            parent_folder_id: Some(parent),
+        };
+        let id = Author::new(f.epoch.replica_id).op_id(2);
+        assert!(author_folder_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            verified_with_local(&f, None, false),
+            id,
+            operation.clone(),
+        )
+        .is_err());
+        assert_eq!(journal.next_client_seq(), Some(2));
+        assert_eq!(
+            author_folder_locked(
+                &f.root,
+                &f.dir,
+                f.device(),
+                None,
+                &mut journal,
+                verified_with_local(&f, None, true),
+                id,
+                operation,
+            )
+            .unwrap(),
+            FolderAuthorResult::Materialized
+        );
+        assert_eq!(journal.next_client_seq(), Some(3));
+        assert_eq!(journal.pending()[1].envelope.operation_id, id);
+        assert!(f.actual().folders.iter().any(|folder| {
+            folder.folder_id == fd(3) && folder.parent_folder_id == Some(parent)
+        }));
+        assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
     }
 }
