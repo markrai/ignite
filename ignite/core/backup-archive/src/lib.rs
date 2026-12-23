@@ -33,7 +33,8 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 
 use portable_backup::{
-    BackupVerifier, EntryPath, Limits, VerifiedSnapshot, BACKUP_FORMAT, BACKUP_FORMAT_VERSION,
+    BackupManifestV2, BackupVerifier, BackupVerifierV2, EntryPath, Limits, VerifiedSnapshot,
+    VerifiedSnapshotV2, BACKUP_FORMAT, BACKUP_FORMAT_VERSION,
 };
 use sha2::{Digest, Sha256};
 use sync_protocol::{BackgroundRef, LibraryId, Sha256Hex};
@@ -277,6 +278,112 @@ pub fn verify_reader_into<R: Read + Seek>(
         libraries,
         not_restored: NOT_RESTORED,
         warnings,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedRestorePlan {
+    pub archive_bytes: u64,
+    pub archive_sha256: Sha256Hex,
+    pub manifest: BackupManifestV2,
+}
+
+pub trait VersionedEntrySink {
+    fn snapshot(&mut self, snapshot: VerifiedSnapshotV2) -> Result<(), String>;
+    fn begin_blob(&mut self, sha256: &Sha256Hex, byte_len: u64) -> Result<Box<dyn Write>, String>;
+    fn blob_verified(&mut self, sha256: &Sha256Hex, staged: Box<dyn Write>) -> Result<(), String>;
+}
+
+impl VersionedEntrySink for NoStaging {
+    fn snapshot(&mut self, _: VerifiedSnapshotV2) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn begin_blob(&mut self, _: &Sha256Hex, _: u64) -> Result<Box<dyn Write>, String> {
+        Ok(Box::new(io::sink()))
+    }
+
+    fn blob_verified(&mut self, _: &Sha256Hex, _: Box<dyn Write>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub fn inspect_versioned_reader<R: Read + Seek>(
+    r: &mut R,
+    limits: &Limits,
+) -> Result<VersionedRestorePlan, RestoreError> {
+    verify_versioned_reader_into(r, limits, &mut NoStaging)
+}
+
+pub fn verify_versioned_reader_into<R: Read + Seek>(
+    r: &mut R,
+    limits: &Limits,
+    sink: &mut dyn VersionedEntrySink,
+) -> Result<VersionedRestorePlan, RestoreError> {
+    let container = container::parse(r, limits)?;
+    let manifest_entry = container
+        .entries
+        .iter()
+        .find(|e| e.path == EntryPath::Manifest)
+        .expect("container::parse requires a manifest");
+    let manifest_bytes = read_whole(r, manifest_entry)?;
+    let mut verifier = BackupVerifierV2::new(&manifest_bytes, limits)?;
+    for entry in container
+        .entries
+        .iter()
+        .filter(|e| e.path != EntryPath::Manifest)
+    {
+        let mut reader = EntryReader::open(r, entry)?;
+        match &entry.path {
+            EntryPath::Snapshot(id) => {
+                let outcome = verifier.add_snapshot(*id, &mut reader);
+                if let Some(zip_failure) = reader.failure() {
+                    return Err(zip_failure.clone());
+                }
+                let snapshot = outcome?;
+                reader.finish()?;
+                sink.snapshot(snapshot).map_err(RestoreError::staging)?;
+            }
+            EntryPath::Blob(sha) => {
+                let listed = verifier
+                    .manifest()
+                    .blobs
+                    .binary_search_by(|b| b.sha256.cmp(sha))
+                    .ok()
+                    .map(|i| verifier.manifest().blobs[i].byte_len);
+                let mut staged: Box<dyn Write> = match listed {
+                    Some(len) => sink.begin_blob(sha, len).map_err(RestoreError::staging)?,
+                    None => Box::new(io::sink()),
+                };
+                let mut tee = Tee {
+                    inner: &mut reader,
+                    out: &mut *staged,
+                    failed: None,
+                };
+                let outcome = verifier.verify_blob(sha, &mut tee);
+                let write_failure = tee.failed.take();
+                if let Some(zip_failure) = reader.failure() {
+                    return Err(zip_failure.clone());
+                }
+                if let Some(e) = write_failure {
+                    return Err(RestoreError::staging(format!("stage blob {sha}: {e}")));
+                }
+                outcome?;
+                reader.finish()?;
+                staged
+                    .flush()
+                    .map_err(|e| RestoreError::staging(format!("stage blob {sha}: {e}")))?;
+                sink.blob_verified(sha, staged)
+                    .map_err(RestoreError::staging)?;
+            }
+            EntryPath::Manifest => unreachable!("filtered"),
+        }
+    }
+    let verified = verifier.finish()?;
+    Ok(VersionedRestorePlan {
+        archive_bytes: container.archive_bytes,
+        archive_sha256: hash_all(r)?,
+        manifest: verified.manifest().clone(),
     })
 }
 

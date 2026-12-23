@@ -8,8 +8,9 @@ use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use portable_backup::{
-    BackupError, BackupErrorCode, BackupManifestV1, BackupVerifier, EntryPath, Limits,
-    ManifestBlob, ManifestBuilder, SnapshotSource,
+    BackupError, BackupErrorCode, BackupManifestV1, BackupManifestV2, BackupVerifier,
+    BackupVerifierV2, EntryPath, Limits, ManifestBlob, ManifestBuilder, ManifestBuilderV2,
+    ManifestLibrary, SnapshotSource,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -98,6 +99,66 @@ pub struct ExportReport {
     pub archive_sha256: Sha256Hex,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedExportReport {
+    pub path: PathBuf,
+    pub manifest: BackupManifestV2,
+    pub archive_bytes: u64,
+    pub archive_sha256: Sha256Hex,
+}
+
+enum ExportManifest {
+    V1(BackupManifestV1),
+    V2(BackupManifestV2),
+}
+
+impl ExportManifest {
+    fn libraries(&self) -> Vec<&ManifestLibrary> {
+        match self {
+            Self::V1(m) => m.libraries.iter().collect(),
+            Self::V2(m) => m.libraries.iter().map(|l| &l.library).collect(),
+        }
+    }
+
+    fn blobs(&self) -> &[ManifestBlob] {
+        match self {
+            Self::V1(m) => &m.blobs,
+            Self::V2(m) => &m.blobs,
+        }
+    }
+
+    fn bytes(&self, limits: &Limits) -> R<Vec<u8>> {
+        Ok(match self {
+            Self::V1(m) => m.to_canonical_bytes(limits)?,
+            Self::V2(m) => m.to_canonical_bytes(limits)?,
+        })
+    }
+}
+
+enum Builder {
+    V1(ManifestBuilder),
+    V2(ManifestBuilderV2),
+}
+
+impl Builder {
+    fn add(&mut self, source: SnapshotSource<'_>, limits: &Limits) -> R<(LibraryId, u32)> {
+        Ok(match self {
+            Self::V1(b) => (b.add_snapshot(source, limits)?.source_library_id, 1),
+            Self::V2(b) => {
+                let l = b.add_snapshot(source, limits)?;
+                (l.library.source_library_id, l.snapshot_version)
+            }
+        })
+    }
+
+    fn finish(self, limits: &Limits) -> R<ExportManifest> {
+        Ok(match self {
+            Self::V1(b) => ExportManifest::V1(b.finish(limits)?),
+            Self::V2(b) => ExportManifest::V2(b.finish(limits)?),
+        })
+    }
+}
+
 /// Optional bounds of [`export_backup_with`]. The default bounds nothing beyond `Limits`
 /// (what [`export_backup`] and the command-line tool use).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,10 +193,49 @@ pub fn export_backup_with(
     limits: &Limits,
     options: &ExportOptions,
 ) -> R<ExportReport> {
+    let (manifest, archive_bytes, archive_sha256) =
+        export_inner(source, destination, limits, options, false)?;
+    let ExportManifest::V1(manifest) = manifest else {
+        unreachable!("V1 export")
+    };
+    Ok(ExportReport {
+        path: destination.to_path_buf(),
+        manifest,
+        archive_bytes,
+        archive_sha256,
+    })
+}
+
+pub fn export_backup_versioned(
+    source: &dyn ReadOnlySource,
+    destination: &Path,
+    limits: &Limits,
+    options: &ExportOptions,
+) -> R<VersionedExportReport> {
+    let (manifest, archive_bytes, archive_sha256) =
+        export_inner(source, destination, limits, options, true)?;
+    let ExportManifest::V2(manifest) = manifest else {
+        unreachable!("V2 export")
+    };
+    Ok(VersionedExportReport {
+        path: destination.to_path_buf(),
+        manifest,
+        archive_bytes,
+        archive_sha256,
+    })
+}
+
+fn export_inner(
+    source: &dyn ReadOnlySource,
+    destination: &Path,
+    limits: &Limits,
+    options: &ExportOptions,
+    versioned: bool,
+) -> R<(ExportManifest, u64, Sha256Hex)> {
     let (dir, file_name) = check_destination(destination)?;
     let staging = Staging::create(&dir, &file_name, options.max_staging_bytes)?;
-    let manifest = fetch_all(source, &staging, limits)?;
-    let manifest_bytes = manifest.to_canonical_bytes(limits)?;
+    let manifest = fetch_all(source, &staging, limits, versioned)?;
+    let manifest_bytes = manifest.bytes(limits)?;
     let archive = staging.path("archive.zip");
     // A refused ZIP write surfaces through the ZIP writer as an I/O error: report the limit.
     write_zip(&archive, &staging, &manifest, &manifest_bytes)
@@ -144,12 +244,7 @@ pub fn export_backup_with(
     let (archive_bytes, archive_sha256) = hash_file(&archive)?;
     publish(&archive, destination, &dir)?;
     drop(staging);
-    Ok(ExportReport {
-        path: destination.to_path_buf(),
-        manifest,
-        archive_bytes,
-        archive_sha256,
-    })
+    Ok((manifest, archive_bytes, archive_sha256))
 }
 
 // ----------------------------------------------------------------------------- destination
@@ -328,9 +423,9 @@ impl Drop for Staging {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LibraryList {
+struct LibraryList<T> {
     v: u32,
-    libraries: Vec<LibraryRow>,
+    libraries: Vec<T>,
 }
 
 /// Only `library_id` is used. The head and counts describe the moment of listing; each
@@ -348,6 +443,18 @@ struct LibraryRow {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct LibraryRowV2 {
+    library_id: LibraryId,
+    head_server_seq: u64,
+    snapshot_sha256: Sha256Hex,
+    notebook_count: u64,
+    page_count: u64,
+    snapshot_version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnapshotResponse<'a> {
     library_id: LibraryId,
     through_server_seq: u64,
@@ -360,25 +467,53 @@ fn fetch_all(
     source: &dyn ReadOnlySource,
     staging: &Staging,
     limits: &Limits,
-) -> R<BackupManifestV1> {
+    versioned: bool,
+) -> R<ExportManifest> {
     let list_cap =
         LIST_BASE_BYTES.saturating_add(LIST_ROW_BYTES.saturating_mul(limits.max_libraries as u64));
-    let list_bytes = get_bounded(source, "/v1/libraries", list_cap)?;
-    let list: LibraryList = serde_json::from_slice(&list_bytes).map_err(|e| {
+    let list_path = if versioned {
+        "/v1/libraries?protocol=2"
+    } else {
+        "/v1/libraries"
+    };
+    let list_bytes = get_bounded(source, list_path, list_cap)?;
+    let malformed = |e: serde_json::Error| {
+        ExportError::new(ExportErrorKind::Malformed, format!("GET {list_path}: {e}"))
+    };
+    let invalid_list = || {
         ExportError::new(
             ExportErrorKind::Malformed,
-            format!("GET /v1/libraries: {e}"),
+            format!("GET {list_path}: unsupported list version"),
         )
-    })?;
-    if list.v != 1 {
-        return Err(ExportError::new(
-            ExportErrorKind::Malformed,
-            format!("GET /v1/libraries: unsupported list version {}", list.v),
-        ));
-    }
-    let mut ids: Vec<LibraryId> = list.libraries.iter().map(|l| l.library_id).collect();
-    ids.sort();
-    if ids.windows(2).any(|w| w[0] == w[1]) {
+    };
+    let mut ids: Vec<(LibraryId, u32)> = if versioned {
+        let list: LibraryList<LibraryRowV2> =
+            serde_json::from_slice(&list_bytes).map_err(malformed)?;
+        if list.v != 2
+            || list
+                .libraries
+                .iter()
+                .any(|l| !matches!(l.snapshot_version, 1 | 2))
+        {
+            return Err(invalid_list());
+        }
+        list.libraries
+            .into_iter()
+            .map(|l| (l.library_id, l.snapshot_version))
+            .collect()
+    } else {
+        let list: LibraryList<LibraryRow> =
+            serde_json::from_slice(&list_bytes).map_err(malformed)?;
+        if list.v != 1 {
+            return Err(invalid_list());
+        }
+        list.libraries
+            .into_iter()
+            .map(|l| (l.library_id, 1))
+            .collect()
+    };
+    ids.sort_by_key(|(id, _)| *id);
+    if ids.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(ExportError::new(
             ExportErrorKind::Malformed,
             "GET /v1/libraries lists a library twice",
@@ -397,9 +532,17 @@ fn fetch_all(
         ));
     }
 
-    let mut builder = ManifestBuilder::new();
-    for id in &ids {
-        let path = format!("/v1/libraries/{id}/snapshot");
+    let mut builder = if versioned {
+        Builder::V2(ManifestBuilderV2::new())
+    } else {
+        Builder::V1(ManifestBuilder::new())
+    };
+    for (id, listed_version) in &ids {
+        let path = if versioned {
+            format!("/v1/libraries/{id}/snapshot?protocol=2")
+        } else {
+            format!("/v1/libraries/{id}/snapshot")
+        };
         let body = get_bounded(
             source,
             &path,
@@ -427,20 +570,23 @@ fn fetch_all(
                 ),
             ));
         }
-        let entry = builder.add_snapshot(
+        let (entry_id, snapshot_version) = builder.add(
             SnapshotSource {
                 through_server_seq: resp.through_server_seq,
                 canonical_bytes: bytes,
             },
             limits,
         )?;
-        if entry.source_library_id != *id {
+        if entry_id != *id {
             return Err(ExportError::new(
                 ExportErrorKind::Backup(BackupErrorCode::LibraryMismatch),
-                format!(
-                    "snapshot of library {id} is library {}",
-                    entry.source_library_id
-                ),
+                format!("snapshot of library {id} is library {entry_id}"),
+            ));
+        }
+        if snapshot_version < *listed_version {
+            return Err(ExportError::new(
+                ExportErrorKind::Backup(BackupErrorCode::UnsupportedVersion),
+                format!("library {id}: snapshot version regressed after enumeration"),
             ));
         }
         staging.charge(bytes.len() as u64)?;
@@ -449,7 +595,7 @@ fn fetch_all(
     let manifest = builder.finish(limits)?;
     // The blobs' declared sizes are known now: refuse before downloading any of them.
     let declared = manifest
-        .blobs
+        .blobs()
         .iter()
         .fold(0u64, |a, b| a.saturating_add(b.byte_len));
     let budget = &staging.budget;
@@ -460,7 +606,7 @@ fn fetch_all(
         budget.exceeded.set(true);
         return Err(budget.error());
     }
-    for blob in &manifest.blobs {
+    for blob in manifest.blobs() {
         fetch_blob(source, staging, blob)?;
     }
     Ok(manifest)
@@ -591,7 +737,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> R<()> {
 fn write_zip(
     archive: &Path,
     staging: &Staging,
-    manifest: &BackupManifestV1,
+    manifest: &ExportManifest,
     manifest_bytes: &[u8],
 ) -> R<()> {
     let file = Charged {
@@ -610,14 +756,14 @@ fn write_zip(
     zip.start_file(EntryPath::Manifest.to_path(), opts)
         .map_err(zerr)?;
     zip.write_all(manifest_bytes).map_err(io_err("write ZIP"))?;
-    for l in &manifest.libraries {
+    for l in manifest.libraries() {
         zip.start_file(EntryPath::Snapshot(l.source_library_id).to_path(), opts)
             .map_err(zerr)?;
         let mut f = File::open(staging.snapshot(&l.source_library_id))
             .map_err(io_err("read staged snapshot"))?;
         io::copy(&mut f, &mut zip).map_err(io_err("write ZIP"))?;
     }
-    for b in &manifest.blobs {
+    for b in manifest.blobs() {
         zip.start_file(EntryPath::Blob(b.sha256.clone()).to_path(), opts)
             .map_err(zerr)?;
         let mut f = File::open(staging.blob(&b.sha256)).map_err(io_err("read staged blob"))?;
@@ -668,7 +814,7 @@ impl Seek for Charged<'_> {
 /// every entry through `BackupVerifier` (streamed; CRCs are checked by the ZIP reader).
 fn verify_zip(
     archive: &Path,
-    manifest: &BackupManifestV1,
+    manifest: &ExportManifest,
     manifest_bytes: &[u8],
     limits: &Limits,
 ) -> R<()> {
@@ -680,13 +826,13 @@ fn verify_zip(
     let mut expected = vec![EntryPath::Manifest];
     expected.extend(
         manifest
-            .libraries
+            .libraries()
             .iter()
             .map(|l| EntryPath::Snapshot(l.source_library_id)),
     );
     expected.extend(
         manifest
-            .blobs
+            .blobs()
             .iter()
             .map(|b| EntryPath::Blob(b.sha256.clone())),
     );
@@ -717,22 +863,45 @@ fn verify_zip(
             "ZIP manifest differs from the generated manifest",
         ));
     }
-    let mut v = BackupVerifier::new(&read_manifest, limits)?;
-    for (i, want) in expected.iter().enumerate().skip(1) {
-        let entry = zip.by_index(i).map_err(zerr)?;
-        match want {
-            EntryPath::Snapshot(id) => {
-                v.add_snapshot(*id, entry)?;
+    match manifest {
+        ExportManifest::V1(manifest) => {
+            let mut v = BackupVerifier::new(&read_manifest, limits)?;
+            for (i, want) in expected.iter().enumerate().skip(1) {
+                let entry = zip.by_index(i).map_err(zerr)?;
+                match want {
+                    EntryPath::Snapshot(id) => {
+                        v.add_snapshot(*id, entry)?;
+                    }
+                    EntryPath::Blob(sha) => v.verify_blob(sha, entry)?,
+                    EntryPath::Manifest => unreachable!("manifest is entry 0"),
+                }
             }
-            EntryPath::Blob(sha) => v.verify_blob(sha, entry)?,
-            EntryPath::Manifest => unreachable!("manifest is entry 0"),
+            if v.finish()?.manifest() != manifest {
+                return Err(ExportError::new(
+                    ExportErrorKind::Io,
+                    "verified manifest differs",
+                ));
+            }
         }
-    }
-    if v.finish()?.manifest() != manifest {
-        return Err(ExportError::new(
-            ExportErrorKind::Io,
-            "verified manifest differs",
-        ));
+        ExportManifest::V2(manifest) => {
+            let mut v = BackupVerifierV2::new(&read_manifest, limits)?;
+            for (i, want) in expected.iter().enumerate().skip(1) {
+                let entry = zip.by_index(i).map_err(zerr)?;
+                match want {
+                    EntryPath::Snapshot(id) => {
+                        v.add_snapshot(*id, entry)?;
+                    }
+                    EntryPath::Blob(sha) => v.verify_blob(sha, entry)?,
+                    EntryPath::Manifest => unreachable!("manifest is entry 0"),
+                }
+            }
+            if v.finish()?.manifest() != manifest {
+                return Err(ExportError::new(
+                    ExportErrorKind::Io,
+                    "verified manifest differs",
+                ));
+            }
+        }
     }
     Ok(())
 }
