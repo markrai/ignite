@@ -383,6 +383,23 @@ previous experimental authoring primitive is retained for compatibility with
 its isolated tests; the production integration must use the strict entry
 point. No existing production session is switched to V2 in this checkpoint.
 
+### NF.2b.2c.2b.3b.2 negotiated browser session
+
+The explicit versioned session serializes authoring and bounded synchronization
+passes. Each pass verifies and publishes a captured head before selecting the
+next exact V2 batch, recovers lost ACKs before retrying, checks the server gate,
+and refreshes verified history after upload. It exposes the reducer's pending
+projection and uses the existing transport and optional cross-tab Web Lock.
+Definitive refusals are recorded only while the same original row is still
+pending, avoiding stale refusal races. Transient failures retain original
+bytes; callers schedule retry and close waits for already queued work.
+The session requires an explicit successful refresh before authoring and
+invalidates its cached head on a failed synchronization pass.
+
+This is the opt-in session boundary, not an application shell or UI switch.
+Automatic retry scheduling, offline re-entry, scalable incremental replay and
+Kindle runtime integration remain outstanding.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -406,7 +423,7 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.2: Kindle versioned journal and restart contract (this checkpoint).
 - NF.2b.2c.2b.3a: verified confirmed replay and negotiated browser catch-up (this checkpoint).
 - NF.2b.2c.2b.3b.1: durable browser checkpoints and ACK provenance (this checkpoint).
-- NF.2b.2c.2b.3b.2: negotiated browser push and session integration.
+- NF.2b.2c.2b.3b.2: negotiated browser push and explicit session boundary (this checkpoint).
 - NF.2b.2c.2b.3b.3: Kindle verified checkpoint and runtime integration.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).

@@ -1,3 +1,5 @@
+import { VersionedSyncSession } from "../src/replica/coordinator";
+import type { FetchLike } from "../src/api/readOnlyApi";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ReplicaStore, DB_NAME } from "../src/replica/store";
@@ -300,6 +302,128 @@ describe("durable verified checkpoint publication", () => {
     const final = verified(b, rec.replica_id, [first, second]);
     await store.publishVerifiedCheckpoint(LIB, final.head, final.checkpoint, false);
     expect((await store.versionedRows(LIB)).accepted).toEqual([]);
+    store.close();
+  });
+});
+
+function sessionServer(b: ProtocolBridge, replicaId: string) {
+  const initial = verified(b, replicaId);
+  const rows: VersionedOutboxRow[] = [];
+  const expected: VersionedOutboxRow[] = [];
+  const posts: string[] = [];
+  let gate = true;
+  let fault: "lost" | "refuse" | null = null;
+  const fetchFn: FetchLike = async (path, init) => {
+    const root = `/v1/libraries/${LIB}`;
+    const current = verified(b, replicaId, rows);
+    if (path === `${root}?protocol=2`) {
+      return new Response(JSON.stringify({
+        ...current.head, head_server_seq: rows.length, accept_nested_folders: gate,
+      }));
+    }
+    if (path === `${root}/genesis?protocol=2`) {
+      return new Response(`{"library_id":"${LIB}","genesis_sha256":"${initial.head.genesis_sha256}","snapshot":${initial.checkpoint.snapshot}}`);
+    }
+    if (init.method === "GET" && path.startsWith(`${root}/operations?protocol=2&`)) {
+      const params = new URLSearchParams(path.split("?")[1]);
+      const after = Number(params.get("after"));
+      const limit = Number(params.get("limit"));
+      const entries = rows.slice(after, after + limit).map((row, i) =>
+        `{"server_seq":${after + i + 1},"envelope":${row.envelope}}`,
+      );
+      return new Response(`{"library_id":"${LIB}","head_server_seq":${rows.length},"operations":[${entries.join(",")}],"next_after":${after + entries.length}}`);
+    }
+    if (path === `${root}/operations?protocol=2` && init.method === "POST") {
+      posts.push(String(init.body));
+      expect(init.body).toBe(`{"envelopes":[${expected.map((row) => row.envelope).join(",")}]}`);
+      const failure = fault;
+      fault = null;
+      if (failure === "refuse") {
+        return new Response(JSON.stringify({ error: "invalid_operation", message: "refused", envelope_index: 0 }), { status: 422 });
+      }
+      const results = expected.splice(0).map((row) => {
+        rows.push(row);
+        return { operation_id: row.operation_id, server_seq: rows.length, outcome: "applied", duplicate: false };
+      });
+      if (failure === "lost") throw new Error("ACK lost");
+      return new Response(JSON.stringify({ library_id: LIB, head_server_seq: rows.length, results }));
+    }
+    throw new Error("unexpected request");
+  };
+  return {
+    fetchFn, expected, posts,
+    gate: (enabled: boolean) => { gate = enabled; },
+    fail: (kind: "lost" | "refuse") => { fault = kind; },
+  };
+}
+
+describe("explicit negotiated versioned session", () => {
+  it("recovers a lost ACK before attempting another POST, including across restart", async () => {
+    const { idb, b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const make = (storage: ReplicaStore) => new VersionedSyncSession({
+      store: storage, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    const first = make(store);
+    await expect(first.commit(nested)).rejects.toMatchObject({ code: "checkpoint_required" });
+    await first.synchronize();
+    const row = await first.commit(nested);
+    server.expected.push(row);
+    server.fail("lost");
+    await expect(first.synchronize()).rejects.toThrow("unreachable");
+    expect((await store.versionedRows(LIB)).outbox).toEqual([row]);
+    await first.close();
+    store.close();
+    const reopened = await ReplicaStore.openVersioned(idb);
+    const next = make(reopened);
+    const state = await next.synchronize();
+    expect(state.pending).toBe(0);
+    expect(state.accepted).toBe(0);
+    expect(state.projection.snapshot_version).toBe(2);
+    expect(server.posts).toHaveLength(1);
+    await next.close();
+    reopened.close();
+  });
+
+  it("keeps pending bytes while the gate is off and confirms them when reenabled", async () => {
+    const { b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const session = new VersionedSyncSession({
+      store, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    await session.synchronize();
+    const row = await session.commit(nested);
+    server.expected.push(row);
+    server.gate(false);
+    expect((await session.synchronize()).pending).toBe(1);
+    expect(server.posts).toEqual([]);
+    await expect(session.commit(nested)).rejects.toMatchObject({ code: "checkpoint_required" });
+    server.gate(true);
+    expect((await session.synchronize()).pending).toBe(0);
+    expect(server.posts).toHaveLength(1);
+    await session.close();
+    store.close();
+  });
+
+  it("persists a definitive refusal without replacing or dropping the original row", async () => {
+    const { b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const session = new VersionedSyncSession({
+      store, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    await session.synchronize();
+    const row = await session.commit(nested);
+    server.expected.push(row);
+    server.fail("refuse");
+    await expect(session.synchronize()).rejects.toMatchObject({ status: 422 });
+    const state = await store.versionedRows(LIB);
+    expect(state.outbox).toEqual([row]);
+    expect(state.replica?.conflict?.operation_id).toBe(row.operation_id);
+    await expect(session.synchronize()).rejects.toMatchObject({ code: "conflict" });
+    await session.retryAfterConflict();
+    expect((await session.synchronize()).pending).toBe(0);
+    expect(server.posts[1]).toBe(server.posts[0]);
+    await session.close();
     store.close();
   });
 });

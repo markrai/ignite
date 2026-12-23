@@ -15,7 +15,9 @@
 // where available, and tabs nudge each other over a BroadcastChannel. Duplicate sends from two
 // tabs are harmless (server dedup; ACK recording is idempotent).
 
-import { MAX_BATCH, RefusedError, ReplicaUnauthorizedError, TransientError, type ReplicaApi } from "../api/replicaApi";
+import { MAX_BATCH, RefusedError, ReplicaUnauthorizedError, TransientError, createReplicaApi, type ReplicaApi } from "../api/replicaApi";
+import { fetchVerifiedCheckpoint, type FetchLike, type NegotiatedLibraryHead } from "../api/readOnlyApi";
+import type { ProtocolBridge, ReplicaProjection } from "../wasm/bridge";
 import type { SyncStroke, SyncText } from "../model/types";
 import { fromSeq20, REPLICA_SEQUENCE_EXHAUSTED, toSeq20 } from "./seq";
 import {
@@ -37,6 +39,8 @@ import {
   type ReplicaStore,
   type SetPageBackgroundIntent,
   type StructureIntent,
+  type VersionedDraft,
+  type VersionedOutboxRow,
 } from "./store";
 
 /** Keep each POST body well under the server's 4 MiB JSON limit. */
@@ -429,5 +433,153 @@ export class SyncCoordinator {
     await this.d.store.setConflict(this.d.libraryId, null);
     await this.reload();
     this.kick();
+  }
+}
+
+export interface VersionedSessionDeps {
+  store: ReplicaStore;
+  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
+  libraryId: string;
+  token: string | null;
+  requestActivation: boolean;
+  fetchFn?: FetchLike;
+  locks?: LocksLike | null;
+}
+
+export interface VersionedSessionState {
+  head: NegotiatedLibraryHead;
+  projection: ReplicaProjection;
+  pending: number;
+  accepted: number;
+}
+
+export class VersionedSyncSession {
+  private head: NegotiatedLibraryHead | null = null;
+  private closed = false;
+  private queue: Promise<unknown> = Promise.resolve();
+  private readonly api: ReplicaApi;
+
+  constructor(private readonly d: VersionedSessionDeps) {
+    this.api = createReplicaApi(d.token, d.fetchFn, 2);
+  }
+
+  private serial<T>(body: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new StoreError("session_closed", "Replica session is closed."));
+    const run = this.queue.then(body);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.queue;
+    this.head = null;
+  }
+
+  private async refresh(): Promise<NegotiatedLibraryHead> {
+    const { store, libraryId, bridge, token, fetchFn, requestActivation } = this.d;
+    const rec = await store.ensureReplica(libraryId, () => bridge.mintId("replica"));
+    if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
+    const result = await fetchVerifiedCheckpoint(token, libraryId, bridge, fetchFn, rec.replica_id);
+    await store.publishVerifiedCheckpoint(libraryId, result.head, result.checkpoint, requestActivation);
+    return result.head;
+  }
+
+  private async view(head: NegotiatedLibraryHead): Promise<VersionedSessionState> {
+    const { store, libraryId, bridge } = this.d;
+    const { replica, outbox, accepted } = await store.versionedRows(libraryId);
+    const checkpoint = replica?.verified_checkpoint;
+    if (!replica || replica.wire_version !== 2 || !checkpoint || replica.conflict ||
+        checkpoint.genesis_sha256 !== head.genesis_sha256 ||
+        checkpoint.snapshot_sha256 !== head.snapshot_sha256 ||
+        fromSeq20(checkpoint.confirmed_through) !== head.head_server_seq ||
+        checkpoint.snapshot_version !== head.snapshot_version) {
+      throw new StoreError("stale_confirmed_state", "Refresh the verified replica session.");
+    }
+    const projection = bridge.projectReplicaPending({
+      snapshot_version: checkpoint.snapshot_version,
+      snapshot: checkpoint.snapshot,
+      history: checkpoint.history,
+      confirmed_through: checkpoint.confirmed_through,
+      replica_id: replica.replica_id,
+      rows: [
+        ...accepted.map((row) => ({ envelope: row.envelope, accepted_server_seq: row.server_seq })),
+        ...outbox.map((row) => ({ envelope: row.envelope })),
+      ],
+    });
+    return { head, projection, pending: outbox.length, accepted: accepted.length };
+  }
+
+  synchronize(): Promise<VersionedSessionState> {
+    return this.serial(async () => {
+      this.head = null;
+      const run = async () => {
+        const { store, libraryId } = this.d;
+        let head = await this.refresh();
+        const { replica, outbox } = await store.versionedRows(libraryId);
+        if (!replica || replica.wire_version !== 2 || replica.conflict) {
+          throw new StoreError("conflict", "Replica is not ready to synchronize.");
+        }
+        const batch: VersionedOutboxRow[] = [];
+        if (head.accept_nested_folders) {
+          let bytes = 16;
+          let expected = fromSeq20(replica.acked_client_seq);
+          for (const row of outbox.slice(0, MAX_BATCH)) {
+            if (fromSeq20(row.client_seq) !== expected + 1n || !row.envelope.startsWith('{"v":2,')) {
+              throw new StoreError("outbox_gap", "Invalid versioned outbox sequence or envelope.");
+            }
+            const size = new TextEncoder().encode(row.envelope).byteLength + 1;
+            if (bytes + size > MAX_BATCH_BYTES) {
+              if (batch.length === 0) throw new StoreError("batch_too_large", "The queued operation exceeds the upload limit.");
+              break;
+            }
+            batch.push(row);
+            bytes += size;
+            expected += 1n;
+          }
+        }
+        if (batch.length) {
+          try {
+            const ack = await this.api.submit(libraryId, batch);
+            if (ack.results.some((result) => result.server_seq > ack.head_server_seq)) {
+              throw new StoreError("ack_mismatch", "Acknowledgement exceeds server head.");
+            }
+            await store.recordVersionedAcks(libraryId, batch.map((row, i) => ({
+              client_seq: row.client_seq, operation_id: row.operation_id, server_seq: ack.results[i]!.server_seq,
+            })));
+          } catch (error) {
+            if (error instanceof RefusedError && error.status !== 200) {
+              const index = error.envelopeIndex;
+              const row = batch[index !== null && index >= 0 && index < batch.length ? index : 0]!;
+              await store.markVersionedRefusal(libraryId, row, {
+                client_seq: row.client_seq, operation_id: row.operation_id,
+                status: error.status, code: error.code, message: error.message,
+              });
+            }
+            throw error;
+          }
+          head = await this.refresh();
+        }
+        const state = await this.view(head);
+        this.head = head;
+        return state;
+      };
+      return this.d.locks ? this.d.locks.request(`scribe-web-sync:${this.d.libraryId}`, run) : run();
+    });
+  }
+
+  commit(draft: VersionedDraft): Promise<VersionedOutboxRow> {
+    return this.serial(async () => {
+      const head = this.head;
+      if (!head?.accept_nested_folders) throw new StoreError("checkpoint_required", "Refresh an enabled verified session before writing.");
+      return this.d.store.commitVerifiedVersionedOp(this.d.libraryId, draft, head, this.d.bridge);
+    });
+  }
+
+  async retryAfterConflict(): Promise<void> {
+    await this.serial(async () => {
+      this.head = null;
+      await this.d.store.setConflict(this.d.libraryId, null, 2);
+    });
   }
 }
