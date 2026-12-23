@@ -161,115 +161,123 @@ impl BackupManifestV1 {
                 ),
             );
         }
-        if self.libraries.is_empty() {
+        validate_entries(&self.libraries, &self.blobs, limits)
+    }
+}
+
+pub(crate) fn validate_entries(
+    libraries: &[ManifestLibrary],
+    blobs: &[ManifestBlob],
+    limits: &Limits,
+) -> Result<()> {
+    if libraries.is_empty() {
+        return fail(
+            C::InvalidManifest,
+            "a backup must contain at least one library",
+        );
+    }
+    if libraries.len() > limits.max_libraries {
+        return fail(
+            C::LimitExceeded,
+            format!(
+                "{} libraries (limit {})",
+                libraries.len(),
+                limits.max_libraries
+            ),
+        );
+    }
+    let mut total = 0u64;
+    for (i, l) in libraries.iter().enumerate() {
+        if let Some(prev) = i.checked_sub(1).map(|p| &libraries[p]) {
+            if prev.source_library_id == l.source_library_id {
+                return fail(
+                    C::DuplicateEntry,
+                    format!("library {} is listed twice", l.source_library_id),
+                );
+            }
+            if prev.source_library_id > l.source_library_id {
+                return fail(
+                    C::InvalidManifest,
+                    "libraries must be strictly ascending by source_library_id",
+                );
+            }
+        }
+        if l.source_snapshot_bytes == 0 {
             return fail(
                 C::InvalidManifest,
-                "a backup must contain at least one library",
+                format!("library {} has an empty snapshot", l.source_library_id),
             );
         }
-        if self.libraries.len() > limits.max_libraries {
+        if l.source_snapshot_bytes > limits.max_snapshot_bytes {
             return fail(
                 C::LimitExceeded,
                 format!(
-                    "{} libraries (limit {})",
-                    self.libraries.len(),
-                    limits.max_libraries
+                    "snapshot of library {} is {} bytes (limit {})",
+                    l.source_library_id, l.source_snapshot_bytes, limits.max_snapshot_bytes
                 ),
             );
         }
-        let mut total = 0u64;
-        for (i, l) in self.libraries.iter().enumerate() {
-            if let Some(prev) = i.checked_sub(1).map(|p| &self.libraries[p]) {
-                if prev.source_library_id == l.source_library_id {
-                    return fail(
-                        C::DuplicateEntry,
-                        format!("library {} is listed twice", l.source_library_id),
-                    );
-                }
-                if prev.source_library_id > l.source_library_id {
-                    return fail(
-                        C::InvalidManifest,
-                        "libraries must be strictly ascending by source_library_id",
-                    );
-                }
+        total = total
+            .checked_add(l.source_snapshot_bytes)
+            .filter(|t| *t <= limits.max_total_snapshot_bytes)
+            .ok_or_else(|| {
+                err(
+                    C::LimitExceeded,
+                    format!(
+                        "snapshots exceed {} bytes in total",
+                        limits.max_total_snapshot_bytes
+                    ),
+                )
+            })?;
+    }
+    if blobs.len() > limits.max_blobs {
+        return fail(
+            C::LimitExceeded,
+            format!("{} blobs (limit {})", blobs.len(), limits.max_blobs),
+        );
+    }
+    let mut total = 0u64;
+    for (i, b) in blobs.iter().enumerate() {
+        if let Some(prev) = i.checked_sub(1).map(|p| &blobs[p]) {
+            if prev.sha256 == b.sha256 {
+                return fail(
+                    C::DuplicateEntry,
+                    format!("blob {} is listed twice", b.sha256),
+                );
             }
-            if l.source_snapshot_bytes == 0 {
+            if prev.sha256 > b.sha256 {
                 return fail(
                     C::InvalidManifest,
-                    format!("library {} has an empty snapshot", l.source_library_id),
+                    "blobs must be strictly ascending by sha256",
                 );
             }
-            if l.source_snapshot_bytes > limits.max_snapshot_bytes {
-                return fail(
-                    C::LimitExceeded,
-                    format!(
-                        "snapshot of library {} is {} bytes (limit {})",
-                        l.source_library_id, l.source_snapshot_bytes, limits.max_snapshot_bytes
-                    ),
-                );
-            }
-            total = total
-                .checked_add(l.source_snapshot_bytes)
-                .filter(|t| *t <= limits.max_total_snapshot_bytes)
-                .ok_or_else(|| {
-                    err(
-                        C::LimitExceeded,
-                        format!(
-                            "snapshots exceed {} bytes in total",
-                            limits.max_total_snapshot_bytes
-                        ),
-                    )
-                })?;
         }
-        if self.blobs.len() > limits.max_blobs {
+        if b.byte_len == 0 {
+            return fail(C::InvalidManifest, format!("blob {} is empty", b.sha256));
+        }
+        if b.byte_len > limits.max_blob_bytes {
             return fail(
                 C::LimitExceeded,
-                format!("{} blobs (limit {})", self.blobs.len(), limits.max_blobs),
+                format!(
+                    "blob {} is {} bytes (limit {})",
+                    b.sha256, b.byte_len, limits.max_blob_bytes
+                ),
             );
         }
-        let mut total = 0u64;
-        for (i, b) in self.blobs.iter().enumerate() {
-            if let Some(prev) = i.checked_sub(1).map(|p| &self.blobs[p]) {
-                if prev.sha256 == b.sha256 {
-                    return fail(
-                        C::DuplicateEntry,
-                        format!("blob {} is listed twice", b.sha256),
-                    );
-                }
-                if prev.sha256 > b.sha256 {
-                    return fail(
-                        C::InvalidManifest,
-                        "blobs must be strictly ascending by sha256",
-                    );
-                }
-            }
-            if b.byte_len == 0 {
-                return fail(C::InvalidManifest, format!("blob {} is empty", b.sha256));
-            }
-            if b.byte_len > limits.max_blob_bytes {
-                return fail(
+        total = total
+            .checked_add(b.byte_len)
+            .filter(|t| *t <= limits.max_total_blob_bytes)
+            .ok_or_else(|| {
+                err(
                     C::LimitExceeded,
                     format!(
-                        "blob {} is {} bytes (limit {})",
-                        b.sha256, b.byte_len, limits.max_blob_bytes
+                        "blobs exceed {} bytes in total",
+                        limits.max_total_blob_bytes
                     ),
-                );
-            }
-            total = total
-                .checked_add(b.byte_len)
-                .filter(|t| *t <= limits.max_total_blob_bytes)
-                .ok_or_else(|| {
-                    err(
-                        C::LimitExceeded,
-                        format!(
-                            "blobs exceed {} bytes in total",
-                            limits.max_total_blob_bytes
-                        ),
-                    )
-                })?;
-        }
-        Ok(())
+                )
+            })?;
     }
+    Ok(())
 }
 
 /// Incremental [`BackupManifestV1`] construction for bounded-memory producers: each snapshot is
