@@ -20,8 +20,8 @@ use sync_protocol::{
     global_stroke_id, reconcile_identity, sha256_hex, snapshot_sha256, BackgroundEncoding,
     BackgroundFormat, BackgroundRef, IdentityFileV1, LiveLayout, PageId, PageSpace,
     PressureCurveRef, Reconciled, RenderProfileRef, ReplicaId, ReplicaStateV1, Sha256Hex,
-    SnapshotNotebook, SnapshotPage, StrokeStyle, SyncPoint, SyncSnapshotV1, SyncStroke,
-    REPLICA_STATE_FILE, SNAPSHOT_VERSION,
+    SnapshotNotebook, SnapshotPage, StrokeStyle, SyncPoint, SyncSnapshotV1, SyncSnapshotV2,
+    SyncStroke, NESTED_SNAPSHOT_VERSION, REPLICA_STATE_FILE, SNAPSHOT_VERSION,
 };
 use uuid::Uuid;
 
@@ -638,6 +638,61 @@ fn build_snapshot_inner(
         identity.library_id,
         &repo.manifest().notebook_ids,
     );
+    let notebooks = snapshot_notebooks(
+        &repo,
+        &layout,
+        identity,
+        &members,
+        persist_background_identity,
+        skip_unbound,
+    )?;
+    let snap = SyncSnapshotV1 {
+        v: SNAPSHOT_VERSION,
+        library_id: identity.library_id,
+        page_space: PageSpace::CANONICAL,
+        notebooks,
+        folders,
+    };
+    snap.validate().map_err(|e| {
+        format!(
+            "REFUSE SNAPSHOT: {library}: {e}",
+            library = library_root.display()
+        )
+    })?;
+    Ok(snap)
+}
+
+pub fn build_snapshot_v2_read_only(
+    library_root: &Path,
+    identity: &IdentityFileV1,
+) -> Result<SyncSnapshotV2, String> {
+    use crate::folders::versioned::{read_local, LocalFolders};
+    let (repo, layout) = live_layout(library_root)?;
+    let LocalFolders::V2(data) = read_local(library_root, identity.library_id)? else {
+        return Err("REFUSE SNAPSHOT: versioned local folders required".into());
+    };
+    let (folders, members) =
+        data.snapshot_folders(identity.library_id, &repo.manifest().notebook_ids)?;
+    let notebooks = snapshot_notebooks(&repo, &layout, identity, &members, false, false)?;
+    let snapshot = SyncSnapshotV2 {
+        v: NESTED_SNAPSHOT_VERSION,
+        library_id: identity.library_id,
+        page_space: PageSpace::CANONICAL,
+        notebooks,
+        folders,
+    };
+    snapshot.validate().map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+fn snapshot_notebooks(
+    repo: &LibraryRepository,
+    layout: &LiveLayout,
+    identity: &IdentityFileV1,
+    members: &std::collections::HashMap<String, sync_protocol::FolderId>,
+    persist_background_identity: bool,
+    skip_unbound: bool,
+) -> Result<Vec<SnapshotNotebook>, String> {
     let mut notebooks = Vec::new();
     for (nb_local, page_locals) in &layout.notebooks {
         let notebook_id = match identity.notebook_id(nb_local) {
@@ -682,20 +737,7 @@ fn build_snapshot_inner(
         notebooks.len(),
         notebooks.iter().map(|n| n.pages.len()).sum(),
     );
-    let snap = SyncSnapshotV1 {
-        v: SNAPSHOT_VERSION,
-        library_id: identity.library_id,
-        page_space: PageSpace::CANONICAL,
-        notebooks,
-        folders,
-    };
-    snap.validate().map_err(|e| {
-        format!(
-            "REFUSE SNAPSHOT: {library}: {e}",
-            library = library_root.display()
-        )
-    })?;
-    Ok(snap)
+    Ok(notebooks)
 }
 
 /// One page's canonical snapshot from its durable files.
