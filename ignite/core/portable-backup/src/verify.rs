@@ -11,7 +11,7 @@ use sync_protocol::{
 };
 
 use crate::error::{fail, BackupError, BackupErrorCode as C, Result};
-use crate::manifest::{BackupManifestV1, Limits};
+use crate::manifest::{BackupManifestV1, Limits, ManifestBlob, ManifestLibrary};
 
 const CHUNK: usize = 64 * 1024;
 /// Upper bound on the up-front buffer reservation for one snapshot (it grows past this only
@@ -75,64 +75,89 @@ impl VerifiedBackup {
 #[derive(Debug)]
 pub struct BackupVerifier {
     manifest: BackupManifestV1,
-    /// Library → (manifest index, snapshot verified).
-    libraries: BTreeMap<LibraryId, (usize, bool)>,
-    /// Blob → (declared length, bytes verified).
-    blobs: BTreeMap<Sha256Hex, (u64, bool)>,
-    /// Blobs referenced by verified snapshots.
-    referenced: BTreeMap<Sha256Hex, u64>,
-    failed: bool,
+    state: VerificationState,
 }
 
 impl BackupVerifier {
     pub fn new(manifest_bytes: &[u8], limits: &Limits) -> Result<Self> {
         let manifest = BackupManifestV1::parse(manifest_bytes, limits)?;
-        let libraries = manifest
-            .libraries
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.source_library_id, (i, false)))
-            .collect();
-        let blobs = manifest
-            .blobs
-            .iter()
-            .map(|b| (b.sha256.clone(), (b.byte_len, false)))
-            .collect();
-        Ok(Self {
-            manifest,
-            libraries,
-            blobs,
-            referenced: BTreeMap::new(),
-            failed: false,
-        })
+        let state = VerificationState::new(&manifest.libraries, &manifest.blobs);
+        Ok(Self { manifest, state })
     }
 
     pub fn manifest(&self) -> &BackupManifestV1 {
         &self.manifest
     }
 
-    /// Verify `libraries/<library_id>/snapshot.json`. `library_id` comes from the entry path
-    /// ([`crate::EntryPath::Snapshot`]).
     pub fn add_snapshot<R: Read>(
         &mut self,
         library_id: LibraryId,
         reader: R,
     ) -> Result<VerifiedSnapshot> {
+        let (snapshot, entry) = self.state.add_snapshot(library_id, reader, inspect_snapshot)?;
+        Ok(VerifiedSnapshot {
+            snapshot,
+            source_snapshot_sha256: entry.source_snapshot_sha256,
+            source_through_server_seq: entry.source_through_server_seq,
+        })
+    }
+
+    pub fn verify_blob<R: Read>(&mut self, sha256: &Sha256Hex, reader: R) -> Result<()> {
+        self.state.verify_blob(sha256, reader)
+    }
+
+    pub fn finish(self) -> Result<VerifiedBackup> {
+        self.state.finish()?;
+        Ok(VerifiedBackup {
+            manifest: self.manifest,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct VerificationState {
+    libraries: BTreeMap<LibraryId, (ManifestLibrary, bool)>,
+    blobs: BTreeMap<Sha256Hex, (u64, bool)>,
+    referenced: BTreeMap<Sha256Hex, u64>,
+    failed: bool,
+}
+
+impl VerificationState {
+    pub(crate) fn new(libraries: &[ManifestLibrary], blobs: &[ManifestBlob]) -> Self {
+        Self {
+            libraries: libraries
+                .iter()
+                .map(|l| (l.source_library_id, (l.clone(), false)))
+                .collect(),
+            blobs: blobs
+                .iter()
+                .map(|b| (b.sha256.clone(), (b.byte_len, false)))
+                .collect(),
+            referenced: BTreeMap::new(),
+            failed: false,
+        }
+    }
+
+    pub(crate) fn add_snapshot<R: Read, S>(
+        &mut self,
+        library_id: LibraryId,
+        reader: R,
+        inspect: impl FnOnce(&[u8]) -> Result<Inspected<S>>,
+    ) -> Result<(S, ManifestLibrary)> {
         self.guard()?;
-        let r = self.add_snapshot_inner(library_id, reader);
+        let r = self.add_snapshot_inner(library_id, reader, inspect);
         self.failed |= r.is_err();
         r
     }
 
-    /// Verify `blobs/<sha256>` by streaming its bytes.
-    pub fn verify_blob<R: Read>(&mut self, sha256: &Sha256Hex, reader: R) -> Result<()> {
+    pub(crate) fn verify_blob<R: Read>(&mut self, sha256: &Sha256Hex, reader: R) -> Result<()> {
         self.guard()?;
         let r = self.verify_blob_inner(sha256, reader);
         self.failed |= r.is_err();
         r
     }
 
-    pub fn finish(self) -> Result<VerifiedBackup> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.failed {
             return aborted();
         }
@@ -158,9 +183,7 @@ impl BackupVerifier {
                 );
             }
         }
-        Ok(VerifiedBackup {
-            manifest: self.manifest,
-        })
+        Ok(())
     }
 
     fn guard(&self) -> Result<()> {
@@ -171,24 +194,25 @@ impl BackupVerifier {
         }
     }
 
-    fn add_snapshot_inner<R: Read>(
+    fn add_snapshot_inner<R: Read, S>(
         &mut self,
         library_id: LibraryId,
         reader: R,
-    ) -> Result<VerifiedSnapshot> {
-        let Some(&(index, done)) = self.libraries.get(&library_id) else {
+        inspect: impl FnOnce(&[u8]) -> Result<Inspected<S>>,
+    ) -> Result<(S, ManifestLibrary)> {
+        let Some((entry, done)) = self.libraries.get(&library_id) else {
             return fail(
                 C::UnexpectedEntry,
                 format!("library {library_id} is not listed in the manifest"),
             );
         };
-        if done {
+        if *done {
             return fail(
                 C::DuplicateEntry,
                 format!("snapshot of library {library_id} was supplied twice"),
             );
         }
-        let entry = self.manifest.libraries[index].clone();
+        let entry = entry.clone();
         let bytes = read_exact_declared(reader, entry.source_snapshot_bytes, &library_id)?;
         let sha = sha256_hex(&bytes);
         if sha != entry.source_snapshot_sha256 {
@@ -200,14 +224,14 @@ impl BackupVerifier {
                 ),
             );
         }
-        let ins = inspect_snapshot(&bytes)?;
+        let ins = inspect(&bytes)?;
         drop(bytes);
-        if ins.snapshot.library_id != library_id {
+        if ins.library_id != library_id {
             return fail(
                 C::LibraryMismatch,
                 format!(
                     "snapshot at library path {library_id} is library {}",
-                    ins.snapshot.library_id
+                    ins.library_id
                 ),
             );
         }
@@ -238,12 +262,8 @@ impl BackupVerifier {
             }
         }
         self.referenced.extend(ins.blobs);
-        self.libraries.insert(library_id, (index, true));
-        Ok(VerifiedSnapshot {
-            snapshot: ins.snapshot,
-            source_snapshot_sha256: entry.source_snapshot_sha256,
-            source_through_server_seq: entry.source_through_server_seq,
-        })
+        self.libraries.insert(library_id, (entry.clone(), true));
+        Ok((ins.snapshot, entry))
     }
 
     fn verify_blob_inner<R: Read>(&mut self, sha256: &Sha256Hex, reader: R) -> Result<()> {
@@ -336,8 +356,9 @@ fn read_exact_declared<R: Read>(
     Ok(buf)
 }
 
-pub(crate) struct Inspected {
-    pub snapshot: SyncSnapshotV1,
+pub(crate) struct Inspected<S = SyncSnapshotV1> {
+    pub snapshot: S,
+    pub library_id: LibraryId,
     pub notebooks: u64,
     pub pages: u64,
     /// Referenced background blobs (sha256 → byte length).
@@ -374,9 +395,23 @@ pub(crate) fn inspect_snapshot(bytes: &[u8]) -> Result<Inspected> {
     let snapshot = LibraryState::genesis(snap)
         .map_err(|e| BackupError::new(C::InvalidState, format!("library {id}: {e}")))?
         .snapshot;
+    let (pages, blobs) = inspect_pages(id, &snapshot.notebooks)?;
+    Ok(Inspected {
+        library_id: id,
+        notebooks: snapshot.notebooks.len() as u64,
+        pages,
+        blobs,
+        snapshot,
+    })
+}
+
+pub(crate) fn inspect_pages(
+    id: LibraryId,
+    notebooks: &[sync_protocol::SnapshotNotebook],
+) -> Result<(u64, BTreeMap<Sha256Hex, u64>)> {
     let mut blobs = BTreeMap::new();
     let mut pages = 0u64;
-    for page in snapshot.notebooks.iter().flat_map(|n| &n.pages) {
+    for page in notebooks.iter().flat_map(|n| &n.pages) {
         pages += 1;
         if let BackgroundRef::Blob {
             sha256, byte_len, ..
@@ -392,10 +427,5 @@ pub(crate) fn inspect_snapshot(bytes: &[u8]) -> Result<Inspected> {
             }
         }
     }
-    Ok(Inspected {
-        notebooks: snapshot.notebooks.len() as u64,
-        pages,
-        blobs,
-        snapshot,
-    })
+    Ok((pages, blobs))
 }

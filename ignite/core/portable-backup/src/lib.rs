@@ -35,6 +35,7 @@ mod manifest;
 mod paths;
 mod rekey;
 mod verify;
+mod versioned;
 
 pub use error::{BackupError, BackupErrorCode, Result};
 pub use manifest::{
@@ -44,3 +45,9 @@ pub use manifest::{
 pub use paths::{EntryPath, MANIFEST_PATH, MAX_ENTRY_PATH_LEN};
 pub use rekey::{rekey_library, RestoredSnapshot};
 pub use verify::{BackupVerifier, VerifiedBackup, VerifiedSnapshot};
+
+pub use versioned::{
+    rekey_versioned_library, BackupManifestV2, BackupVerifierV2, ManifestBuilderV2,
+    ManifestLibraryV2, VerifiedBackupV2, VerifiedSnapshotV2, VersionedSnapshot,
+    VERSIONED_BACKUP_FORMAT_VERSION,
+};

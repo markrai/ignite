@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2c.2a versioned snapshot export and materialization. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2c.2b.1 versioned portable backup contract. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -269,6 +269,24 @@ materialization without reallocating existing folder IDs. No live V2 caller,
 automatic migration or backup format change is included. The caller must hold
 the existing exclusive materialization/maintenance authority.
 
+### NF.2c.2b.1 versioned portable backup contract
+
+Backup format 2 explicitly records each library's snapshot version alongside its
+existing source metadata. Mixed V1 and V2 libraries retain their original canonical
+snapshot bytes, hashes and provenance; no flat library is upgraded merely for export.
+The entry paths and content-addressed blob model are unchanged. Format 1 remains
+strictly V1 and its public builder/verifier APIs and serialized format are unchanged.
+The versioned verifier shares bounds, declared-size reads, SHA-256 verification,
+blob streaming, duplicate detection and completeness checks with the V1 verifier.
+It additionally checks the declared per-library version and uses the V2 semantic
+genesis validator for V2 snapshots. Re-keying changes only LibraryId, never parent
+links, folder IDs, notebook membership or page content.
+
+The logical format is opt-in and not yet connected to ZIP export/import or server
+publication. Old backup readers refuse format 2; the existing production backup
+path stays format 1. Coordinated migration and V2 genesis publication still need
+explicit transactional integration before activation.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -293,7 +311,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3: verified client checkpoint and negotiated push integration (depends on NF.2c storage).
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
-- NF.2c.2b: versioned backup/restore and coordinated migration.
+- NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
+- NF.2c.2b.2: archive export/restore integration and coordinated migration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
