@@ -1262,8 +1262,7 @@ impl Store {
                 let snap = SyncSnapshotV1::parse(&genesis)
                     .map_err(|e| StoreError::Internal(e.to_string()))?;
                 LedgerState::Flat(
-                    LibraryState::genesis(snap)
-                        .map_err(|e| StoreError::Internal(e.to_string()))?,
+                    LibraryState::genesis(snap).map_err(|e| StoreError::Internal(e.to_string()))?,
                 )
             }
             NESTED_SNAPSHOT_VERSION => {

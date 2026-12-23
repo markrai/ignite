@@ -3,9 +3,7 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use backup_restore::{
-    restore_backup, restore_backup_versioned, ImportErrorKind, RestoreOptions,
-};
+use backup_restore::{restore_backup, restore_backup_versioned, ImportErrorKind, RestoreOptions};
 use common::*;
 use portable_backup::{BackupManifestV2, Limits, SnapshotSource};
 use scribe_sync_server::{Store, StoreError};
@@ -24,9 +22,10 @@ struct MixedBackup {
 impl MixedBackup {
     fn new() -> Self {
         let backup = Backup::create();
-        let mut nested =
-            SyncSnapshotV2::from_v1(SyncSnapshotV1::parse(&backup.source_snapshot(lib_a())).unwrap())
-                .unwrap();
+        let mut nested = SyncSnapshotV2::from_v1(
+            SyncSnapshotV1::parse(&backup.source_snapshot(lib_a())).unwrap(),
+        )
+        .unwrap();
         nested.folders[1].parent_folder_id = Some(fd(1));
         let flat = SyncSnapshotV1::parse(&backup.source_snapshot(lib_b())).unwrap();
         let a = nested.to_canonical_bytes().unwrap();
@@ -108,13 +107,9 @@ fn versioned_restore_publishes_exact_genesis_and_replays_after_restart() {
     let data = TempDir::new("mixed-restore");
     let store = Store::open(&data.0).unwrap();
     store.accept_nested_folders.store(true, Ordering::SeqCst);
-    let report = restore_backup_versioned(
-        &store,
-        &backup.path,
-        &mapping(),
-        &RestoreOptions::default(),
-    )
-    .unwrap();
+    let report =
+        restore_backup_versioned(&store, &backup.path, &mapping(), &RestoreOptions::default())
+            .unwrap();
     assert_eq!(report.libraries.len(), 2);
     assert_eq!(report.blobs_installed, 2);
     assert_published(&store, &backup);
@@ -152,13 +147,9 @@ fn default_gate_and_legacy_restore_refuse_without_installing_blobs() {
     let data = TempDir::new("mixed-refusal");
     let store = Store::open(&data.0).unwrap();
     let before = observe(&store, &data.0);
-    let err = restore_backup_versioned(
-        &store,
-        &backup.path,
-        &mapping(),
-        &RestoreOptions::default(),
-    )
-    .unwrap_err();
+    let err =
+        restore_backup_versioned(&store, &backup.path, &mapping(), &RestoreOptions::default())
+            .unwrap_err();
     assert_eq!(
         err.kind,
         ImportErrorKind::Store("unsupported_version".into())
@@ -179,13 +170,10 @@ fn failure_after_nested_insert_rolls_back_library_marker_and_blob_index() {
         .hooks
         .fail_bootstrap_many_after_libraries
         .store(1, Ordering::SeqCst);
-    assert!(restore_backup_versioned(
-        &store,
-        &backup.path,
-        &mapping(),
-        &RestoreOptions::default(),
-    )
-    .is_err());
+    assert!(
+        restore_backup_versioned(&store, &backup.path, &mapping(), &RestoreOptions::default(),)
+            .is_err()
+    );
     assert!(store.list_libraries().unwrap().is_empty());
     assert!(store.list_libraries_v2().unwrap().is_empty());
     assert_eq!(store.unindexed_blob_files().unwrap().len(), 2);
@@ -193,13 +181,9 @@ fn failure_after_nested_insert_rolls_back_library_marker_and_blob_index() {
     let store = Store::open(&data.0).unwrap();
     assert!(store.list_libraries().unwrap().is_empty());
     store.accept_nested_folders.store(true, Ordering::SeqCst);
-    let report = restore_backup_versioned(
-        &store,
-        &backup.path,
-        &mapping(),
-        &RestoreOptions::default(),
-    )
-    .unwrap();
+    let report =
+        restore_backup_versioned(&store, &backup.path, &mapping(), &RestoreOptions::default())
+            .unwrap();
     assert_eq!(report.blobs_already_present, 2);
     assert_published(&store, &backup);
 }
@@ -214,24 +198,16 @@ fn commit_uncertainty_preserves_entire_batch_and_refuses_replacement() {
         .hooks
         .fail_bootstrap_many_after_commit
         .store(true, Ordering::SeqCst);
-    let err = restore_backup_versioned(
-        &store,
-        &backup.path,
-        &mapping(),
-        &RestoreOptions::default(),
-    )
-    .unwrap_err();
+    let err =
+        restore_backup_versioned(&store, &backup.path, &mapping(), &RestoreOptions::default())
+            .unwrap_err();
     assert_eq!(err.kind, ImportErrorKind::Store("commit_uncertain".into()));
     drop(store);
     let store = Store::open(&data.0).unwrap();
     assert_published(&store, &backup);
-    let err = restore_backup_versioned(
-        &store,
-        &backup.path,
-        &mapping(),
-        &RestoreOptions::default(),
-    )
-    .unwrap_err();
+    let err =
+        restore_backup_versioned(&store, &backup.path, &mapping(), &RestoreOptions::default())
+            .unwrap_err();
     assert_eq!(err.kind, ImportErrorKind::Conflict);
     assert_published(&store, &backup);
 }
