@@ -8,13 +8,15 @@ use sync_protocol::{
 };
 
 use super::{
-    confirmed, is_within, read_confirmed_state, read_json, write_json, SyncStateV1,
-    APPLY_FILE, CONFIRMED_LOG_FILE, GENESIS_FILE, HISTORY_FILE, INBOX_FILE, LOCK_FILE, OUTBOX_FILE,
-    STATE_FILE, SYNC_STATE_VERSION,
+    confirmed, is_within, read_confirmed_state, read_json, write_json, SyncStateV1, APPLY_FILE,
+    CONFIRMED_LOG_FILE, GENESIS_FILE, HISTORY_FILE, INBOX_FILE, LOCK_FILE, OUTBOX_FILE, STATE_FILE,
+    SYNC_STATE_VERSION,
 };
 use crate::folders::versioned::{migrate_offline, read_local, FoldersFileV2, LocalFolders};
 use crate::folders::{FoldersFileV1, FOLDERS_DIR};
-use crate::sync_local::{build_snapshot_read_only, build_snapshot_v2_read_only, read_identity, SYNC_DIR};
+use crate::sync_local::{
+    build_snapshot_read_only, build_snapshot_v2_read_only, read_identity, SYNC_DIR,
+};
 use crate::sync_verified::{self, RECOVERY_INTENT_FILE, RECOVERY_MAINTENANCE_FILE};
 
 use super::versioned_journal::VERSIONED_EPOCH;
@@ -77,11 +79,7 @@ fn require_empty(dir: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_baseline(
-    root: &Path,
-    dir: &Path,
-    intent: &Intent,
-) -> Result<SyncStateV1, String> {
+fn verify_baseline(root: &Path, dir: &Path, intent: &Intent) -> Result<SyncStateV1, String> {
     let epoch: SyncStateV1 = read_json(&dir.join(STATE_FILE))?;
     let head = &intent.head;
     let mut expected_epoch = intent.epoch.clone();
@@ -118,10 +116,9 @@ fn verify_baseline(
     if present(&dir.join(format!("{CONFIRMED_LOG_FILE}.tmp")))? {
         return Err("migration refuses unfinished confirmed log replacement".into());
     }
-    let replica = ReplicaStateV1::parse(
-        &fs::read(dir.join(REPLICA_STATE_FILE)).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let replica =
+        ReplicaStateV1::parse(&fs::read(dir.join(REPLICA_STATE_FILE)).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     let identity = read_identity(root)?.ok_or("migration requires library identity")?;
     if replica.replica_id != epoch.replica_id || identity.library_id != epoch.library_id {
         return Err("migration replica or library identity mismatch".into());
@@ -141,16 +138,18 @@ fn verify_baseline(
     confirmed.validate().map_err(|e| e.to_string())?;
     if through != epoch.server_cursor
         || confirmed.snapshot.library_id != epoch.library_id
-        || sha256_hex(&confirmed.snapshot.to_canonical_bytes().map_err(|e| e.to_string())?)
-            != head.snapshot_sha256
+        || sha256_hex(
+            &confirmed
+                .snapshot
+                .to_canonical_bytes()
+                .map_err(|e| e.to_string())?,
+        ) != head.snapshot_sha256
     {
         return Err("migration confirmed state does not match verified head".into());
     }
     let expected = FoldersFileV2::from_v1(&intent.folders, epoch.library_id)?;
     match read_local(root, epoch.library_id)? {
-        LocalFolders::V1(current)
-            if epoch.v == SYNC_STATE_VERSION && current == intent.folders =>
-        {
+        LocalFolders::V1(current) if epoch.v == SYNC_STATE_VERSION && current == intent.folders => {
             if build_snapshot_read_only(root, &identity)? != confirmed.snapshot {
                 return Err("migration local snapshot diverges from confirmed state".into());
             }
@@ -276,8 +275,7 @@ mod tests {
             let identity = crate::sync_local::ensure_sync_identity(&e.lib)
                 .unwrap()
                 .identity;
-            let replica = crate::sync_local::ensure_replica_state(&e.sync, Some(&e.lib))
-                .unwrap();
+            let replica = crate::sync_local::ensure_replica_state(&e.sync, Some(&e.lib)).unwrap();
             let snapshot = crate::sync_local::build_snapshot(&e.lib, &identity).unwrap();
             let raw = snapshot.to_canonical_bytes().unwrap();
             let hash = sha256_hex(&raw);
@@ -433,8 +431,9 @@ mod tests {
         assert!(!migration_present(&f.root).unwrap());
 
         let f = Fixture::new();
-        assert!(migrate_with_hook(&f.root, &f.dir, &f.head, &|_| Err("interrupted".into()))
-            .is_err());
+        assert!(
+            migrate_with_hook(&f.root, &f.dir, &f.head, &|_| Err("interrupted".into())).is_err()
+        );
         let mut changed = f.head.clone();
         changed.through_server_seq += 1;
         assert!(migrate_drained_epoch(&f.root, &f.dir, &changed).is_err());
