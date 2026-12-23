@@ -84,12 +84,16 @@ fn verifies_original_raw_envelopes_against_fixed_head() {
 #[test]
 fn rejects_missing_tail_and_forged_cursor() {
     let (mut request, _) = fixture();
-    request["request"]["tail_responses"].as_array_mut().unwrap().pop();
+    request["request"]["tail_responses"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
     assert!(call(&request)["err"].is_string());
 
     let (mut request, _) = fixture();
     let raw = request["request"]["tail_responses"][1].as_str().unwrap();
-    request["request"]["tail_responses"][1] = json!(raw.replace("\"next_after\":2", "\"next_after\":1"));
+    request["request"]["tail_responses"][1] =
+        json!(raw.replace("\"next_after\":2", "\"next_after\":1"));
     assert!(call(&request)["err"].is_string());
 }
 
@@ -97,6 +101,7 @@ fn rejects_missing_tail_and_forged_cursor() {
 fn rejects_reencoded_envelope_even_when_semantics_are_identical() {
     let (mut request, _) = fixture();
     let raw = request["request"]["tail_responses"][0].as_str().unwrap();
-    request["request"]["tail_responses"][0] = json!(raw.replace("\"envelope\":{", "\"envelope\":{ "));
+    request["request"]["tail_responses"][0] =
+        json!(raw.replace("\"envelope\":{", "\"envelope\":{ "));
     assert!(call(&request)["err"].is_string());
 }

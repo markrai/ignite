@@ -35,10 +35,14 @@ fn invalid(message: impl std::fmt::Display) -> SemanticError {
 
 impl ConfirmedReplay {
     pub fn new(head: ConfirmedHead, genesis: &[u8]) -> Result<Self, SemanticError> {
-        if !matches!(head.snapshot_version, SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION)
-            || sha256_hex(genesis) != head.genesis_sha256
+        if !matches!(
+            head.snapshot_version,
+            SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION
+        ) || sha256_hex(genesis) != head.genesis_sha256
         {
-            return Err(invalid("unsupported target version or genesis hash mismatch"));
+            return Err(invalid(
+                "unsupported target version or genesis hash mismatch",
+            ));
         }
         #[derive(serde::Deserialize)]
         struct Header {
@@ -106,7 +110,12 @@ impl ConfirmedReplay {
             if env.to_canonical_bytes().map_err(invalid)? != bytes {
                 return Err(invalid("noncanonical V1 confirmed envelope"));
             }
-            self.record(env.library_id, env.replica_id, env.operation_id, env.client_seq)?;
+            self.record(
+                env.library_id,
+                env.replica_id,
+                env.operation_id,
+                env.client_seq,
+            )?;
             let ProjectionState::V1(state) = &mut self.state else {
                 return Err(invalid("V1 envelope after nested activation"));
             };
@@ -119,7 +128,12 @@ impl ConfirmedReplay {
             if self.head.snapshot_version != NESTED_SNAPSHOT_VERSION {
                 return Err(invalid("V2 envelope before flat target head"));
             }
-            self.record(env.library_id, env.replica_id, env.operation_id, env.client_seq)?;
+            self.record(
+                env.library_id,
+                env.replica_id,
+                env.operation_id,
+                env.client_seq,
+            )?;
             self.state = match self.state {
                 ProjectionState::V1(state) => {
                     let mut state = LibraryStateV2::from_v1(state)?;
@@ -140,7 +154,9 @@ impl ConfirmedReplay {
         if self.through != self.head.through_server_seq
             || self.state.version() != self.head.snapshot_version
         {
-            return Err(invalid("confirmed replay did not reach target sequence and version"));
+            return Err(invalid(
+                "confirmed replay did not reach target sequence and version",
+            ));
         }
         let snapshot = snapshot_bytes(&self.state)?;
         if sha256_hex(&snapshot) != self.head.snapshot_sha256 {
