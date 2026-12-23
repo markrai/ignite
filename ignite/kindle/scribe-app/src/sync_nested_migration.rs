@@ -73,6 +73,32 @@ pub(crate) fn verify_epoch_binding(root: &Path, epoch: &SyncStateV1) -> Result<(
     Ok(())
 }
 
+pub(crate) fn initial_local_hash(
+    root: &Path,
+    dir: &Path,
+    epoch: &SyncStateV1,
+) -> Result<Sha256Hex, String> {
+    verify_epoch_binding(root, epoch)?;
+    let intent: Intent = read_json(&marker(root))?;
+    let (state, through) = read_confirmed_state(dir, epoch.library_id)?;
+    if through != intent.head.through_server_seq
+        || state.snapshot.library_id != epoch.library_id
+        || sha256_hex(
+            &state
+                .snapshot
+                .to_canonical_bytes()
+                .map_err(|e| e.to_string())?,
+        ) != intent.head.snapshot_sha256
+    {
+        return Err("migrated baseline no longer matches the confirmed state".into());
+    }
+    let snapshot = SyncSnapshotV2::from_v1(state.snapshot).map_err(|e| e.to_string())?;
+    snapshot
+        .to_canonical_bytes()
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|e| e.to_string())
+}
+
 fn durable_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     File::open(dir)

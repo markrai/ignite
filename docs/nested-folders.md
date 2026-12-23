@@ -419,6 +419,26 @@ slice must coordinate those effects and verify local files before release.
 The full replay is limited to 32 MiB and 50,000 operations; incremental
 checkpointing and device memory qualification are still required.
 
+### NF.2b.2c.2b.3b.3b.1 crash-resumable Kindle materialization
+
+The offline materialization boundary opens the same versioned journal lock
+under the migration hold. It reconstructs the exact pending projection from
+the published checkpoint and original journal bytes, checks canonical
+snapshot/history and receipt provenance, and converts a flat confirmed state
+to the V2 local representation without changing its wire version. Before a
+new apply, the actual local canonical hash must match the migrated baseline
+or the last completed apply. All referenced backgrounds and render profiles
+are preflighted; missing blobs may be fetched with the bound authenticated
+link and verified by size and hash before any library mutation.
+
+The durable apply marker binds the target digest, checkpoint digest, cursor,
+replica and journal watermarks. A crash leaves an exact target to resume
+offline; catch-up refuses to replace the checkpoint while apply is pending.
+Completion is published only after full local canonical verification. The
+migration hold remains active, and neither V1 cursor nor journal records are
+rewritten. Upload, local authoring integration and safe hold release remain
+separate work.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -444,7 +464,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.1: durable browser checkpoints and ACK provenance (this checkpoint).
 - NF.2b.2c.2b.3b.2: negotiated browser push and explicit session boundary (this checkpoint).
 - NF.2b.2c.2b.3b.3a: Kindle verified checkpoint catch-up (this checkpoint).
-- NF.2b.2c.2b.3b.3b: Kindle materialization, upload and runtime integration.
+- NF.2b.2c.2b.3b.3b.1: crash-resumable Kindle materialization (this checkpoint).
+- NF.2b.2c.2b.3b.3b.2: Kindle upload and authoring runtime integration.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).

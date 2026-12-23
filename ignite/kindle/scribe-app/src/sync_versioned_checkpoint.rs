@@ -4,15 +4,24 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sync_engine::{ConfirmedHead, ConfirmedReplay, PendingProjection, VerifiedCheckpoint};
+use sha2::{Digest, Sha256};
+use sync_engine::{
+    ConfirmedHead, ConfirmedReplay, HistoryV1, LibraryState, LibraryStateV2, PendingProjection,
+    ProjectionState, VerifiedCheckpoint,
+};
 use sync_protocol::{
-    sha256_hex, LibraryId, OperationId, ReplicaId, Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2,
+    sha256_hex, BackgroundRef, LibraryId, OperationId, ReplicaId, ReplicaStateV1, Sha256Hex,
+    SyncEnvelopeV1, SyncEnvelopeV2, SyncSnapshotV1, SyncSnapshotV2, REPLICA_STATE_FILE,
 };
 
 use super::versioned_journal::VersionedJournal;
 use super::{
-    is_within, read_json, redact, write_json, SyncConfigV1, SyncStateV1, GENESIS_FILE,
-    HTTP_CONNECT_TIMEOUT, HTTP_IO_TIMEOUT, HTTP_REQUEST_DEADLINE,
+    is_within, read_json, redact, write_atomic, write_json, SyncConfigV1, SyncStateV1, BLOB_DIR,
+    GENESIS_FILE, HTTP_CONNECT_TIMEOUT, HTTP_IO_TIMEOUT, HTTP_REQUEST_DEADLINE, OUTBOX_FILE,
+};
+
+use crate::sync_materialize::{
+    no_hook, profile_for, DeviceGeometry, Hook, LocalMaterializer, MaterializeReport,
 };
 
 pub const CHECKPOINT_FILE: &str = "confirmed-versioned-v1.json";
@@ -203,13 +212,13 @@ fn fetch(
 
 fn validate_receipts(
     journal: &VersionedJournal,
-    verified: &Verified,
+    through: u64,
+    proof: &[Receipt],
 ) -> Result<Vec<(u64, OperationId, u64)>, String> {
     if journal.unresolved_prep().is_some() {
         return Err("versioned PREP requires recovery before catch-up".into());
     }
-    let through = verified.checkpoint.head().through_server_seq;
-    let mut receipts = verified.receipts.iter().peekable();
+    let mut receipts = proof.iter().peekable();
     for accepted in journal.accepted() {
         if accepted.server_seq > through {
             if receipts.peek().is_some() {
@@ -260,7 +269,7 @@ fn publish(
     {
         return Err("checkpoint does not match migrated epoch".into());
     }
-    let recovered = validate_receipts(journal, &verified)?;
+    let recovered = validate_receipts(journal, head.through_server_seq, &verified.receipts)?;
     let record = DurableCheckpoint {
         v: 1,
         library_id: epoch.library_id,
@@ -320,19 +329,33 @@ fn publish(
     })
 }
 
-pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<VersionedCatchUp, String> {
+fn open_migrated(root: &Path, dir: &Path) -> Result<VersionedJournal, String> {
     if !root.is_dir()
         || !dir.is_dir()
         || is_within(dir, root)
         || is_within(root, dir)
         || !super::nested_migration::migration_present(root)?
     {
-        return Err("versioned catch-up requires the offline migrated library hold".into());
+        return Err("versioned sync requires the offline migrated library hold".into());
     }
-    let mut journal = VersionedJournal::open(dir)?;
+    let journal = VersionedJournal::open(dir)?;
     let epoch = journal.epoch();
     super::nested_migration::verify_epoch_binding(root, epoch)?;
     let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
+    let replica =
+        ReplicaStateV1::parse(&fs::read(dir.join(REPLICA_STATE_FILE)).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if identity.library_id != epoch.library_id
+        || replica.replica_id != epoch.replica_id
+        || sha256_hex(&fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?)
+            != epoch.genesis_sha256
+    {
+        return Err("versioned sync library identity mismatch".into());
+    }
+    Ok(journal)
+}
+
+fn check_link(epoch: &SyncStateV1, cfg: &SyncConfigV1) -> Result<(), String> {
     if cfg.v != 1
         || cfg.server_base_url.trim_end_matches('/')
             != epoch
@@ -342,42 +365,320 @@ pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<Versioned
                 .trim_end_matches('/')
         || cfg.server_id != epoch.server_id
         || cfg.token.is_empty()
-        || identity.library_id != epoch.library_id
-        || sha256_hex(&fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?)
-            != epoch.genesis_sha256
     {
-        return Err("versioned catch-up endpoint or library identity mismatch".into());
+        return Err("versioned sync endpoint identity mismatch".into());
     }
-    let agent = ureq::AgentBuilder::new()
+    Ok(())
+}
+
+fn bounded_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .timeout_connect(HTTP_CONNECT_TIMEOUT)
         .timeout_read(HTTP_IO_TIMEOUT)
         .timeout_write(HTTP_IO_TIMEOUT)
         .timeout(HTTP_REQUEST_DEADLINE)
         .redirects(0)
         .max_idle_connections(0)
-        .build();
-    let verified = fetch(epoch, |path, remaining| {
-        let url = format!("{}{path}", cfg.server_base_url.trim_end_matches('/'));
-        let response = agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {}", cfg.token))
-            .call()
-            .map_err(|e| redact(&e.to_string(), cfg))?;
-        if response.status() != 200 {
-            return Err(format!("versioned catch-up HTTP {}", response.status()));
-        }
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(remaining as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > remaining {
-            return Err("versioned replay byte limit exceeded".into());
-        }
-        Ok(bytes)
+        .build()
+}
+
+fn bounded_get(
+    agent: &ureq::Agent,
+    cfg: &SyncConfigV1,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let url = format!("{}{path}", cfg.server_base_url.trim_end_matches('/'));
+    let response = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", cfg.token))
+        .call()
+        .map_err(|e| redact(&e.to_string(), cfg))?;
+    if response.status() != 200 {
+        return Err(format!("versioned sync HTTP {}", response.status()));
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("versioned response byte limit exceeded".into());
+    }
+    Ok(bytes)
+}
+
+pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<VersionedCatchUp, String> {
+    let mut journal = open_migrated(root, dir)?;
+    if read_apply(dir)?.is_some_and(|record| !record.finished) {
+        return Err("resume versioned materialization before fetching another head".into());
+    }
+    check_link(journal.epoch(), cfg)?;
+    let agent = bounded_agent();
+    let verified = fetch(journal.epoch(), |path, remaining| {
+        bounded_get(&agent, cfg, path, remaining)
     })?;
     publish(dir, &mut journal, verified)
+}
+
+pub const VERSIONED_APPLY_FILE: &str = "versioned-apply-v1.json";
+const MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyRecord {
+    v: u32,
+    library_id: LibraryId,
+    replica_id: ReplicaId,
+    through: u64,
+    checkpoint_sha256: Sha256Hex,
+    target_sha256: Sha256Hex,
+    journal_sha256: String,
+    next_client_seq: Option<u64>,
+    acked_client_seq: u64,
+    geometry: [u32; 3],
+    finished: bool,
+}
+
+fn read_apply(dir: &Path) -> Result<Option<ApplyRecord>, String> {
+    let path = dir.join(VERSIONED_APPLY_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_json(&path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn sync_directory(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn journal_hash(dir: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(dir.join(OUTBOX_FILE)).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn projected_target(
+    journal: &VersionedJournal,
+    record: &DurableCheckpoint,
+) -> Result<SyncSnapshotV2, String> {
+    let epoch = journal.epoch();
+    if record.v != 1
+        || record.library_id != epoch.library_id
+        || record.replica_id != epoch.replica_id
+        || record.genesis_sha256 != epoch.genesis_sha256
+        || record.through < epoch.server_cursor
+        || sha256_hex(record.snapshot.as_bytes()) != record.snapshot_sha256
+    {
+        return Err("versioned checkpoint identity or digest mismatch".into());
+    }
+    let history = HistoryV1::parse(record.history.as_bytes()).map_err(|e| e.to_string())?;
+    if history.to_canonical_bytes().map_err(|e| e.to_string())? != record.history.as_bytes() {
+        return Err("noncanonical versioned checkpoint history".into());
+    }
+    let state = match record.snapshot_version {
+        1 => {
+            let snapshot =
+                SyncSnapshotV1::parse(record.snapshot.as_bytes()).map_err(|e| e.to_string())?;
+            if snapshot.to_canonical_bytes().map_err(|e| e.to_string())?
+                != record.snapshot.as_bytes()
+            {
+                return Err("noncanonical flat checkpoint".into());
+            }
+            let state = LibraryState { snapshot, history };
+            state.validate().map_err(|e| e.to_string())?;
+            ProjectionState::V1(state)
+        }
+        2 => {
+            let snapshot =
+                SyncSnapshotV2::parse(record.snapshot.as_bytes()).map_err(|e| e.to_string())?;
+            if snapshot.to_canonical_bytes().map_err(|e| e.to_string())?
+                != record.snapshot.as_bytes()
+            {
+                return Err("noncanonical nested checkpoint".into());
+            }
+            ProjectionState::V2(
+                LibraryStateV2::from_parts(snapshot, history).map_err(|e| e.to_string())?,
+            )
+        }
+        _ => return Err("unsupported checkpoint snapshot version".into()),
+    };
+    if state.library_id() != epoch.library_id
+        || !validate_receipts(journal, record.through, &record.receipts)?.is_empty()
+    {
+        return Err("checkpoint requires verified ACK recovery before materialization".into());
+    }
+    match journal.project(&state, record.through)?.state {
+        ProjectionState::V1(state) => {
+            SyncSnapshotV2::from_v1(state.snapshot).map_err(|e| e.to_string())
+        }
+        ProjectionState::V2(state) => state.snapshot().map_err(|e| e.to_string()),
+    }
+}
+
+fn actual_hash(root: &Path) -> Result<Sha256Hex, String> {
+    let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
+    let snapshot = crate::sync_local::build_snapshot_v2_read_only(root, &identity)?;
+    snapshot
+        .to_canonical_bytes()
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|e| e.to_string())
+}
+
+fn preflight_backgrounds(
+    materializer: &LocalMaterializer<'_>,
+    target: &SyncSnapshotV2,
+    cfg: Option<&SyncConfigV1>,
+) -> Result<(), String> {
+    let agent = cfg.map(|_| bounded_agent());
+    for page in target.notebooks.iter().flat_map(|nb| &nb.pages) {
+        profile_for(&page.render)?;
+        if let BackgroundRef::Blob {
+            sha256,
+            byte_len,
+            format,
+        } = &page.background
+        {
+            let size = usize::try_from(*byte_len).map_err(|e| e.to_string())?;
+            let device = materializer.device;
+            if size > MAX_BLOB_BYTES
+                || format.width != device.width
+                || format.height != device.height
+                || !(format.stride == device.width || format.stride == device.line_length)
+            {
+                return Err("unsupported versioned background size or geometry".into());
+            }
+            let path = materializer.blob_dir.join(sha256.as_str());
+            let valid = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == *byte_len)
+                && fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == *sha256);
+            if !valid {
+                let (Some(agent), Some(cfg)) = (&agent, cfg) else {
+                    return Err(format!("verified background {sha256} unavailable"));
+                };
+                let bytes = bounded_get(agent, cfg, &format!("/v1/blobs/{sha256}"), size)?;
+                if bytes.len() != size || sha256_hex(&bytes) != *sha256 {
+                    return Err("versioned background verification failed".into());
+                }
+                write_atomic(materializer.blob_dir, sha256.as_str(), &bytes)?;
+                sync_directory(materializer.blob_dir)?;
+            }
+            materializer.background(&page.background)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_checkpoint(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: Option<&SyncConfigV1>,
+) -> Result<MaterializeReport, String> {
+    apply_with_hook(root, dir, device, cfg, &no_hook)
+}
+
+fn apply_with_hook(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: Option<&SyncConfigV1>,
+    hook: Hook<'_>,
+) -> Result<MaterializeReport, String> {
+    let journal = open_migrated(root, dir)?;
+    let epoch = journal.epoch();
+    if let Some(cfg) = cfg {
+        check_link(epoch, cfg)?;
+    }
+    let hold = crate::sync_verified::hold_authoring_for_maintenance(root)?;
+    drop(hold);
+    let bytes = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
+    let checkpoint: DurableCheckpoint =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let target = projected_target(&journal, &checkpoint)?;
+    let target_bytes = target.to_canonical_bytes().map_err(|e| e.to_string())?;
+    let mut record = ApplyRecord {
+        v: 1,
+        library_id: epoch.library_id,
+        replica_id: epoch.replica_id,
+        through: checkpoint.through,
+        checkpoint_sha256: sha256_hex(&bytes),
+        target_sha256: sha256_hex(&target_bytes),
+        journal_sha256: journal_hash(dir)?,
+        next_client_seq: journal.next_client_seq(),
+        acked_client_seq: journal.acked_client_seq(),
+        geometry: [device.width, device.height, device.line_length],
+        finished: false,
+    };
+    drop(bytes);
+    drop(checkpoint);
+    drop(target_bytes);
+    let prior = read_apply(dir)?;
+    if let Some(previous) = &prior {
+        if previous.v != 1
+            || previous.library_id != record.library_id
+            || previous.replica_id != record.replica_id
+            || previous.through > record.through
+            || previous.geometry != record.geometry
+        {
+            return Err("versioned apply marker identity or cursor mismatch".into());
+        }
+        if !previous.finished && previous != &record {
+            return Err("interrupted versioned apply target changed".into());
+        }
+    }
+    if prior.as_ref().is_none_or(|p| p.finished) {
+        let baseline = match &prior {
+            Some(previous) => previous.target_sha256.clone(),
+            None => super::nested_migration::initial_local_hash(root, dir, epoch)?,
+        };
+        if actual_hash(root)? != baseline {
+            return Err("local library differs from the last verified materialization".into());
+        }
+    }
+    let blobs = dir.join(BLOB_DIR);
+    let materializer = LocalMaterializer {
+        library_root: root,
+        device,
+        blob_dir: &blobs,
+        hook,
+        scope: None,
+    };
+    preflight_backgrounds(&materializer, &target, cfg)?;
+    record.finished = true;
+    if prior.as_ref() == Some(&record) {
+        return Ok(MaterializeReport::default());
+    }
+    record.finished = false;
+    write_json(dir, VERSIONED_APPLY_FILE, &record)?;
+    sync_directory(dir)?;
+    hook("after_versioned_apply_intent")?;
+    let report = materializer.reconcile_v2(&target)?;
+    if actual_hash(root)? != record.target_sha256 {
+        return Err("versioned local canonical snapshot digest mismatch".into());
+    }
+    sync_directory(&root.join(crate::folders::FOLDERS_DIR))?;
+    sync_directory(root)?;
+    hook("before_versioned_apply_finish")?;
+    record.finished = true;
+    write_json(dir, VERSIONED_APPLY_FILE, &record)?;
+    sync_directory(dir)?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -542,5 +843,244 @@ mod tests {
         assert!(!f.dir.join(CHECKPOINT_FILE).exists());
         let epoch: SyncStateV1 = read_json(&f.dir.join(STATE_FILE)).unwrap();
         assert_eq!(epoch, f.epoch);
+    }
+
+    struct ApplyFixture {
+        root: PathBuf,
+        dir: PathBuf,
+        epoch: SyncStateV1,
+        flat: SyncSnapshotV1,
+    }
+
+    impl ApplyFixture {
+        fn new() -> Self {
+            use crate::folders::FolderStore;
+            use crate::sync_outbound::{
+                initial_base_store, nested_migration::migrate_drained_epoch,
+                nested_migration::VerifiedFlatHead, tests::env, HISTORY_FILE, INBOX_FILE,
+                SYNC_STATE_VERSION,
+            };
+
+            let e = env("versioned-apply");
+            fs::create_dir_all(&e.sync).unwrap();
+            let mut folders = FolderStore::open(&e.lib);
+            let live = vec!["notebook-1".to_owned()];
+            let parent = folders.create("Parent", &live).unwrap();
+            folders
+                .set_folder("notebook-1", Some(&parent), &live)
+                .unwrap();
+            let identity = crate::sync_local::ensure_sync_identity(&e.lib)
+                .unwrap()
+                .identity;
+            let replica = crate::sync_local::ensure_replica_state(&e.sync, Some(&e.lib)).unwrap();
+            let flat = crate::sync_local::build_snapshot(&e.lib, &identity).unwrap();
+            let raw = flat.to_canonical_bytes().unwrap();
+            let hash = sha256_hex(&raw);
+            let epoch = SyncStateV1 {
+                v: SYNC_STATE_VERSION,
+                library_id: identity.library_id,
+                replica_id: replica.replica_id,
+                genesis_sha256: hash.clone(),
+                genesis_uploaded: true,
+                acked_client_seq: 0,
+                next_client_seq: 1,
+                server_base_url: Some("http://127.0.0.1:1".into()),
+                server_cursor: 0,
+                server_id: None,
+            };
+            let head = VerifiedFlatHead {
+                library_id: epoch.library_id,
+                server_base_url: epoch.server_base_url.clone().unwrap(),
+                server_id: epoch.server_id,
+                genesis_sha256: hash.clone(),
+                snapshot_sha256: hash,
+                through_server_seq: 0,
+                accept_nested_folders: true,
+            };
+            write_atomic(&e.sync, GENESIS_FILE, &raw).unwrap();
+            let state = LibraryState::genesis(flat.clone()).unwrap();
+            drop(initial_base_store(&e.sync, state, 0).unwrap());
+            for name in [OUTBOX_FILE, HISTORY_FILE, INBOX_FILE] {
+                write_atomic(&e.sync, name, b"").unwrap();
+            }
+            write_json(&e.sync, STATE_FILE, &epoch).unwrap();
+            let epoch = migrate_drained_epoch(&e.lib, &e.sync, &head).unwrap();
+            Self {
+                root: e.lib,
+                dir: e.sync,
+                epoch,
+                flat,
+            }
+        }
+
+        fn device(&self) -> DeviceGeometry {
+            DeviceGeometry {
+                width: 200,
+                height: 160,
+                line_length: 208,
+            }
+        }
+
+        fn stage(&self) -> SyncSnapshotV2 {
+            let raw = self.flat.to_canonical_bytes().unwrap();
+            let parent = self.flat.folders[0].folder_id;
+            let mut remote = Author::new(replica(2));
+            remote.library = self.epoch.library_id;
+            let mut env = SyncEnvelopeV2::from_v1(remote.env(SyncOperationV1::CreateFolder {
+                folder_id: fd(2),
+                title: "Remote child".into(),
+            }))
+            .unwrap();
+            env.operation = SyncOperationV2::CreateNestedFolder {
+                folder_id: fd(2),
+                title: "Remote child".into(),
+                parent_folder_id: Some(parent),
+            };
+            let confirmed =
+                LibraryStateV2::from_v1(LibraryState::genesis(self.flat.clone()).unwrap())
+                    .unwrap()
+                    .apply(&env)
+                    .unwrap()
+                    .0;
+            let snapshot = confirmed.snapshot().unwrap();
+            let head = ConfirmedHead {
+                library_id: self.epoch.library_id,
+                genesis_sha256: sha256_hex(&raw),
+                through_server_seq: 1,
+                snapshot_version: 2,
+                snapshot_sha256: sha256_hex(&snapshot.to_canonical_bytes().unwrap()),
+            };
+            let checkpoint = ConfirmedReplay::new(head, &raw)
+                .unwrap()
+                .advance(1, &env.to_canonical_bytes().unwrap())
+                .unwrap()
+                .finish()
+                .unwrap();
+            let mut journal = VersionedJournal::open(&self.dir).unwrap();
+            let mut local = Author::new(self.epoch.replica_id);
+            local.library = self.epoch.library_id;
+            let local = SyncEnvelopeV2::from_v1(local.env(SyncOperationV1::RenameFolder {
+                folder_id: parent,
+                title: "Local parent".into(),
+            }))
+            .unwrap();
+            journal
+                .append_operation(&local.to_canonical_bytes().unwrap(), false)
+                .unwrap();
+            let result = publish(
+                &self.dir,
+                &mut journal,
+                Verified {
+                    checkpoint,
+                    receipts: Vec::new(),
+                    accept_nested_folders: true,
+                },
+            )
+            .unwrap();
+            let ProjectionState::V2(state) = result.projection.state else {
+                panic!("expected nested projection");
+            };
+            state.snapshot().unwrap()
+        }
+
+        fn cfg(&self) -> SyncConfigV1 {
+            SyncConfigV1 {
+                v: 1,
+                server_base_url: self.epoch.server_base_url.clone().unwrap(),
+                token: "test".into(),
+                debug_drop_first_ack: false,
+                debug_crash_point: None,
+                server_id: self.epoch.server_id,
+            }
+        }
+
+        fn actual(&self) -> SyncSnapshotV2 {
+            let identity = crate::sync_local::read_identity(&self.root)
+                .unwrap()
+                .unwrap();
+            crate::sync_local::build_snapshot_v2_read_only(&self.root, &identity).unwrap()
+        }
+    }
+
+    impl Drop for ApplyFixture {
+        fn drop(&mut self) {
+            crate::sync_verified::clear_registry_for(&self.root);
+            let _ = fs::remove_dir_all(self.root.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn apply_resumes_exact_target_at_all_publication_boundaries() {
+        for point in [
+            "after_versioned_apply_intent",
+            "after_folders",
+            "before_versioned_apply_finish",
+        ] {
+            let f = ApplyFixture::new();
+            let target = f.stage();
+            let original_journal = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+            let fail = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(apply_with_hook(&f.root, &f.dir, f.device(), None, &fail).is_err());
+            assert!(!read_apply(&f.dir).unwrap().unwrap().finished);
+            assert!(catch_up(&f.root, &f.dir, &f.cfg())
+                .err()
+                .unwrap()
+                .contains("resume versioned materialization"));
+            assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+            apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+            assert_eq!(f.actual(), target);
+            assert!(read_apply(&f.dir).unwrap().unwrap().finished);
+            assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), original_journal);
+            assert!(!apply_checkpoint(&f.root, &f.dir, f.device(), None)
+                .unwrap()
+                .changed());
+            assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+        }
+    }
+
+    #[test]
+    fn interrupted_apply_refuses_changed_checkpoint_bytes() {
+        let f = ApplyFixture::new();
+        let target = f.stage();
+        let fail = |_: &str| Err("interrupted".into());
+        assert!(apply_with_hook(&f.root, &f.dir, f.device(), None, &fail).is_err());
+        let before = f.actual();
+        let path = f.dir.join(CHECKPOINT_FILE);
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        changed.push(b' ');
+        fs::write(&path, changed).unwrap();
+        assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_err());
+        assert_eq!(f.actual(), before);
+        fs::write(&path, original).unwrap();
+        apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+        assert_eq!(f.actual(), target);
+    }
+
+    #[test]
+    fn new_apply_refuses_unjournaled_local_changes_before_intent() {
+        let f = ApplyFixture::new();
+        f.stage();
+        let mut different = f.actual();
+        different.folders[0].title = "Unjournaled title".into();
+        let blobs = f.dir.join(BLOB_DIR);
+        LocalMaterializer {
+            library_root: &f.root,
+            device: f.device(),
+            blob_dir: &blobs,
+            hook: &no_hook,
+            scope: None,
+        }
+        .reconcile_v2(&different)
+        .unwrap();
+        assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_err());
+        assert_eq!(f.actual(), different);
+        assert!(read_apply(&f.dir).unwrap().is_none());
     }
 }
