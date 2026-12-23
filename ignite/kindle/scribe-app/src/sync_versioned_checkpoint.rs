@@ -11,8 +11,8 @@ use sync_engine::{
 };
 use sync_protocol::{
     sha256_hex, BackgroundRef, LibraryId, OperationId, ReplicaId, ReplicaStateV1, Sha256Hex,
-    SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1, SyncSnapshotV2,
-    REPLICA_STATE_FILE,
+    SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
+    SyncSnapshotV2, REPLICA_STATE_FILE,
 };
 
 use super::versioned_journal::{VersionedJournal, VersionedOp};
@@ -767,13 +767,18 @@ fn upload_batch(
         }
     }
     let response = agent
-        .post(&format!("{base}/v1/libraries/{library}/operations?protocol=2"))
+        .post(&format!(
+            "{base}/v1/libraries/{library}/operations?protocol=2"
+        ))
         .set("Authorization", &format!("Bearer {}", cfg.token))
         .set("Content-Type", "application/json")
         .send_bytes(body)
         .map_err(|e| redact(&e.to_string(), cfg))?;
     if response.status() != 200 {
-        return Err(format!("versioned operation upload HTTP {}", response.status()));
+        return Err(format!(
+            "versioned operation upload HTTP {}",
+            response.status()
+        ));
     }
     Ok(())
 }
@@ -1368,12 +1373,11 @@ mod tests {
             title: "Remote child".into(),
             parent_folder_id: Some(parent),
         };
-        let mut state =
-            LibraryStateV2::from_v1(LibraryState::genesis(f.flat.clone()).unwrap())
-                .unwrap()
-                .apply(&env)
-                .unwrap()
-                .0;
+        let mut state = LibraryStateV2::from_v1(LibraryState::genesis(f.flat.clone()).unwrap())
+            .unwrap()
+            .apply(&env)
+            .unwrap()
+            .0;
         let mut receipts = Vec::new();
         if let Some(op) = local {
             state = state.apply(&op.envelope).unwrap().0;
