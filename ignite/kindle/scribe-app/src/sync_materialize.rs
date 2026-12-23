@@ -25,9 +25,9 @@ use std::path::Path;
 
 use notebook_core::{Point, Stroke, StrokeId as LocalStrokeId};
 use sync_protocol::{
-    sha256_hex, BackgroundEncoding, BackgroundRef, LibraryId, NotebookId, PageId,
-    RenderProfileRef, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook, SnapshotPage, StrokeId,
-    StrokeStyle, SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
+    sha256_hex, BackgroundEncoding, BackgroundRef, LibraryId, NotebookId, PageId, RenderProfileRef,
+    SnapshotFolder, SnapshotFolderV2, SnapshotNotebook, SnapshotPage, StrokeId, StrokeStyle,
+    SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
 };
 
 use crate::library::{
@@ -366,11 +366,10 @@ impl LocalMaterializer<'_> {
                 next != current
             }
             (LocalFolders::V2(current), FolderTarget::V2(target)) => {
-                let next = versioned::materialized(&current, library_id, target, &members)
-                    .map_err(err)?;
+                let next =
+                    versioned::materialized(&current, library_id, target, &members).map_err(err)?;
                 if next != current {
-                    versioned::write_versioned(root, library_id, &current, &next)
-                        .map_err(err)?;
+                    versioned::write_versioned(root, library_id, &current, &next).map_err(err)?;
                 }
                 next != current
             }
