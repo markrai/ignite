@@ -217,7 +217,8 @@ impl LocalMaterializer<'_> {
                 &expected.notebooks,
                 FolderTarget::V2(&expected.folders),
             )?;
-            let identity = read_identity(self.library_root)?.ok_or_else(|| err("no identity.json"))?;
+            let identity =
+                read_identity(self.library_root)?.ok_or_else(|| err("no identity.json"))?;
             let actual =
                 crate::sync_local::build_snapshot_v2_read_only(self.library_root, &identity)?;
             if actual != *expected {
@@ -241,7 +242,12 @@ impl LocalMaterializer<'_> {
             return Err(err("library identity mismatch"));
         }
         use crate::folders::versioned::{self, LocalFolders};
-        let current = versioned::read_local(root, library_id).map_err(err)?;
+        let current = match &folders {
+            FolderTarget::V1(_) => {
+                LocalFolders::V1(crate::folders::read_folders(root).map_err(err)?)
+            }
+            FolderTarget::V2(_) => versioned::read_local(root, library_id).map_err(err)?,
+        };
         match (&current, &folders) {
             (LocalFolders::V1(_), FolderTarget::V1(_)) => {}
             (LocalFolders::V2(data), FolderTarget::V2(target)) => {
@@ -314,8 +320,7 @@ impl LocalMaterializer<'_> {
         }
 
         // 2. Delete notebooks the canonical state no longer has (quarantine path).
-        let wanted: HashSet<NotebookId> =
-            notebooks.iter().map(|n| n.notebook_id).collect();
+        let wanted: HashSet<NotebookId> = notebooks.iter().map(|n| n.notebook_id).collect();
         let live: Vec<String> = lib.manifest().notebook_ids.clone();
         for l in &live {
             let gid = ident
@@ -364,7 +369,8 @@ impl LocalMaterializer<'_> {
                 let next = versioned::materialized(&current, library_id, target, &members)
                     .map_err(err)?;
                 if next != current {
-                    versioned::write_versioned(root, library_id, &current, &next).map_err(err)?;
+                    versioned::write_versioned(root, library_id, &current, &next)
+                        .map_err(err)?;
                 }
                 next != current
             }
@@ -977,3 +983,7 @@ mod tests {
         assert!(plan_page_strokes(&a, &[s(1, 1), s(7, 7), s(2, 2)]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "sync_materialize_v2_tests.rs"]
+mod versioned_tests;
