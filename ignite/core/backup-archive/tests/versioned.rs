@@ -17,7 +17,9 @@ use portable_backup::{
 };
 use scribe_sync_server::{ServerConfig, ServerHandle, Store, TokenVerifier};
 use sync_engine::testkit::{fd, replica, Author};
-use sync_protocol::{sha256_hex, Sha256Hex, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV2};
+use sync_protocol::{
+    sha256_hex, Sha256Hex, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV2,
+};
 
 fn nested_entries() -> Vec<(String, Vec<u8>)> {
     let mut entries = logical_entries();
@@ -71,23 +73,25 @@ fn versioned_zip_stages_exact_mixed_snapshots_and_fences_legacy_reader() {
     reversed.reverse();
     let bytes = RawZip::of(&reversed).build();
     let mut sink = Sink::default();
-    let plan = verify_versioned_reader_into(
-        &mut Cursor::new(&bytes),
-        &Limits::DEFAULT,
-        &mut sink,
-    )
-    .unwrap();
+    let plan = verify_versioned_reader_into(&mut Cursor::new(&bytes), &Limits::DEFAULT, &mut sink)
+        .unwrap();
     assert_eq!(plan.archive_sha256, sha256_hex(&bytes));
     assert_eq!(sink.blobs.len(), 2);
     assert_eq!(sink.snapshots.len(), 2);
     for snapshot in sink.snapshots {
         let source = snapshot.source();
-        let path = format!("libraries/{}/snapshot.json", source.library.source_library_id);
+        let path = format!(
+            "libraries/{}/snapshot.json",
+            source.library.source_library_id
+        );
         let expected = &entries.iter().find(|(n, _)| *n == path).unwrap().1;
         assert_eq!(&snapshot.snapshot().to_canonical_bytes().unwrap(), expected);
     }
     let error = inspect_reader(&mut Cursor::new(&bytes), &Limits::DEFAULT).unwrap_err();
-    assert_eq!(error.kind, RestoreErrorKind::Backup(BackupErrorCode::UnsupportedVersion));
+    assert_eq!(
+        error.kind,
+        RestoreErrorKind::Backup(BackupErrorCode::UnsupportedVersion)
+    );
 }
 
 #[test]
@@ -95,15 +99,18 @@ fn versioned_zip_rejects_bad_crc_and_missing_entries() {
     let entries = nested_entries();
     let mut raw = RawZip::of(&entries);
     raw.entries[1].crc = Some(0);
-    let err = inspect_versioned_reader(&mut Cursor::new(raw.build()), &Limits::DEFAULT)
-        .unwrap_err();
+    let err =
+        inspect_versioned_reader(&mut Cursor::new(raw.build()), &Limits::DEFAULT).unwrap_err();
     assert_eq!(err.kind, RestoreErrorKind::Zip(ZipErrorCode::CrcMismatch));
 
     let mut raw = RawZip::of(&entries);
     raw.entries.pop();
-    let err = inspect_versioned_reader(&mut Cursor::new(raw.build()), &Limits::DEFAULT)
-        .unwrap_err();
-    assert_eq!(err.kind, RestoreErrorKind::Backup(BackupErrorCode::MissingBlob));
+    let err =
+        inspect_versioned_reader(&mut Cursor::new(raw.build()), &Limits::DEFAULT).unwrap_err();
+    assert_eq!(
+        err.kind,
+        RestoreErrorKind::Backup(BackupErrorCode::MissingBlob)
+    );
 }
 
 #[test]
@@ -117,7 +124,9 @@ fn negotiated_export_reads_actual_mixed_server_without_mutating_it() {
         }
     }
     for snapshot in [library_a(), library_b()] {
-        store.bootstrap(&snapshot.to_canonical_bytes().unwrap()).unwrap();
+        store
+            .bootstrap(&snapshot.to_canonical_bytes().unwrap())
+            .unwrap();
     }
     let mut author = Author::new(replica(1));
     let mut env = SyncEnvelopeV2::from_v1(author.env(SyncOperationV1::CreateFolder {
@@ -170,8 +179,15 @@ fn negotiated_export_reads_actual_mixed_server_without_mutating_it() {
     assert_eq!(plan.archive_sha256, report.archive_sha256);
     assert_eq!(plan.manifest.libraries[0].snapshot_version, 2);
     assert_eq!(plan.manifest.libraries[1].snapshot_version, 1);
-    let deep = sink.snapshots.iter().find(|s| s.snapshot().library_id() == lib_a()).unwrap();
-    assert_eq!(deep.snapshot().to_canonical_bytes().unwrap(), before.snapshot_bytes);
+    let deep = sink
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot().library_id() == lib_a())
+        .unwrap();
+    assert_eq!(
+        deep.snapshot().to_canonical_bytes().unwrap(),
+        before.snapshot_bytes
+    );
     let VersionedSnapshot::V2(snapshot) = deep.snapshot() else {
         panic!("expected nested snapshot");
     };

@@ -489,7 +489,12 @@ fn fetch_all(
     let mut ids: Vec<(LibraryId, u32)> = if versioned {
         let list: LibraryList<LibraryRowV2> =
             serde_json::from_slice(&list_bytes).map_err(malformed)?;
-        if list.v != 2 || list.libraries.iter().any(|l| !matches!(l.snapshot_version, 1 | 2)) {
+        if list.v != 2
+            || list
+                .libraries
+                .iter()
+                .any(|l| !matches!(l.snapshot_version, 1 | 2))
+        {
             return Err(invalid_list());
         }
         list.libraries
@@ -502,7 +507,10 @@ fn fetch_all(
         if list.v != 1 {
             return Err(invalid_list());
         }
-        list.libraries.into_iter().map(|l| (l.library_id, 1)).collect()
+        list.libraries
+            .into_iter()
+            .map(|l| (l.library_id, 1))
+            .collect()
     };
     ids.sort_by_key(|(id, _)| *id);
     if ids.windows(2).any(|w| w[0].0 == w[1].0) {

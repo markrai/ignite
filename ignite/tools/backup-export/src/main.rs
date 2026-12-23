@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use backup_export::{
-    export_backup, export_backup_versioned, Credential, ExportErrorKind, ExportOptions,
-    HttpSource, Secret,
+    export_backup, export_backup_versioned, Credential, ExportErrorKind, ExportOptions, HttpSource,
+    Secret,
 };
 use portable_backup::Limits;
 
-const USAGE: &str = "usage: ignite-backup-export --server http://HOST:PORT --out FILE.zip [--versioned]
+const USAGE: &str =
+    "usage: ignite-backup-export --server http://HOST:PORT --out FILE.zip [--versioned]
 credential (environment only): IGNITE_BACKUP_BEARER=<device credential>
                            or  IGNITE_BACKUP_SESSION=<scribe_session cookie value>";
 
@@ -63,22 +64,18 @@ fn run() -> Result<(), String> {
     };
     let source = HttpSource::new(&server, credential).map_err(|e| e.to_string())?;
     if versioned {
-        let report = export_backup_versioned(
-            &source,
-            &out,
-            &Limits::DEFAULT,
-            &ExportOptions::default(),
-        )
-        .map_err(|e| {
-            if e.kind == ExportErrorKind::Unauthorized {
-                format!(
+        let report =
+            export_backup_versioned(&source, &out, &Limits::DEFAULT, &ExportOptions::default())
+                .map_err(|e| {
+                    if e.kind == ExportErrorKind::Unauthorized {
+                        format!(
                     "{}\n(set IGNITE_BACKUP_BEARER or IGNITE_BACKUP_SESSION for this server)",
                     e.message
                 )
-            } else {
-                e.to_string()
-            }
-        })?;
+                    } else {
+                        e.to_string()
+                    }
+                })?;
         println!(
             "exported format=2 libraries={} blobs={} bytes={} sha256={} path={}",
             report.manifest.libraries.len(),
