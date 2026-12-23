@@ -152,9 +152,11 @@ export async function fetchVerifiedCheckpoint(
   libraryId: string,
   bridge: Pick<ProtocolBridge, "verifyConfirmedReplay">,
   fetchFn: FetchLike = (i, init) => fetch(i, init),
+  replicaId?: string,
 ): Promise<{ head: NegotiatedLibraryHead; checkpoint: VerifiedReplicaCheckpoint }> {
   const id = checkUuid(libraryId, "library id");
   const head = await negotiatedLibraryHead(token, id, fetchFn);
+  const replica = replicaId === undefined ? undefined : checkUuid(replicaId, "replica id");
   const target = head.head_server_seq;
   if (target > MAX_REPLAY_OPERATIONS) throw new ApiError(0, "Verified replay exceeds operation limit");
   const root = `/v1/libraries/${id}`;
@@ -198,13 +200,15 @@ export async function fetchVerifiedCheckpoint(
     snapshot_sha256: head.snapshot_sha256,
     genesis_response,
     tail_responses,
+    ...(replica === undefined ? {} : { replica_id: replica }),
   });
   if (
     checkpoint.library_id !== id ||
     checkpoint.genesis_sha256 !== head.genesis_sha256 ||
     checkpoint.confirmed_through !== target.toString() ||
     checkpoint.snapshot_version !== head.snapshot_version ||
-    checkpoint.snapshot_sha256 !== head.snapshot_sha256
+    checkpoint.snapshot_sha256 !== head.snapshot_sha256 ||
+    (replica !== undefined && checkpoint.replica?.replica_id !== replica)
   ) throw new ApiError(0, "Verified checkpoint identity mismatch");
   return { head, checkpoint };
 }
