@@ -167,8 +167,8 @@ fn inspect_versioned(bytes: &[u8], declared: Option<u32>) -> Result<Inspected<Ve
         return fail(C::NonCanonical, "versioned snapshot is not canonical");
     }
     drop(canonical);
-    let state = LibraryStateV2::genesis(snapshot)
-        .map_err(|e| BackupError::new(C::InvalidState, e))?;
+    let state =
+        LibraryStateV2::genesis(snapshot).map_err(|e| BackupError::new(C::InvalidState, e))?;
     let snapshot = state
         .snapshot()
         .map_err(|e| BackupError::new(C::InvalidState, e))?;
