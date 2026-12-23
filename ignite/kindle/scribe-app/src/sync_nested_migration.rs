@@ -219,10 +219,14 @@ fn migrate_with_hook(
         hook("after_intent")?;
         intent
     };
+    durable_dir(&root.join(SYNC_DIR))?;
+    durable_dir(root)?;
     let hold = sync_verified::hold_authoring_for_maintenance(root)?;
     let mut epoch = verify_baseline(root, dir, &intent)?;
     drop(hold);
     if epoch.v == VERSIONED_EPOCH {
+        durable_dir(&root.join(FOLDERS_DIR))?;
+        durable_dir(dir)?;
         return Ok(epoch);
     }
     sync_verified::permit_sync_mutations(|| {
