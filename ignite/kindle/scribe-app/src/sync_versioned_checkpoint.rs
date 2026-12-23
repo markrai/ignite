@@ -608,7 +608,8 @@ fn apply_with_hook(
     let hold = crate::sync_verified::hold_authoring_for_maintenance(root)?;
     drop(hold);
     let bytes = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
-    let checkpoint: DurableCheckpoint = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let checkpoint: DurableCheckpoint =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let target = projected_target(&journal, &checkpoint)?;
     let target_bytes = target.to_canonical_bytes().map_err(|e| e.to_string())?;
     let mut record = ApplyRecord {
@@ -935,13 +936,12 @@ mod tests {
                 title: "Remote child".into(),
                 parent_folder_id: Some(parent),
             };
-            let confirmed = LibraryStateV2::from_v1(
-                LibraryState::genesis(self.flat.clone()).unwrap(),
-            )
-            .unwrap()
-            .apply(&env)
-            .unwrap()
-            .0;
+            let confirmed =
+                LibraryStateV2::from_v1(LibraryState::genesis(self.flat.clone()).unwrap())
+                    .unwrap()
+                    .apply(&env)
+                    .unwrap()
+                    .0;
             let snapshot = confirmed.snapshot().unwrap();
             let head = ConfirmedHead {
                 library_id: self.epoch.library_id,
