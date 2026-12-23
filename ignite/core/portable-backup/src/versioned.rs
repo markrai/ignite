@@ -69,8 +69,7 @@ impl BackupManifestV2 {
 
     pub fn to_canonical_bytes(&self, limits: &Limits) -> Result<Vec<u8>> {
         self.validate(limits)?;
-        let bytes =
-            to_canonical_json(self).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
+        let bytes = to_canonical_json(self).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
         if bytes.len() as u64 > limits.max_manifest_bytes {
             return fail(C::LimitExceeded, "versioned manifest exceeds byte limit");
         }
@@ -91,7 +90,10 @@ fn check_header(format: &str, version: u32) -> Result<()> {
         return fail(C::InvalidManifest, "invalid backup format");
     }
     if version != VERSIONED_BACKUP_FORMAT_VERSION {
-        return fail(C::UnsupportedVersion, format!("backup format version {version}"));
+        return fail(
+            C::UnsupportedVersion,
+            format!("backup format version {version}"),
+        );
     }
     Ok(())
 }
@@ -148,7 +150,10 @@ fn inspect_versioned(bytes: &[u8], declared: Option<u32>) -> Result<Inspected<Ve
     let header: Header = from_json(bytes).map_err(|e| BackupError::new(C::InvalidSnapshot, e))?;
     check_snapshot_version(header.v)?;
     if declared.is_some_and(|v| v != header.v) {
-        return fail(C::UnsupportedVersion, "snapshot version differs from manifest");
+        return fail(
+            C::UnsupportedVersion,
+            "snapshot version differs from manifest",
+        );
     }
     if header.v == SNAPSHOT_VERSION {
         let ins = inspect_snapshot(bytes)?;
@@ -216,7 +221,10 @@ impl ManifestBuilderV2 {
         }
         for (sha, len) in &ins.blobs {
             if self.blobs.get(sha).is_some_and(|old| old != len) {
-                return fail(C::BlobLengthMismatch, format!("conflicting blob length {sha}"));
+                return fail(
+                    C::BlobLengthMismatch,
+                    format!("conflicting blob length {sha}"),
+                );
             }
         }
         self.blobs.extend(ins.blobs);
@@ -288,7 +296,11 @@ pub struct BackupVerifierV2 {
 impl BackupVerifierV2 {
     pub fn new(manifest_bytes: &[u8], limits: &Limits) -> Result<Self> {
         let manifest = BackupManifestV2::parse(manifest_bytes, limits)?;
-        let entries: Vec<_> = manifest.libraries.iter().map(|l| l.library.clone()).collect();
+        let entries: Vec<_> = manifest
+            .libraries
+            .iter()
+            .map(|l| l.library.clone())
+            .collect();
         let versions = manifest
             .libraries
             .iter()

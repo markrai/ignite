@@ -114,7 +114,9 @@ fn rekey_preserves_nested_hierarchy_and_all_page_content() {
     let mut expected_flat = library_b();
     expected_flat.library_id = new_id;
     assert_eq!(
-        rekey_versioned_library(&flat, new_id).unwrap().canonical_bytes,
+        rekey_versioned_library(&flat, new_id)
+            .unwrap()
+            .canonical_bytes,
         expected_flat.to_canonical_bytes().unwrap()
     );
 }
@@ -152,7 +154,10 @@ fn wrong_snapshot_version_poisoning_and_invalid_hierarchy() {
     let bytes = manifest.to_canonical_bytes(&Limits::DEFAULT).unwrap();
     let mut verifier = BackupVerifierV2::new(&bytes, &Limits::DEFAULT).unwrap();
     assert_eq!(
-        verifier.add_snapshot(library_a_id(), &a[..]).unwrap_err().code,
+        verifier
+            .add_snapshot(library_a_id(), &a[..])
+            .unwrap_err()
+            .code,
         C::UnsupportedVersion
     );
     assert_eq!(verifier.finish().unwrap_err().code, C::Aborted);
@@ -166,7 +171,10 @@ fn wrong_snapshot_version_poisoning_and_invalid_hierarchy() {
     let manifest = manifest.to_canonical_bytes(&Limits::DEFAULT).unwrap();
     let mut verifier = BackupVerifierV2::new(&manifest, &Limits::DEFAULT).unwrap();
     assert_eq!(
-        verifier.add_snapshot(library_a_id(), &bytes[..]).unwrap_err().code,
+        verifier
+            .add_snapshot(library_a_id(), &bytes[..])
+            .unwrap_err()
+            .code,
         C::InvalidSnapshot
     );
     assert_eq!(verifier.finish().unwrap_err().code, C::Aborted);
@@ -185,7 +193,10 @@ fn exact_hash_canonicality_and_complete_blob_set_are_required() {
     let mut corrupt = a.clone();
     corrupt[0] = b'[';
     assert_eq!(
-        verifier.add_snapshot(library_a_id(), &corrupt[..]).unwrap_err().code,
+        verifier
+            .add_snapshot(library_a_id(), &corrupt[..])
+            .unwrap_err()
+            .code,
         C::HashMismatch
     );
 
@@ -196,7 +207,10 @@ fn exact_hash_canonicality_and_complete_blob_set_are_required() {
     let bytes = manifest.to_canonical_bytes(&Limits::DEFAULT).unwrap();
     let mut verifier = BackupVerifierV2::new(&bytes, &Limits::DEFAULT).unwrap();
     assert_eq!(
-        verifier.add_snapshot(library_a_id(), &pretty[..]).unwrap_err().code,
+        verifier
+            .add_snapshot(library_a_id(), &pretty[..])
+            .unwrap_err()
+            .code,
         C::NonCanonical
     );
 }
@@ -208,7 +222,10 @@ fn versioned_manifest_enforces_existing_bounds_and_duplicate_rules() {
         max_libraries: 1,
         ..Limits::DEFAULT
     };
-    assert_eq!(manifest.validate(&limits).unwrap_err().code, C::LimitExceeded);
+    assert_eq!(
+        manifest.validate(&limits).unwrap_err().code,
+        C::LimitExceeded
+    );
     manifest.libraries[1] = manifest.libraries[0].clone();
     assert_eq!(
         manifest.validate(&Limits::DEFAULT).unwrap_err().code,

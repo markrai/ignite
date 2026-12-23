@@ -94,7 +94,9 @@ impl BackupVerifier {
         library_id: LibraryId,
         reader: R,
     ) -> Result<VerifiedSnapshot> {
-        let (snapshot, entry) = self.state.add_snapshot(library_id, reader, inspect_snapshot)?;
+        let (snapshot, entry) = self
+            .state
+            .add_snapshot(library_id, reader, inspect_snapshot)?;
         Ok(VerifiedSnapshot {
             snapshot,
             source_snapshot_sha256: entry.source_snapshot_sha256,
