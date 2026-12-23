@@ -113,8 +113,8 @@ fn fetch(
             .ok_or("versioned replay byte limit exceeded")?;
         Ok::<_, String>(bytes)
     };
-    let head: Head = serde_json::from_slice(&read(&format!("{root}?protocol=2"))?)
-        .map_err(|e| e.to_string())?;
+    let head: Head =
+        serde_json::from_slice(&read(&format!("{root}?protocol=2"))?).map_err(|e| e.to_string())?;
     if head.protocol_version != 2
         || head.library_id != epoch.library_id
         || head.genesis_sha256 != epoch.genesis_sha256
@@ -217,7 +217,9 @@ fn validate_receipts(
             }
             continue;
         }
-        let receipt = receipts.next().ok_or("confirmed ACK has no ledger receipt")?;
+        let receipt = receipts
+            .next()
+            .ok_or("confirmed ACK has no ledger receipt")?;
         if receipt.client_seq != accepted.op.envelope.client_seq
             || receipt.operation_id != accepted.op.envelope.operation_id
             || receipt.server_seq != accepted.server_seq
@@ -267,10 +269,20 @@ fn publish(
         through: head.through_server_seq,
         snapshot_version: head.snapshot_version,
         snapshot_sha256: head.snapshot_sha256.clone(),
-        snapshot: String::from_utf8(verified.checkpoint.snapshot_bytes().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?,
-        history: String::from_utf8(verified.checkpoint.history_bytes().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?,
+        snapshot: String::from_utf8(
+            verified
+                .checkpoint
+                .snapshot_bytes()
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?,
+        history: String::from_utf8(
+            verified
+                .checkpoint
+                .history_bytes()
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?,
         receipts: verified.receipts,
     };
     let path = dir.join(CHECKPOINT_FILE);
@@ -308,11 +320,7 @@ fn publish(
     })
 }
 
-pub fn catch_up(
-    root: &Path,
-    dir: &Path,
-    cfg: &SyncConfigV1,
-) -> Result<VersionedCatchUp, String> {
+pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<VersionedCatchUp, String> {
     if !root.is_dir()
         || !dir.is_dir()
         || is_within(dir, root)
@@ -426,7 +434,8 @@ mod tests {
                 .apply(&env)
                 .unwrap()
                 .0;
-            let snapshot_hash = sha256_hex(&state.snapshot().unwrap().to_canonical_bytes().unwrap());
+            let snapshot_hash =
+                sha256_hex(&state.snapshot().unwrap().to_canonical_bytes().unwrap());
             Self {
                 dir,
                 epoch,
@@ -440,7 +449,11 @@ mod tests {
             let id = self.epoch.library_id;
             let root = format!("/v1/libraries/{id}");
             let hash = &self.epoch.genesis_sha256;
-            let snapshot_hash = if through == 0 { hash } else { &self.snapshot_hash };
+            let snapshot_hash = if through == 0 {
+                hash
+            } else {
+                &self.snapshot_hash
+            };
             let version = if through == 0 { 1 } else { 2 };
             let raw = std::str::from_utf8(&self.genesis).unwrap();
             let envelope = self.env.to_canonical_bytes().unwrap();
