@@ -8,7 +8,7 @@ use sync_protocol::{
 };
 
 use super::{
-    confirmed, inbound, is_within, read_confirmed_state, read_json, write_json, SyncStateV1,
+    confirmed, is_within, read_confirmed_state, read_json, write_json, SyncStateV1,
     APPLY_FILE, CONFIRMED_LOG_FILE, GENESIS_FILE, HISTORY_FILE, INBOX_FILE, LOCK_FILE, OUTBOX_FILE,
     STATE_FILE, SYNC_STATE_VERSION,
 };
@@ -106,7 +106,6 @@ fn verify_baseline(
         || present(&dir.join(RECOVERY_INTENT_FILE))?
         || present(&root.join(SYNC_DIR).join(RECOVERY_MAINTENANCE_FILE))?
         || present(&dir.join(APPLY_FILE))?
-        || inbound::read_marker(dir)?.is_some()
     {
         return Err("another sync maintenance transaction is pending".into());
     }
@@ -130,6 +129,9 @@ fn verify_baseline(
     let genesis = fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?;
     if sha256_hex(&genesis) != epoch.genesis_sha256 {
         return Err("migration genesis hash mismatch".into());
+    }
+    if !dir.join(CONFIRMED_LOG_FILE).is_file() {
+        return Err("migration requires the confirmed log".into());
     }
     let log = confirmed::scan_log(&dir.join(CONFIRMED_LOG_FILE), |_, _| Ok(()))?;
     if log.torn_tail {
@@ -213,11 +215,13 @@ fn migrate_with_hook(
         verify_baseline(root, dir, &intent)?;
         write_json(&root.join(SYNC_DIR), MIGRATION_FILE, &intent)?;
         durable_dir(&root.join(SYNC_DIR))?;
+        durable_dir(root)?;
         hook("after_intent")?;
         intent
     };
-    let _hold = sync_verified::hold_authoring_for_maintenance(root)?;
+    let hold = sync_verified::hold_authoring_for_maintenance(root)?;
     let mut epoch = verify_baseline(root, dir, &intent)?;
+    drop(hold);
     if epoch.v == VERSIONED_EPOCH {
         return Ok(epoch);
     }
@@ -233,4 +237,205 @@ fn migrate_with_hook(
     durable_dir(dir)?;
     hook("after_epoch")?;
     Ok(epoch)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sync_engine::LibraryState;
+
+    use super::*;
+    use crate::folders::{read_folders, FolderStore};
+    use crate::sync_outbound::{
+        initial_base_store, tests::env, versioned_journal::VersionedJournal, write_atomic,
+        OutboundSync,
+    };
+
+    struct Fixture {
+        root: PathBuf,
+        dir: PathBuf,
+        epoch: SyncStateV1,
+        head: VerifiedFlatHead,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let e = env("nested-migration");
+            fs::create_dir_all(&e.sync).unwrap();
+            let mut folders = FolderStore::open(&e.lib);
+            let live = vec!["notebook-1".to_owned()];
+            let parent = folders.create("Parent", &live).unwrap();
+            folders
+                .set_folder("notebook-1", Some(&parent), &live)
+                .unwrap();
+            let identity = crate::sync_local::ensure_sync_identity(&e.lib)
+                .unwrap()
+                .identity;
+            let replica = crate::sync_local::ensure_replica_state(&e.sync, Some(&e.lib))
+                .unwrap();
+            let snapshot = crate::sync_local::build_snapshot(&e.lib, &identity).unwrap();
+            let raw = snapshot.to_canonical_bytes().unwrap();
+            let hash = sha256_hex(&raw);
+            let epoch = SyncStateV1 {
+                v: SYNC_STATE_VERSION,
+                library_id: identity.library_id,
+                replica_id: replica.replica_id,
+                genesis_sha256: hash.clone(),
+                genesis_uploaded: true,
+                acked_client_seq: 0,
+                next_client_seq: 1,
+                server_base_url: Some("http://127.0.0.1:1".into()),
+                server_cursor: 0,
+                server_id: None,
+            };
+            let head = VerifiedFlatHead {
+                library_id: epoch.library_id,
+                server_base_url: epoch.server_base_url.clone().unwrap(),
+                server_id: epoch.server_id,
+                genesis_sha256: hash.clone(),
+                snapshot_sha256: hash,
+                through_server_seq: 0,
+                accept_nested_folders: true,
+            };
+            write_atomic(&e.sync, GENESIS_FILE, &raw).unwrap();
+            let state = LibraryState::genesis(snapshot).unwrap();
+            drop(initial_base_store(&e.sync, state, 0).unwrap());
+            for name in [OUTBOX_FILE, HISTORY_FILE, INBOX_FILE] {
+                write_atomic(&e.sync, name, b"").unwrap();
+            }
+            write_json(&e.sync, STATE_FILE, &epoch).unwrap();
+            Self {
+                root: e.lib,
+                dir: e.sync,
+                epoch,
+                head,
+            }
+        }
+
+        fn migrate(&self) -> Result<SyncStateV1, String> {
+            migrate_drained_epoch(&self.root, &self.dir, &self.head)
+        }
+
+        fn assert_finished(&self) {
+            let mut expected = self.epoch.clone();
+            expected.v = VERSIONED_EPOCH;
+            assert_eq!(
+                read_json::<SyncStateV1>(&self.dir.join(STATE_FILE)).unwrap(),
+                expected
+            );
+            assert!(matches!(
+                read_local(&self.root, self.epoch.library_id).unwrap(),
+                LocalFolders::V2(_)
+            ));
+            assert!(read_folders(&self.root).is_err());
+            assert!(migration_present(&self.root).unwrap());
+            assert!(sync_verified::note_library_mutation(&self.root).is_err());
+            let journal = VersionedJournal::open(&self.dir).unwrap();
+            assert_eq!(journal.next_client_seq(), Some(self.epoch.next_client_seq));
+            assert!(journal.pending().is_empty());
+            assert!(journal.accepted().is_empty());
+            drop(journal);
+            assert_eq!(self.migrate().unwrap(), expected);
+            let legacy = OutboundSync::open(&self.root, &self.dir);
+            match legacy {
+                Ok(sync) => {
+                    sync.shutdown(Duration::from_millis(100));
+                    panic!("V1 runtime opened a migrated epoch");
+                }
+                Err(e) => assert!(e.contains("nested folder migration")),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            sync_verified::clear_registry_for(&self.root);
+            let _ = fs::remove_dir_all(self.root.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn migration_preserves_confirmed_checkpoint_and_genesis() {
+        let f = Fixture::new();
+        let old = read_folders(&f.root).unwrap();
+        let (before, through) = read_confirmed_state(&f.dir, f.epoch.library_id).unwrap();
+        let genesis = fs::read(f.dir.join(GENESIS_FILE)).unwrap();
+        f.migrate().unwrap();
+        f.assert_finished();
+        assert_eq!(fs::read(f.dir.join(GENESIS_FILE)).unwrap(), genesis);
+        let (after, cursor) = read_confirmed_state(&f.dir, f.epoch.library_id).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(cursor, through);
+        let LocalFolders::V2(folders) = read_local(&f.root, f.epoch.library_id).unwrap() else {
+            panic!("expected V2 folders");
+        };
+        assert_eq!(folders.into_flat(f.epoch.library_id).unwrap(), old);
+    }
+
+    #[test]
+    fn every_durable_boundary_resumes_without_reauthoring() {
+        for point in ["after_intent", "after_folders", "after_epoch"] {
+            let f = Fixture::new();
+            let hook = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(migrate_with_hook(&f.root, &f.dir, &f.head, &hook).is_err());
+            assert!(migration_present(&f.root).unwrap());
+            assert!(sync_verified::note_library_mutation(&f.root).is_err());
+            let epoch: SyncStateV1 = read_json(&f.dir.join(STATE_FILE)).unwrap();
+            if point != "after_epoch" {
+                assert_eq!(epoch, f.epoch);
+                assert!(VersionedJournal::open(&f.dir).is_err());
+            }
+            f.migrate().unwrap();
+            f.assert_finished();
+        }
+    }
+
+    #[test]
+    fn dirty_replica_and_wrong_head_refuse_before_intent() {
+        let f = Fixture::new();
+        let mut wrong = f.head.clone();
+        wrong.through_server_seq += 1;
+        assert!(migrate_drained_epoch(&f.root, &f.dir, &wrong).is_err());
+        wrong = f.head.clone();
+        wrong.accept_nested_folders = false;
+        assert!(migrate_drained_epoch(&f.root, &f.dir, &wrong).is_err());
+        for name in [OUTBOX_FILE, HISTORY_FILE, INBOX_FILE] {
+            write_atomic(&f.dir, name, b"unconsumed").unwrap();
+            assert!(f.migrate().is_err());
+            assert_eq!(fs::read(f.dir.join(name)).unwrap(), b"unconsumed");
+            write_atomic(&f.dir, name, b"").unwrap();
+        }
+        assert!(!migration_present(&f.root).unwrap());
+        assert!(read_folders(&f.root).is_ok());
+        assert_eq!(
+            read_json::<SyncStateV1>(&f.dir.join(STATE_FILE)).unwrap(),
+            f.epoch
+        );
+    }
+
+    #[test]
+    fn local_divergence_and_changed_retry_are_refused() {
+        let f = Fixture::new();
+        let mut folders = FolderStore::open(&f.root);
+        folders.create("Unjournaled", &[]).unwrap();
+        assert!(f.migrate().is_err());
+        assert!(!migration_present(&f.root).unwrap());
+
+        let f = Fixture::new();
+        assert!(migrate_with_hook(&f.root, &f.dir, &f.head, &|_| Err("interrupted".into()))
+            .is_err());
+        let mut changed = f.head.clone();
+        changed.through_server_seq += 1;
+        assert!(migrate_drained_epoch(&f.root, &f.dir, &changed).is_err());
+        assert!(migration_present(&f.root).unwrap());
+        f.migrate().unwrap();
+        f.assert_finished();
+    }
 }
