@@ -341,6 +341,27 @@ authoring. This checkpoint handles a drained flat baseline only; migration of
 a replica already behind an active nested server and browser integration remain
 outstanding.
 
+### NF.2b.2c.2b.3a verified confirmed replay and browser catch-up
+
+A shared disposable replay candidate starts at exact canonical V1 or V2 genesis
+bytes, checks the captured head's genesis hash, and consumes original ledger
+envelopes in contiguous server order. It validates replica sequence continuity,
+global operation uniqueness within the library, identity, canonical bytes and
+semantic application. V1-to-V2 activation is sticky; V1 after activation is
+refused. Only an exact target cursor, snapshot version and canonical snapshot
+hash can produce a verified checkpoint. History is reconstructed by the reducer,
+not inferred from the visible snapshot.
+
+The browser's explicit negotiated catch-up API captures a head and obtains
+genesis and bounded tail pages using the existing authenticated GET boundary.
+Original response text is passed to Rust/WASM; raw JSON values preserve the
+server's canonical bytes, including full-width sequence numbers. A moving server
+may be ahead of the captured head, but cannot alter the fixed replay target.
+The initial browser full-replay API refuses above 32 MiB or 50,000 operations
+rather than attempting an unbounded allocation. Incremental persisted checkpoint
+catch-up, ACK provenance, outbox coordination and Kindle runtime integration
+remain pending. No production session uses this API yet.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -362,7 +383,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2a: browser protocol and WASM integration boundary (this checkpoint).
 - NF.2b.2c.2b.1: durable browser outbox and downgrade barrier (this checkpoint).
 - NF.2b.2c.2b.2: Kindle versioned journal and restart contract (this checkpoint).
-- NF.2b.2c.2b.3: verified client checkpoint and negotiated push integration (depends on NF.2c storage).
+- NF.2b.2c.2b.3a: verified confirmed replay and negotiated browser catch-up (this checkpoint).
+- NF.2b.2c.2b.3b: durable verified checkpoints, ACK provenance and negotiated push integration.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).

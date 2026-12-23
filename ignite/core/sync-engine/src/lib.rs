@@ -14,6 +14,7 @@
 //! repaired silently. See `docs/SYNC_ARCHITECTURE.md` for the per-operation rules.
 
 mod apply;
+mod confirmed_replay;
 mod erase;
 mod folders;
 mod nested_state;
@@ -23,6 +24,7 @@ mod state;
 pub mod testkit;
 
 pub use apply::{Outcome, SemanticError, SemanticErrorCode};
+pub use confirmed_replay::{ConfirmedHead, ConfirmedReplay, VerifiedCheckpoint};
 pub use erase::{erase_page_strokes, fragment_id, sweep_segments, EraseResult};
 pub use folders::{apply_folder_operation, FolderHost, FolderProjection, NotebookSlot};
 pub use nested_state::{replay_v2, LibraryStateV2};

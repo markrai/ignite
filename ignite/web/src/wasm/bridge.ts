@@ -94,6 +94,10 @@ export class ProtocolBridge {
     return this.must({ fn: "mint_id", kind, unix_ms: String(Math.floor(now())), random_hex: hex });
   }
 
+  verifyConfirmedReplay(request: ConfirmedReplayRequest): VerifiedReplicaCheckpoint {
+    return JSON.parse(this.must({ fn: "verify_confirmed_replay", request })) as VerifiedReplicaCheckpoint;
+  }
+
   projectReplicaPending(request: ReplicaProjectionRequest): ReplicaProjection {
     return JSON.parse(this.must({ fn: "project_replica_pending", request })) as ReplicaProjection;
   }
@@ -391,4 +395,24 @@ export function loadBridge(): Promise<ProtocolBridge> {
       });
   }
   return shared;
+}
+
+export interface ConfirmedReplayRequest {
+  library_id: string;
+  genesis_sha256: string;
+  through_server_seq: string;
+  snapshot_version: 1 | 2;
+  snapshot_sha256: string;
+  genesis_response: string;
+  tail_responses: string[];
+}
+
+export interface VerifiedReplicaCheckpoint {
+  library_id: string;
+  genesis_sha256: string;
+  confirmed_through: string;
+  snapshot_version: 1 | 2;
+  snapshot_sha256: string;
+  snapshot: string;
+  history: string;
 }
