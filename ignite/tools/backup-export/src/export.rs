@@ -141,10 +141,13 @@ enum Builder {
 }
 
 impl Builder {
-    fn add(&mut self, source: SnapshotSource<'_>, limits: &Limits) -> R<LibraryId> {
+    fn add(&mut self, source: SnapshotSource<'_>, limits: &Limits) -> R<(LibraryId, u32)> {
         Ok(match self {
-            Self::V1(b) => b.add_snapshot(source, limits)?.source_library_id,
-            Self::V2(b) => b.add_snapshot(source, limits)?.library.source_library_id,
+            Self::V1(b) => (b.add_snapshot(source, limits)?.source_library_id, 1),
+            Self::V2(b) => {
+                let l = b.add_snapshot(source, limits)?;
+                (l.library.source_library_id, l.snapshot_version)
+            }
         })
     }
 
@@ -420,9 +423,9 @@ impl Drop for Staging {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LibraryList {
+struct LibraryList<T> {
     v: u32,
-    libraries: Vec<LibraryRow>,
+    libraries: Vec<T>,
 }
 
 /// Only `library_id` is used. The head and counts describe the moment of listing; each
@@ -436,8 +439,18 @@ struct LibraryRow {
     snapshot_sha256: Sha256Hex,
     notebook_count: u64,
     page_count: u64,
-    #[serde(default)]
-    snapshot_version: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct LibraryRowV2 {
+    library_id: LibraryId,
+    head_server_seq: u64,
+    snapshot_sha256: Sha256Hex,
+    notebook_count: u64,
+    page_count: u64,
+    snapshot_version: u32,
 }
 
 #[derive(Deserialize)]
@@ -464,29 +477,35 @@ fn fetch_all(
         "/v1/libraries"
     };
     let list_bytes = get_bounded(source, list_path, list_cap)?;
-    let list: LibraryList = serde_json::from_slice(&list_bytes).map_err(|e| {
+    let malformed = |e: serde_json::Error| {
+        ExportError::new(ExportErrorKind::Malformed, format!("GET {list_path}: {e}"))
+    };
+    let invalid_list = || {
         ExportError::new(
             ExportErrorKind::Malformed,
-            format!("GET /v1/libraries: {e}"),
+            format!("GET {list_path}: unsupported list version"),
         )
-    })?;
-    if list.v != if versioned { 2 } else { 1 }
-        || list.libraries.iter().any(|l| {
-            if versioned {
-                !matches!(l.snapshot_version, Some(1 | 2))
-            } else {
-                l.snapshot_version.is_some()
-            }
-        })
-    {
-        return Err(ExportError::new(
-            ExportErrorKind::Malformed,
-            format!("GET /v1/libraries: unsupported list version {}", list.v),
-        ));
-    }
-    let mut ids: Vec<LibraryId> = list.libraries.iter().map(|l| l.library_id).collect();
-    ids.sort();
-    if ids.windows(2).any(|w| w[0] == w[1]) {
+    };
+    let mut ids: Vec<(LibraryId, u32)> = if versioned {
+        let list: LibraryList<LibraryRowV2> =
+            serde_json::from_slice(&list_bytes).map_err(malformed)?;
+        if list.v != 2 || list.libraries.iter().any(|l| !matches!(l.snapshot_version, 1 | 2)) {
+            return Err(invalid_list());
+        }
+        list.libraries
+            .into_iter()
+            .map(|l| (l.library_id, l.snapshot_version))
+            .collect()
+    } else {
+        let list: LibraryList<LibraryRow> =
+            serde_json::from_slice(&list_bytes).map_err(malformed)?;
+        if list.v != 1 {
+            return Err(invalid_list());
+        }
+        list.libraries.into_iter().map(|l| (l.library_id, 1)).collect()
+    };
+    ids.sort_by_key(|(id, _)| *id);
+    if ids.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(ExportError::new(
             ExportErrorKind::Malformed,
             "GET /v1/libraries lists a library twice",
@@ -510,7 +529,7 @@ fn fetch_all(
     } else {
         Builder::V1(ManifestBuilder::new())
     };
-    for id in &ids {
+    for (id, listed_version) in &ids {
         let path = if versioned {
             format!("/v1/libraries/{id}/snapshot?protocol=2")
         } else {
@@ -543,7 +562,7 @@ fn fetch_all(
                 ),
             ));
         }
-        let entry_id = builder.add(
+        let (entry_id, snapshot_version) = builder.add(
             SnapshotSource {
                 through_server_seq: resp.through_server_seq,
                 canonical_bytes: bytes,
@@ -553,10 +572,13 @@ fn fetch_all(
         if entry_id != *id {
             return Err(ExportError::new(
                 ExportErrorKind::Backup(BackupErrorCode::LibraryMismatch),
-                format!(
-                    "snapshot of library {id} is library {}",
-                    entry_id
-                ),
+                format!("snapshot of library {id} is library {entry_id}"),
+            ));
+        }
+        if snapshot_version < *listed_version {
+            return Err(ExportError::new(
+                ExportErrorKind::Backup(BackupErrorCode::UnsupportedVersion),
+                format!("library {id}: snapshot version regressed after enumeration"),
             ));
         }
         staging.charge(bytes.len() as u64)?;
