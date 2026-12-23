@@ -90,6 +90,8 @@ pub const LOCK_FILE: &str = "sync.lock";
 /// `sync-state.json` version written by S2C (S2B wrote 1).
 pub const SYNC_STATE_VERSION: u32 = 2;
 
+#[path = "sync_nested_migration.rs"]
+pub mod nested_migration;
 #[path = "sync_versioned_journal.rs"]
 pub mod versioned_journal;
 
@@ -1276,6 +1278,9 @@ impl OutboundSync {
             .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
         lock.try_lock()
             .map_err(|e| format!("REFUSE SYNC: {} is in use ({e})", sync_dir.display()))?;
+        if nested_migration::migration_present(library_root)? {
+            return Err("REFUSE SYNC: nested folder migration requires the V2 runtime".into());
+        }
         // Checked under the lock: an adoption publishes only after taking it.
         if crate::sync_adopt::adoption_pending(sync_dir) {
             return Err(format!(

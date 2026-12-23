@@ -316,6 +316,31 @@ unchanged. The new entry point is not called by the production UI.
 Coordinated local metadata/epoch migration and verified client checkpoint and
 transport integration remain outstanding.
 
+### NF.2c.2b.2c coordinated drained Kindle epoch migration
+
+The explicitly offline migration primitive takes the existing sync lock and a
+caller-verified, authenticated flat server head (same endpoint, server identity,
+library, genesis hash, cursor and snapshot hash, with nested authoring enabled).
+It refuses unuploaded genesis, outstanding or uncompactable journals, inbox,
+accepted bridge, apply/adoption/recovery transactions, torn confirmed log,
+identity changes and local/confirmed divergence. The existing V1 confirmed
+checkpoint and original genesis are retained intact. No operation bytes are
+rewritten. The empty V1 outbox becomes the initial empty versioned journal.
+
+A durable library-local intent blocks ordinary mutation admission and V1
+sync startup before folder metadata changes. Once current ordinary writes drain,
+the migration rechecks the baseline, converts the folder file losslessly and
+publishes epoch 3 last. An interruption can resume only with the original
+verified head and exact expected epoch/folder state. The authoring hold remains
+on disk after completion until the V2 runtime is wired and can safely release it.
+This is a roll-forward primitive, not a downgrade path. Exclude older binaries
+and other local processes before invoking it; current code does not call it
+automatically. The next runtime phase must authenticate the head, revalidate
+server progress, and establish versioned confirmed checkpoints before enabling
+authoring. This checkpoint handles a drained flat baseline only; migration of
+a replica already behind an active nested server and browser integration remain
+outstanding.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -343,7 +368,7 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
 - NF.2c.2b.2a: negotiated archive export and verification (this checkpoint).
 - NF.2c.2b.2b: atomic mixed-version restore publication (this checkpoint).
-- NF.2c.2b.2c: coordinated local metadata and replica epoch migration.
+- NF.2c.2b.2c: coordinated drained Kindle local metadata and replica epoch migration (this checkpoint).
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
