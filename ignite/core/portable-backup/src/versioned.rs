@@ -43,7 +43,8 @@ impl BackupManifestV2 {
             format: String,
             format_version: u32,
         }
-        let header: Header = from_json(bytes).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
+        let header: Header =
+            from_json(bytes).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
         check_header(&header.format, header.format_version)?;
         let manifest: Self =
             from_json(bytes).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
@@ -68,7 +69,8 @@ impl BackupManifestV2 {
 
     pub fn to_canonical_bytes(&self, limits: &Limits) -> Result<Vec<u8>> {
         self.validate(limits)?;
-        let bytes = to_canonical_json(self).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
+        let bytes =
+            to_canonical_json(self).map_err(|e| BackupError::new(C::InvalidManifest, e))?;
         if bytes.len() as u64 > limits.max_manifest_bytes {
             return fail(C::LimitExceeded, "versioned manifest exceeds byte limit");
         }

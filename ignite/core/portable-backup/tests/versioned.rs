@@ -48,7 +48,10 @@ fn mixed_versions_preserve_original_bytes_and_share_blobs() {
     assert_eq!(manifest.libraries[1].snapshot_version, 1);
     assert_eq!(manifest.blobs.len(), 2);
     let bytes = manifest.to_canonical_bytes(&Limits::DEFAULT).unwrap();
-    assert_eq!(BackupManifestV2::parse(&bytes, &Limits::DEFAULT).unwrap(), manifest);
+    assert_eq!(
+        BackupManifestV2::parse(&bytes, &Limits::DEFAULT).unwrap(),
+        manifest
+    );
     let reversed = BackupManifestV2::for_snapshots(
         &[
             SnapshotSource {
@@ -93,10 +96,21 @@ fn rekey_preserves_nested_hierarchy_and_all_page_content() {
     let restored = rekey_versioned_library(&deep, new_id).unwrap();
     let mut expected = nested();
     expected.library_id = new_id;
-    assert_eq!(SyncSnapshotV2::parse(&restored.canonical_bytes).unwrap(), expected);
+    assert_eq!(
+        SyncSnapshotV2::parse(&restored.canonical_bytes).unwrap(),
+        expected
+    );
     assert_eq!(restored.source_snapshot_sha256, sha256_hex(&a));
-    assert_ne!(restored.source_snapshot_sha256, restored.restored_snapshot_sha256);
-    assert_eq!(rekey_versioned_library(&deep, library_a_id()).unwrap_err().code, C::SameLibrary);
+    assert_ne!(
+        restored.source_snapshot_sha256,
+        restored.restored_snapshot_sha256
+    );
+    assert_eq!(
+        rekey_versioned_library(&deep, library_a_id())
+            .unwrap_err()
+            .code,
+        C::SameLibrary
+    );
     let mut expected_flat = library_b();
     expected_flat.library_id = new_id;
     assert_eq!(
@@ -109,9 +123,19 @@ fn rekey_preserves_nested_hierarchy_and_all_page_content() {
 fn legacy_reader_refuses_new_format_and_v2_reader_refuses_legacy_format() {
     let (manifest, _, _) = fixture();
     let bytes = manifest.to_canonical_bytes(&Limits::DEFAULT).unwrap();
-    assert_eq!(BackupVerifier::new(&bytes, &Limits::DEFAULT).unwrap_err().code, C::UnsupportedVersion);
+    assert_eq!(
+        BackupVerifier::new(&bytes, &Limits::DEFAULT)
+            .unwrap_err()
+            .code,
+        C::UnsupportedVersion
+    );
     let old = common::backup();
-    assert_eq!(BackupVerifierV2::new(&old.manifest, &Limits::DEFAULT).unwrap_err().code, C::UnsupportedVersion);
+    assert_eq!(
+        BackupVerifierV2::new(&old.manifest, &Limits::DEFAULT)
+            .unwrap_err()
+            .code,
+        C::UnsupportedVersion
+    );
     assert_eq!(
         BackupManifestV1::parse(&old.manifest, &Limits::DEFAULT)
             .unwrap()
@@ -186,12 +210,21 @@ fn versioned_manifest_enforces_existing_bounds_and_duplicate_rules() {
     };
     assert_eq!(manifest.validate(&limits).unwrap_err().code, C::LimitExceeded);
     manifest.libraries[1] = manifest.libraries[0].clone();
-    assert_eq!(manifest.validate(&Limits::DEFAULT).unwrap_err().code, C::DuplicateEntry);
+    assert_eq!(
+        manifest.validate(&Limits::DEFAULT).unwrap_err().code,
+        C::DuplicateEntry
+    );
     let mut builder = portable_backup::ManifestBuilderV2::new();
     let source = SnapshotSource {
         through_server_seq: 71,
         canonical_bytes: &a,
     };
     builder.add_snapshot(source, &Limits::DEFAULT).unwrap();
-    assert_eq!(builder.add_snapshot(source, &Limits::DEFAULT).unwrap_err().code, C::DuplicateEntry);
+    assert_eq!(
+        builder
+            .add_snapshot(source, &Limits::DEFAULT)
+            .unwrap_err()
+            .code,
+        C::DuplicateEntry
+    );
 }
