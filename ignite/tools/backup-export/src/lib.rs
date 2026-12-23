@@ -18,6 +18,7 @@ mod export;
 mod source;
 
 pub use export::{
-    export_backup, export_backup_with, ExportError, ExportErrorKind, ExportOptions, ExportReport,
+    export_backup, export_backup_versioned, export_backup_with, ExportError, ExportErrorKind,
+    ExportOptions, ExportReport, VersionedExportReport,
 };
 pub use source::{Credential, HttpSource, ReadOnlySource, Secret, SourceError, SourceResponse};

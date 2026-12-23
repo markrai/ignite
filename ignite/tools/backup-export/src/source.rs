@@ -25,7 +25,7 @@ pub struct SourceResponse<'a> {
 }
 
 pub trait ReadOnlySource {
-    /// GET `path` (always starting with `/v1/`, no query). Implementations must issue only
+    /// GET `path` (starting with `/v1/`, optionally negotiated library protocol 2). Implementations must issue only
     /// GET requests and must not follow redirects.
     fn get(&self, path: &str) -> Result<SourceResponse<'_>, SourceError>;
 }
@@ -118,7 +118,18 @@ impl HttpSource {
 
 impl ReadOnlySource for HttpSource {
     fn get(&self, path: &str) -> Result<SourceResponse<'_>, SourceError> {
-        if !path.starts_with("/v1/") || path.contains("..") || path.contains('?') {
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let negotiated = query == "protocol=2"
+            && (route == "/v1/libraries"
+                || route
+                    .strip_prefix("/v1/libraries/")
+                    .and_then(|r| r.strip_suffix("/snapshot"))
+                    .is_some_and(|id| id.parse::<sync_protocol::LibraryId>().is_ok()));
+        if !route.starts_with("/v1/")
+            || route.contains("..")
+            || route.contains('#')
+            || (path.contains('?') && !negotiated)
+        {
             return Err(SourceError(format!("refused non-/v1 path {path:?}")));
         }
         let mut req = self.agent.get(&format!("{}{path}", self.base));

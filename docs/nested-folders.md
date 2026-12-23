@@ -287,6 +287,18 @@ publication. Old backup readers refuse format 2; the existing production backup
 path stays format 1. Coordinated migration and V2 genesis publication still need
 explicit transactional integration before activation.
 
+### NF.2c.2b.2a negotiated archive export and inspection
+
+Explicit versioned export negotiates protocol 2 for enumeration and each snapshot,
+uses the exact captured bytes and server hash, and emits format 2 ZIPs through
+the existing bounded staging and no-overwrite publication pipeline. The ordinary
+export API remains format 1. The strict archive reader provides an explicit
+format-2 verification/staging entry point using the same ZIP structure checks,
+bounded inflation, CRC checks and logical verifier. It does not publish libraries.
+The existing restore API still refuses format 2; the server explicitly refuses
+V2 genesis today. Atomic mixed-version genesis publication and coordinated migration
+are required before wiring this into production restore or the UI.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -312,7 +324,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
-- NF.2c.2b.2: archive export/restore integration and coordinated migration.
+- NF.2c.2b.2a: negotiated archive export and verification (this checkpoint).
+- NF.2c.2b.2b: atomic mixed-version restore publication and coordinated migration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
