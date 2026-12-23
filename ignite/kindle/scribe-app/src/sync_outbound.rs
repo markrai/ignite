@@ -92,6 +92,8 @@ pub const SYNC_STATE_VERSION: u32 = 2;
 
 #[path = "sync_nested_migration.rs"]
 pub mod nested_migration;
+#[path = "sync_versioned_checkpoint.rs"]
+pub mod versioned_checkpoint;
 #[path = "sync_versioned_journal.rs"]
 pub mod versioned_journal;
 

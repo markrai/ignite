@@ -334,6 +334,10 @@ impl VersionedJournal {
         })
     }
 
+    pub(crate) fn epoch(&self) -> &SyncStateV1 {
+        &self.state.epoch
+    }
+
     pub fn next_client_seq(&self) -> Option<u64> {
         self.state.last_client.checked_add(1)
     }
