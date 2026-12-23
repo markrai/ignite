@@ -1,0 +1,102 @@
+use scribe_web_wasm::handle;
+use serde_json::{json, Value};
+use sync_engine::testkit::{fd, genesis, replica, Author};
+use sync_engine::{LibraryState, LibraryStateV2};
+use sync_protocol::{sha256_hex, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2};
+
+fn fixture() -> (Value, LibraryStateV2) {
+    let genesis = genesis();
+    let raw = String::from_utf8(genesis.to_canonical_bytes().unwrap()).unwrap();
+    let hash = sha256_hex(raw.as_bytes());
+    let id = genesis.library_id;
+    let mut author = Author::new(replica(1));
+    let parent = author.env(SyncOperationV1::CreateFolder {
+        folder_id: fd(1),
+        title: "Parent".into(),
+    });
+    let mut child = SyncEnvelopeV2::from_v1(author.env(SyncOperationV1::CreateFolder {
+        folder_id: fd(2),
+        title: "Child".into(),
+    }))
+    .unwrap();
+    child.operation = SyncOperationV2::CreateNestedFolder {
+        folder_id: fd(2),
+        title: "Child".into(),
+        parent_folder_id: Some(fd(1)),
+    };
+    let state = LibraryState::genesis(genesis)
+        .unwrap()
+        .apply(&parent)
+        .unwrap()
+        .0;
+    let state = LibraryStateV2::from_v1(state)
+        .unwrap()
+        .apply(&child)
+        .unwrap()
+        .0;
+    let p = String::from_utf8(parent.to_canonical_bytes().unwrap()).unwrap();
+    let c = String::from_utf8(child.to_canonical_bytes().unwrap()).unwrap();
+    let request = json!({
+        "fn": "verify_confirmed_replay",
+        "request": {
+            "library_id": id,
+            "genesis_sha256": hash,
+            "through_server_seq": "2",
+            "snapshot_version": 2,
+            "snapshot_sha256": sha256_hex(&state.snapshot().unwrap().to_canonical_bytes().unwrap()),
+            "genesis_response": format!(
+                r#"{{"library_id":"{id}","genesis_sha256":"{hash}","snapshot":{raw}}}"#
+            ),
+            "tail_responses": [
+                format!(
+                    r#"{{"library_id":"{id}","head_server_seq":3,"operations":[{{"server_seq":1,"envelope":{p}}}],"next_after":1}}"#
+                ),
+                format!(
+                    r#"{{"library_id":"{id}","head_server_seq":3,"operations":[{{"server_seq":2,"envelope":{c}}}],"next_after":2}}"#
+                )
+            ]
+        }
+    });
+    (request, state)
+}
+
+fn call(request: &Value) -> Value {
+    serde_json::from_str(&handle(&request.to_string())).unwrap()
+}
+
+#[test]
+fn verifies_original_raw_envelopes_against_fixed_head() {
+    let (request, expected) = fixture();
+    let result = call(&request);
+    let checkpoint: Value = serde_json::from_str(result["ok"].as_str().unwrap()).unwrap();
+    assert_eq!(checkpoint["confirmed_through"], "2");
+    assert_eq!(checkpoint["snapshot_version"], 2);
+    assert_eq!(
+        checkpoint["snapshot"].as_str().unwrap().as_bytes(),
+        expected.snapshot().unwrap().to_canonical_bytes().unwrap()
+    );
+    assert_eq!(
+        checkpoint["history"].as_str().unwrap().as_bytes(),
+        expected.history().to_canonical_bytes().unwrap()
+    );
+}
+
+#[test]
+fn rejects_missing_tail_and_forged_cursor() {
+    let (mut request, _) = fixture();
+    request["request"]["tail_responses"].as_array_mut().unwrap().pop();
+    assert!(call(&request)["err"].is_string());
+
+    let (mut request, _) = fixture();
+    let raw = request["request"]["tail_responses"][1].as_str().unwrap();
+    request["request"]["tail_responses"][1] = json!(raw.replace("\"next_after\":2", "\"next_after\":1"));
+    assert!(call(&request)["err"].is_string());
+}
+
+#[test]
+fn rejects_reencoded_envelope_even_when_semantics_are_identical() {
+    let (mut request, _) = fixture();
+    let raw = request["request"]["tail_responses"][0].as_str().unwrap();
+    request["request"]["tail_responses"][0] = json!(raw.replace("\"envelope\":{", "\"envelope\":{ "));
+    assert!(call(&request)["err"].is_string());
+}
