@@ -6,18 +6,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use sync_engine::{
-    ConfirmedHead, ConfirmedReplay, HistoryV1, LibraryState, LibraryStateV2, PendingProjection,
-    ProjectionState, VerifiedCheckpoint,
+    AuthoringHead, ConfirmedHead, ConfirmedReplay, HistoryV1, LibraryState, LibraryStateV2,
+    PendingProjection, ProjectionState, VerifiedCheckpoint,
 };
 use sync_protocol::{
     sha256_hex, BackgroundRef, LibraryId, OperationId, ReplicaId, ReplicaStateV1, Sha256Hex,
-    SyncEnvelopeV1, SyncEnvelopeV2, SyncSnapshotV1, SyncSnapshotV2, REPLICA_STATE_FILE,
+    SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1, SyncSnapshotV2,
+    REPLICA_STATE_FILE,
 };
 
-use super::versioned_journal::VersionedJournal;
+use super::versioned_journal::{VersionedJournal, VersionedOp};
 use super::{
     is_within, read_json, redact, write_atomic, write_json, SyncConfigV1, SyncStateV1, BLOB_DIR,
-    GENESIS_FILE, HTTP_CONNECT_TIMEOUT, HTTP_IO_TIMEOUT, HTTP_REQUEST_DEADLINE, OUTBOX_FILE,
+    GENESIS_FILE, HTTP_CONNECT_TIMEOUT, HTTP_IO_TIMEOUT, HTTP_REQUEST_DEADLINE, MAX_BATCH_BYTES,
+    MAX_BATCH_OPS, OUTBOX_FILE,
 };
 
 use crate::sync_materialize::{
@@ -601,6 +603,17 @@ fn apply_with_hook(
     hook: Hook<'_>,
 ) -> Result<MaterializeReport, String> {
     let journal = open_migrated(root, dir)?;
+    apply_locked(root, dir, device, cfg, hook, &journal)
+}
+
+fn apply_locked(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: Option<&SyncConfigV1>,
+    hook: Hook<'_>,
+    journal: &VersionedJournal,
+) -> Result<MaterializeReport, String> {
     let epoch = journal.epoch();
     if let Some(cfg) = cfg {
         check_link(epoch, cfg)?;
@@ -610,7 +623,7 @@ fn apply_with_hook(
     let bytes = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
     let checkpoint: DurableCheckpoint =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let target = projected_target(&journal, &checkpoint)?;
+    let target = projected_target(journal, &checkpoint)?;
     let target_bytes = target.to_canonical_bytes().map_err(|e| e.to_string())?;
     let mut record = ApplyRecord {
         v: 1,
@@ -679,6 +692,259 @@ fn apply_with_hook(
     write_json(dir, VERSIONED_APPLY_FILE, &record)?;
     sync_directory(dir)?;
     Ok(report)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedSyncReport {
+    pub through: u64,
+    pub uploaded: usize,
+    pub pending: usize,
+    pub accept_nested_folders: bool,
+}
+
+fn bounded_batch(journal: &VersionedJournal) -> Result<(Vec<VersionedOp>, Vec<u8>), String> {
+    let mut batch = Vec::new();
+    let mut body = b"{\"envelopes\":[".to_vec();
+    let mut expected = journal.acked_client_seq();
+    for op in journal.pending().iter().take(MAX_BATCH_OPS) {
+        if expected.checked_add(1) != Some(op.envelope.client_seq) {
+            return Err("versioned upload sequence gap".into());
+        }
+        if body.len() + op.bytes.len() + usize::from(!batch.is_empty()) + 2 > MAX_BATCH_BYTES {
+            if batch.is_empty() {
+                return Err("versioned operation exceeds upload byte limit".into());
+            }
+            break;
+        }
+        if !batch.is_empty() {
+            body.push(b',');
+        }
+        body.extend_from_slice(&op.bytes);
+        expected = op.envelope.client_seq;
+        batch.push(op.clone());
+    }
+    body.extend_from_slice(b"]}");
+    Ok((batch, body))
+}
+
+fn upload_batch(
+    agent: &ureq::Agent,
+    cfg: &SyncConfigV1,
+    dir: &Path,
+    library: LibraryId,
+    batch: &[VersionedOp],
+    body: &[u8],
+) -> Result<(), String> {
+    let base = cfg.server_base_url.trim_end_matches('/');
+    for op in batch {
+        let SyncOperationV2::Legacy { operation } = &op.envelope.operation else {
+            continue;
+        };
+        let Some(BackgroundRef::Blob {
+            sha256, byte_len, ..
+        }) = super::operation_background(operation)
+        else {
+            continue;
+        };
+        if *byte_len > MAX_BLOB_BYTES as u64 {
+            return Err("versioned upload background exceeds byte limit".into());
+        }
+        let path = dir.join(BLOB_DIR).join(sha256.as_str());
+        if fs::metadata(&path).map_err(|e| e.to_string())?.len() != *byte_len {
+            return Err("versioned upload background length mismatch".into());
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != *byte_len || sha256_hex(&bytes) != *sha256 {
+            return Err("versioned upload background hash mismatch".into());
+        }
+        let response = agent
+            .put(&format!("{base}/v1/blobs/{sha256}"))
+            .set("Authorization", &format!("Bearer {}", cfg.token))
+            .send_bytes(&bytes)
+            .map_err(|e| redact(&e.to_string(), cfg))?;
+        if !matches!(response.status(), 200 | 201) {
+            return Err(format!("versioned blob upload HTTP {}", response.status()));
+        }
+    }
+    let response = agent
+        .post(&format!("{base}/v1/libraries/{library}/operations?protocol=2"))
+        .set("Authorization", &format!("Bearer {}", cfg.token))
+        .set("Content-Type", "application/json")
+        .send_bytes(body)
+        .map_err(|e| redact(&e.to_string(), cfg))?;
+    if response.status() != 200 {
+        return Err(format!("versioned operation upload HTTP {}", response.status()));
+    }
+    Ok(())
+}
+
+fn require_batch_receipts(batch: &[VersionedOp], verified: &Verified) -> Result<(), String> {
+    for op in batch {
+        if !verified.receipts.iter().any(|receipt| {
+            receipt.client_seq == op.envelope.client_seq
+                && receipt.operation_id == op.envelope.operation_id
+                && receipt.envelope.as_bytes() == op.bytes
+        }) {
+            return Err("uploaded operation not yet proven by verified ledger".into());
+        }
+    }
+    Ok(())
+}
+
+fn resume_apply(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: Option<&SyncConfigV1>,
+    journal: &VersionedJournal,
+) -> Result<(), String> {
+    if read_apply(dir)?.is_some_and(|record| !record.finished) {
+        apply_locked(root, dir, device, cfg, &no_hook, journal)?;
+    }
+    Ok(())
+}
+
+fn synchronize_locked(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: Option<&SyncConfigV1>,
+    journal: &mut VersionedJournal,
+    mut refresh: impl FnMut(&SyncStateV1) -> Result<Verified, String>,
+    mut submit: impl FnMut(LibraryId, &[VersionedOp], &[u8]) -> Result<(), String>,
+) -> Result<VersionedSyncReport, String> {
+    resume_apply(root, dir, device, cfg, journal)?;
+    let verified = refresh(journal.epoch())?;
+    let caught = publish(dir, journal, verified)?;
+    let mut through = caught.through;
+    let mut enabled = caught.accept_nested_folders;
+    drop(caught);
+    apply_locked(root, dir, device, cfg, &no_hook, journal)?;
+    let mut uploaded = 0;
+    if enabled {
+        let (batch, body) = bounded_batch(journal)?;
+        if !batch.is_empty() {
+            submit(journal.epoch().library_id, &batch, &body)?;
+            let verified = refresh(journal.epoch())?;
+            require_batch_receipts(&batch, &verified)?;
+            let caught = publish(dir, journal, verified)?;
+            through = caught.through;
+            enabled = caught.accept_nested_folders;
+            drop(caught);
+            apply_locked(root, dir, device, cfg, &no_hook, journal)?;
+            uploaded = batch.len();
+        }
+    }
+    Ok(VersionedSyncReport {
+        through,
+        uploaded,
+        pending: journal.pending().len(),
+        accept_nested_folders: enabled,
+    })
+}
+
+pub fn synchronize_once(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: &SyncConfigV1,
+) -> Result<VersionedSyncReport, String> {
+    let mut journal = open_migrated(root, dir)?;
+    check_link(journal.epoch(), cfg)?;
+    let agent = bounded_agent();
+    synchronize_locked(
+        root,
+        dir,
+        device,
+        Some(cfg),
+        &mut journal,
+        |epoch| fetch(epoch, |path, limit| bounded_get(&agent, cfg, path, limit)),
+        |library, batch, body| upload_batch(&agent, cfg, dir, library, batch, body),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderAuthorResult {
+    Materialized,
+    JournaledNeedsRecovery(String),
+}
+
+fn folder_operation(operation: &SyncOperationV2) -> bool {
+    match operation {
+        SyncOperationV2::CreateNestedFolder { .. } | SyncOperationV2::MoveFolder { .. } => true,
+        SyncOperationV2::Legacy { operation } => matches!(
+            operation,
+            SyncOperationV1::CreateFolder { .. }
+                | SyncOperationV1::RenameFolder { .. }
+                | SyncOperationV1::DeleteFolder { .. }
+                | SyncOperationV1::SetNotebookFolder { .. }
+        ),
+    }
+}
+
+fn author_folder_locked(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: Option<&SyncConfigV1>,
+    journal: &mut VersionedJournal,
+    verified: Verified,
+    operation_id: OperationId,
+    operation: SyncOperationV2,
+) -> Result<FolderAuthorResult, String> {
+    if !folder_operation(&operation) {
+        return Err("only folder operations are supported by the held authoring boundary".into());
+    }
+    let head = AuthoringHead {
+        protocol_version: 2,
+        snapshot_version: verified.checkpoint.head().snapshot_version,
+        nested_folders_active: verified.checkpoint.head().snapshot_version == 2,
+        accept_nested_folders: verified.accept_nested_folders,
+    };
+    let confirmed = verified.checkpoint.state().clone();
+    let caught = publish(dir, journal, verified)?;
+    let through = caught.through;
+    drop(caught);
+    apply_locked(root, dir, device, cfg, &no_hook, journal)?;
+    let bytes = journal.prepare_operation(&confirmed, through, head, operation_id, operation)?;
+    if bytes.len() + 16 > MAX_BATCH_BYTES {
+        return Err("versioned folder operation exceeds upload byte limit".into());
+    }
+    journal.append_operation(&bytes, false)?;
+    match apply_locked(root, dir, device, cfg, &no_hook, journal) {
+        Ok(_) => Ok(FolderAuthorResult::Materialized),
+        Err(error) => Ok(FolderAuthorResult::JournaledNeedsRecovery(error)),
+    }
+}
+
+pub fn author_folder(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: &SyncConfigV1,
+    operation_id: OperationId,
+    operation: SyncOperationV2,
+) -> Result<FolderAuthorResult, String> {
+    if !folder_operation(&operation) {
+        return Err("only folder operations are supported by the held authoring boundary".into());
+    }
+    let mut journal = open_migrated(root, dir)?;
+    check_link(journal.epoch(), cfg)?;
+    resume_apply(root, dir, device, Some(cfg), &journal)?;
+    let agent = bounded_agent();
+    let verified = fetch(journal.epoch(), |path, limit| {
+        bounded_get(&agent, cfg, path, limit)
+    })?;
+    author_folder_locked(
+        root,
+        dir,
+        device,
+        Some(cfg),
+        &mut journal,
+        verified,
+        operation_id,
+        operation,
+    )
 }
 
 #[cfg(test)]

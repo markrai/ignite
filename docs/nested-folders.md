@@ -439,6 +439,25 @@ migration hold remains active, and neither V1 cursor nor journal records are
 rewritten. Upload, local authoring integration and safe hold release remain
 separate work.
 
+### NF.2b.2c.2b.3b.3b.2a held Kindle synchronization and folder authoring
+
+An explicit offline session pass holds the existing epoch journal lock across
+recovery, verified pull, local apply, bounded V2 upload and verified post-upload
+catch-up. It sends original envelope bytes, verifies referenced upload blobs,
+and advances ACKs only from exact replay receipts, not the POST response alone.
+A failed POST leaves original bytes intact; the next verified pull recovers
+a committed-but-unacknowledged batch before selecting another upload. The
+server gate pauses upload without discarding pending work.
+
+A held folder authoring entry point uses a freshly verified negotiated head,
+validates the operation against the pending projection, appends the exact
+envelope durably before local materialization, and distinguishes successful
+materialization from a durable operation that needs recovery. This entry point
+supports only folder operations. It is not wired to the UI or ordinary pen
+capture. The persistent migration hold is intentionally not released. Normal
+runtime dispatch, ink capture, scalable checkpointing and qualification remain
+separate work.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -465,7 +484,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.2: negotiated browser push and explicit session boundary (this checkpoint).
 - NF.2b.2c.2b.3b.3a: Kindle verified checkpoint catch-up (this checkpoint).
 - NF.2b.2c.2b.3b.3b.1: crash-resumable Kindle materialization (this checkpoint).
-- NF.2b.2c.2b.3b.3b.2: Kindle upload and authoring runtime integration.
+- NF.2b.2c.2b.3b.3b.2a: held Kindle synchronization and folder authoring boundary (this checkpoint).
+- NF.2b.2c.2b.3b.3b.2b: ordinary Kindle runtime dispatch, authoring and safe hold release.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
