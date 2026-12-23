@@ -25,8 +25,9 @@ use std::path::Path;
 
 use notebook_core::{Point, Stroke, StrokeId as LocalStrokeId};
 use sync_protocol::{
-    sha256_hex, BackgroundEncoding, BackgroundRef, NotebookId, PageId, RenderProfileRef,
-    SnapshotPage, StrokeId, StrokeStyle, SyncSnapshotV1, SyncStroke,
+    sha256_hex, BackgroundEncoding, BackgroundRef, LibraryId, NotebookId, PageId,
+    RenderProfileRef, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook, SnapshotPage, StrokeId,
+    StrokeStyle, SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
 };
 
 use crate::library::{
@@ -105,6 +106,11 @@ pub struct LocalMaterializer<'a> {
     /// which reads the page and its background — only runs for these pages and pages created
     /// in this run.
     pub scope: Option<&'a HashSet<PageId>>,
+}
+
+enum FolderTarget<'a> {
+    V1(&'a [SnapshotFolder]),
+    V2(&'a [SnapshotFolderV2]),
 }
 
 fn err(msg: impl Into<String>) -> String {
@@ -191,16 +197,57 @@ impl LocalMaterializer<'_> {
 
     /// Make the library represent `expected` exactly. Idempotent.
     pub fn reconcile(&self, expected: &SyncSnapshotV1) -> Result<MaterializeReport, String> {
-        crate::sync_verified::permit_sync_mutations(|| self.reconcile_inner(expected))
+        crate::sync_verified::permit_sync_mutations(|| {
+            self.reconcile_inner(
+                expected.library_id,
+                &expected.notebooks,
+                FolderTarget::V1(&expected.folders),
+            )
+        })
     }
 
-    fn reconcile_inner(&self, expected: &SyncSnapshotV1) -> Result<MaterializeReport, String> {
+    pub fn reconcile_v2(&self, expected: &SyncSnapshotV2) -> Result<MaterializeReport, String> {
+        expected.validate().map_err(err)?;
+        if self.scope.is_some() {
+            return Err(err("versioned materialization requires full verification"));
+        }
+        crate::sync_verified::permit_sync_mutations(|| {
+            let report = self.reconcile_inner(
+                expected.library_id,
+                &expected.notebooks,
+                FolderTarget::V2(&expected.folders),
+            )?;
+            let identity = read_identity(self.library_root)?.ok_or_else(|| err("no identity.json"))?;
+            let actual =
+                crate::sync_local::build_snapshot_v2_read_only(self.library_root, &identity)?;
+            if actual != *expected {
+                return Err(err("versioned materialization verification mismatch"));
+            }
+            Ok(report)
+        })
+    }
+
+    fn reconcile_inner(
+        &self,
+        library_id: LibraryId,
+        notebooks: &[SnapshotNotebook],
+        folders: FolderTarget<'_>,
+    ) -> Result<MaterializeReport, String> {
         let root = self.library_root;
         let mut rep = MaterializeReport::default();
         let mut lib = open_library_read_only(root)?;
         let ident = read_identity(root)?.ok_or_else(|| err("no identity.json"))?;
-        if ident.library_id != expected.library_id {
+        if ident.library_id != library_id {
             return Err(err("library identity mismatch"));
+        }
+        use crate::folders::versioned::{self, LocalFolders};
+        let current = versioned::read_local(root, library_id).map_err(err)?;
+        match (&current, &folders) {
+            (LocalFolders::V1(_), FolderTarget::V1(_)) => {}
+            (LocalFolders::V2(data), FolderTarget::V2(target)) => {
+                versioned::materialized(data, library_id, target, &[]).map_err(err)?;
+            }
+            _ => return Err(err("local folder version does not match snapshot version")),
         }
         let mut nb_local: HashMap<NotebookId, String> = ident
             .notebooks
@@ -211,7 +258,7 @@ impl LocalMaterializer<'_> {
             |lib: &LibraryRepository, l: &str| lib.manifest().notebook_ids.iter().any(|x| x == l);
 
         // 1. Create missing notebooks (bind first, then files, then library order).
-        for (i, en) in expected.notebooks.iter().enumerate() {
+        for (i, en) in notebooks.iter().enumerate() {
             if nb_local
                 .get(&en.notebook_id)
                 .is_some_and(|l| is_live(&lib, l))
@@ -243,7 +290,7 @@ impl LocalMaterializer<'_> {
             let index = match i.checked_sub(1) {
                 None => 0,
                 Some(prev) => {
-                    let prev_local = &nb_local[&expected.notebooks[prev].notebook_id];
+                    let prev_local = &nb_local[&notebooks[prev].notebook_id];
                     lib.manifest()
                         .notebook_ids
                         .iter()
@@ -268,7 +315,7 @@ impl LocalMaterializer<'_> {
 
         // 2. Delete notebooks the canonical state no longer has (quarantine path).
         let wanted: HashSet<NotebookId> =
-            expected.notebooks.iter().map(|n| n.notebook_id).collect();
+            notebooks.iter().map(|n| n.notebook_id).collect();
         let live: Vec<String> = lib.manifest().notebook_ids.clone();
         for l in &live {
             let gid = ident
@@ -284,8 +331,7 @@ impl LocalMaterializer<'_> {
         }
 
         // 3. Library order + titles.
-        let order: Vec<String> = expected
-            .notebooks
+        let order: Vec<String> = notebooks
             .iter()
             .map(|n| nb_local[&n.notebook_id].clone())
             .collect();
@@ -293,7 +339,7 @@ impl LocalMaterializer<'_> {
             reorder_notebooks_durable(&mut lib, &order)?;
             rep.notebooks_reordered = true;
         }
-        for en in &expected.notebooks {
+        for en in notebooks {
             let l = &nb_local[&en.notebook_id];
             if lib.title(l)? != en.title {
                 rename_notebook_durable(&mut lib, l, &en.title, &RenameNotebookHooks::default())?;
@@ -302,26 +348,34 @@ impl LocalMaterializer<'_> {
         }
 
         // 3b. Folders + memberships (one atomic file write, only when it differs).
-        let current = crate::folders::read_folders(root).map_err(err)?;
-        let members: Vec<(String, sync_protocol::FolderId)> = expected
-            .notebooks
+        let members: Vec<(String, sync_protocol::FolderId)> = notebooks
             .iter()
             .filter_map(|n| n.folder_id.map(|f| (nb_local[&n.notebook_id].clone(), f)))
             .collect();
-        let folders = crate::folders::materialized(
-            &current,
-            expected.library_id,
-            &expected.folders,
-            &members,
-        );
-        if folders != current {
-            crate::folders::write_materialized(root, &folders).map_err(err)?;
+        rep.folders_changed = match (current, folders) {
+            (LocalFolders::V1(current), FolderTarget::V1(target)) => {
+                let next = crate::folders::materialized(&current, library_id, target, &members);
+                if next != current {
+                    crate::folders::write_materialized(root, &next).map_err(err)?;
+                }
+                next != current
+            }
+            (LocalFolders::V2(current), FolderTarget::V2(target)) => {
+                let next = versioned::materialized(&current, library_id, target, &members)
+                    .map_err(err)?;
+                if next != current {
+                    versioned::write_versioned(root, library_id, &current, &next).map_err(err)?;
+                }
+                next != current
+            }
+            _ => return Err(err("local folder version does not match snapshot version")),
+        };
+        if rep.folders_changed {
             (self.hook)("after_folders")?;
-            rep.folders_changed = true;
         }
 
         // 4. Pages, then 5. strokes, per notebook.
-        for en in &expected.notebooks {
+        for en in notebooks {
             let nbl = nb_local[&en.notebook_id].clone();
             self.pages(&lib, &nbl, en.notebook_id, &en.pages, &mut rep)?;
         }

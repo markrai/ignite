@@ -1,6 +1,6 @@
 # Nested notebook folders
 
-Status: NF.2c.1 local folder format and migration primitive. The shared hierarchy rules live in `sync-protocol` and are
+Status: NF.2c.2a versioned snapshot export and materialization. The shared hierarchy rules live in `sync-protocol` and are
 re-exported by `sync-engine`. The new V2 snapshot type is available for validation and explicit
 conversion; existing clients, on-device storage and UI continue to use V1.
 
@@ -249,6 +249,26 @@ excluded before migration; the new local file is not safe to expose to them.
 No production call site invokes migration. Materialization, backup and restore
 are next, followed by coordinated runtime integration.
 
+### NF.2c.2a versioned snapshot export and materialization
+
+The local V2 snapshot reader uses the same notebook/page export as V1 and reads
+the validated V2 folder metadata, preserving global parent links and memberships.
+It never persists background migrations. V1 snapshot export still refuses V2.
+The V2 materializer requires an explicitly migrated local folder file, validates
+the target hierarchy before touching notebook files, and reuses the existing
+notebook, page and content materialization path. The folder projection allocates
+local identities in canonical order, then resolves parent links in a second pass;
+existing local IDs and implicit UUIDv5 identities survive moves and reordering.
+Unknown memberships, duplicate identities and exhausted ordinals are refused.
+The folder file is replaced through the compare-before-replace writer.
+
+The version-aware materializer refuses mismatched local/target versions before
+any notebook changes. V2 initially requires full reconciliation and read-only
+snapshot verification, not a scoped fast path. It can retry interrupted
+materialization without reallocating existing folder IDs. No live V2 caller,
+automatic migration or backup format change is included. The caller must hold
+the existing exclusive materialization/maintenance authority.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -272,7 +292,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.2: Kindle versioned journal and restart contract (this checkpoint).
 - NF.2b.2c.2b.3: verified client checkpoint and negotiated push integration (depends on NF.2c storage).
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
-- NF.2c.2: versioned materialization, backup/restore and coordinated migration.
+- NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
+- NF.2c.2b: versioned backup/restore and coordinated migration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.

@@ -260,6 +260,65 @@ impl FoldersFileV2 {
     }
 }
 
+pub fn materialized(
+    current: &FoldersFileV2,
+    library: LibraryId,
+    expected: &[SnapshotFolderV2],
+    members: &[(String, FolderId)],
+) -> Result<FoldersFileV2, String> {
+    current.validate(library)?;
+    FolderHierarchy::from_parents(expected.iter().map(|f| (f.folder_id, f.parent_folder_id)))
+        .map_err(|e| e.to_string())?;
+    let old: HashMap<_, _> = current
+        .folders
+        .iter()
+        .map(|f| (f.global_id(library), f))
+        .collect();
+    let mut next = FoldersFileV2 {
+        v: 2,
+        next_folder_ordinal: current.next_folder_ordinal,
+        folders: Vec::with_capacity(expected.len()),
+    };
+    let mut ids = HashMap::new();
+    for f in expected {
+        let (id, sync_id) = if let Some(previous) = old.get(&f.folder_id) {
+            (previous.id.clone(), previous.sync_id)
+        } else {
+            let id = format!("folder-{}", next.next_folder_ordinal);
+            next.next_folder_ordinal = next
+                .next_folder_ordinal
+                .checked_add(1)
+                .ok_or("folder ordinal exhausted")?;
+            (id, Some(f.folder_id))
+        };
+        ids.insert(f.folder_id, id.clone());
+        next.folders.push(FolderV2 {
+            id,
+            title: f.title.clone(),
+            notebook_ids: Vec::new(),
+            sync_id,
+            parent_id: None,
+        });
+    }
+    let indexes: HashMap<_, _> = expected
+        .iter()
+        .enumerate()
+        .map(|(index, f)| (f.folder_id, index))
+        .collect();
+    for (folder, target) in next.folders.iter_mut().zip(expected) {
+        folder.parent_id = target
+            .parent_folder_id
+            .map(|id| ids.get(&id).cloned().ok_or("unknown folder parent"))
+            .transpose()?;
+    }
+    for (notebook, folder) in members {
+        let index = indexes.get(folder).ok_or("unknown membership folder")?;
+        next.folders[*index].notebook_ids.push(notebook.clone());
+    }
+    next.validate(library)?;
+    Ok(next)
+}
+
 pub fn read_local(library_root: &Path, library: LibraryId) -> Result<LocalFolders, String> {
     let path = library_root.join(FOLDERS_DIR).join(FOLDERS_FILE);
     let bytes = match fs::read(&path) {
