@@ -32,7 +32,8 @@ use sync_engine::{
 use sync_protocol::{
     check_client_seq, from_json, sha256_hex, to_canonical_json, BackgroundRef, LibraryId,
     Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
-    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_ENVELOPE_VERSION, SNAPSHOT_VERSION,
+    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_ENVELOPE_VERSION, NESTED_SNAPSHOT_VERSION,
+    SNAPSHOT_VERSION,
 };
 
 /// v2: `client_seq` / `last_client_seq` stored as 20-digit decimal TEXT (full u64 range).
@@ -280,8 +281,11 @@ pub fn seq_from_text(s: &str) -> Result<u64, StoreError> {
 }
 
 fn referenced_blobs(snapshot: &SyncSnapshotV1) -> Vec<(String, u64)> {
-    snapshot
-        .notebooks
+    notebook_blobs(&snapshot.notebooks)
+}
+
+fn notebook_blobs(notebooks: &[sync_protocol::SnapshotNotebook]) -> Vec<(String, u64)> {
+    notebooks
         .iter()
         .flat_map(|n| &n.pages)
         .filter_map(|p| match &p.background {
@@ -477,7 +481,26 @@ impl Store {
         &self,
         blobs: &[(Sha256Hex, u64)],
         count: usize,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+    ) -> R<Vec<LibraryInfo>> {
+        self.bootstrap_many_inner(blobs, count, load, false)
+    }
+
+    pub fn bootstrap_many_versioned(
+        &self,
+        blobs: &[(Sha256Hex, u64)],
+        count: usize,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+    ) -> R<Vec<LibraryInfo>> {
+        self.bootstrap_many_inner(blobs, count, load, true)
+    }
+
+    fn bootstrap_many_inner(
+        &self,
+        blobs: &[(Sha256Hex, u64)],
+        count: usize,
         mut load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        allow_versioned: bool,
     ) -> R<Vec<LibraryInfo>> {
         let mut conn = self.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -518,13 +541,22 @@ impl Store {
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let raw = load(i).map_err(StoreError::Internal)?;
-            let PreparedGenesis {
-                snap,
+            let prepared = prepare_restore_genesis(&raw, allow_versioned)?;
+            let RestoreGenesis {
+                library_id,
                 history,
                 sha,
-                lib,
-            } = prepare_genesis(&raw)?;
-            if !seen.insert(snap.library_id) {
+                refs,
+                nested,
+            } = prepared;
+            let lib = library_id.to_string();
+            if nested && !self.accept_nested_folders.load(Ordering::SeqCst) {
+                return Err(StoreError::bad(
+                    "unsupported_version",
+                    "nested folder ledger activation is disabled",
+                ));
+            }
+            if !seen.insert(library_id) {
                 return Err(StoreError::bad(
                     "duplicate_library",
                     format!("library {lib} appears twice in one restore"),
@@ -543,13 +575,16 @@ impl Store {
                     format!("library {lib} already exists; a restore never merges or replaces"),
                 ));
             }
-            let missing = missing_blobs(&tx, referenced_blobs(&snap))?;
+            let missing = missing_blobs(&tx, refs)?;
             if !missing.is_empty() {
                 return Err(StoreError::MissingBlobs(missing));
             }
             insert_genesis(&tx, &lib, &raw, &sha, &history)?;
+            if nested {
+                mark_nested(&tx, &lib)?;
+            }
             out.push(LibraryInfo {
-                library_id: snap.library_id,
+                library_id,
                 genesis_sha256: sha,
                 head_server_seq: 0,
             });
@@ -1082,14 +1117,7 @@ impl Store {
         let accepted_new = results.iter().any(|r| !r.duplicate);
         if accepted_new {
             if nested_submission && !nested_active {
-                tx.execute(
-                    "INSERT INTO nested_libraries (library_id) VALUES (?1)",
-                    [&lib_s],
-                )?;
-                tx.execute(
-                    "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
-                    [NESTED_SCHEMA_VERSION],
-                )?;
+                mark_nested(&tx, &lib_s)?;
             }
             tx.execute(
                 "UPDATE libraries SET head_server_seq = ?2 WHERE library_id = ?1",
@@ -1229,10 +1257,29 @@ impl Store {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let genesis = read_genesis(&tx, lib)?;
-        let snap =
-            SyncSnapshotV1::parse(&genesis).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let state = LibraryState::genesis(snap).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut state = LedgerState::Flat(state);
+        let mut state = match snapshot_version(&genesis)? {
+            SNAPSHOT_VERSION => {
+                let snap = SyncSnapshotV1::parse(&genesis)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                LedgerState::Flat(
+                    LibraryState::genesis(snap)
+                        .map_err(|e| StoreError::Internal(e.to_string()))?,
+                )
+            }
+            NESTED_SNAPSHOT_VERSION => {
+                let snap = SyncSnapshotV2::parse(&genesis)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                LedgerState::Nested(
+                    LibraryStateV2::genesis(snap)
+                        .map_err(|e| StoreError::Internal(e.to_string()))?,
+                )
+            }
+            version => {
+                return Err(StoreError::Internal(format!(
+                    "unsupported genesis version {version}"
+                )))
+            }
+        };
         let (head, entries) = read_tail(&tx, lib, 0, i64::MAX)?;
         for (expect, entry) in (1..).zip(&entries) {
             if entry.server_seq != expect {
@@ -1452,6 +1499,73 @@ fn prepare_genesis(raw: &[u8]) -> R<PreparedGenesis> {
         sha: sha256_hex(raw).to_string(),
         lib,
     })
+}
+
+struct RestoreGenesis {
+    library_id: LibraryId,
+    history: Vec<u8>,
+    sha: String,
+    refs: Vec<(String, u64)>,
+    nested: bool,
+}
+
+fn snapshot_version(raw: &[u8]) -> R<u32> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        v: u32,
+    }
+    let header: Header = from_json(raw).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
+    Ok(header.v)
+}
+
+fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesis> {
+    if !allow_versioned || snapshot_version(raw)? == SNAPSHOT_VERSION {
+        let prepared = prepare_genesis(raw)?;
+        return Ok(RestoreGenesis {
+            library_id: prepared.snap.library_id,
+            refs: referenced_blobs(&prepared.snap),
+            history: prepared.history,
+            sha: prepared.sha,
+            nested: false,
+        });
+    }
+    if snapshot_version(raw)? != NESTED_SNAPSHOT_VERSION {
+        return Err(StoreError::bad("unsupported_version", "unsupported genesis version"));
+    }
+    let snap = SyncSnapshotV2::parse(raw).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
+    let canonical = snap
+        .to_canonical_bytes()
+        .map_err(|e| StoreError::bad("invalid_snapshot", e))?;
+    if canonical != raw {
+        return Err(StoreError::bad(
+            "non_canonical",
+            "genesis must be the canonical SyncSnapshotV2 bytes",
+        ));
+    }
+    let library_id = snap.library_id;
+    let refs = notebook_blobs(&snap.notebooks);
+    let state =
+        LibraryStateV2::genesis(snap).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
+    let history = state
+        .history()
+        .to_canonical_bytes()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(RestoreGenesis {
+        library_id,
+        history,
+        sha: sha256_hex(raw).to_string(),
+        refs,
+        nested: true,
+    })
+}
+
+fn mark_nested(tx: &rusqlite::Transaction<'_>, lib: &str) -> R<()> {
+    tx.execute("INSERT INTO nested_libraries (library_id) VALUES (?1)", [lib])?;
+    tx.execute(
+        "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
+        [NESTED_SCHEMA_VERSION],
+    )?;
+    Ok(())
 }
 
 /// The two rows of a new library at server sequence 0 (genesis == current state).

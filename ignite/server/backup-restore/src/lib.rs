@@ -38,8 +38,14 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use backup_archive::{verify_reader_into, RestoreErrorKind as ArchiveKind, VerifiedEntrySink};
-use portable_backup::{rekey_library, Limits, VerifiedSnapshot};
+use backup_archive::{
+    verify_reader_into, verify_versioned_reader_into, RestoreErrorKind as ArchiveKind,
+    VerifiedEntrySink, VersionedEntrySink,
+};
+use portable_backup::{
+    rekey_library, rekey_versioned_library, Limits, RestoredSnapshot, VerifiedSnapshot,
+    VerifiedSnapshotV2,
+};
 use scribe_sync_server::{BlobInstall, Store, StoreError};
 use sha2::{Digest, Sha256};
 use sync_protocol::{sha256_hex, LibraryId, Sha256Hex};
@@ -211,6 +217,25 @@ pub fn restore_backup(
     mapping: &BTreeMap<LibraryId, LibraryId>,
     options: &RestoreOptions,
 ) -> R<RestoreReport> {
+    restore_inner(store, archive, mapping, options, false)
+}
+
+pub fn restore_backup_versioned(
+    store: &Store,
+    archive: &Path,
+    mapping: &BTreeMap<LibraryId, LibraryId>,
+    options: &RestoreOptions,
+) -> R<RestoreReport> {
+    restore_inner(store, archive, mapping, options, true)
+}
+
+fn restore_inner(
+    store: &Store,
+    archive: &Path,
+    mapping: &BTreeMap<LibraryId, LibraryId>,
+    options: &RestoreOptions,
+    versioned: bool,
+) -> R<RestoreReport> {
     check_mapping_shape(store, mapping)?;
     let mut staging = Staging::create(store)?;
 
@@ -246,11 +271,28 @@ pub fn restore_backup(
         mapping_error: None,
     };
     let copy = File::open(staging.path("archive.zip")).map_err(io_err("open staged archive"))?;
-    let verified = verify_reader_into(&mut BufReader::new(copy), &options.limits, &mut sink);
+    let mut reader = BufReader::new(copy);
+    let verified = if versioned {
+        verify_versioned_reader_into(&mut reader, &options.limits, &mut sink).map(|plan| {
+            plan.manifest
+                .libraries
+                .iter()
+                .any(|entry| entry.snapshot_version == 2)
+        })
+    } else {
+        verify_reader_into(&mut reader, &options.limits, &mut sink).map(|_| false)
+    };
     if let Some(m) = sink.mapping_error.take() {
         return Err(ImportError::new(ImportErrorKind::Mapping, m));
     }
-    verified.map_err(|e| ImportError::new(ImportErrorKind::Archive(e.kind), e.message))?;
+    let nested =
+        verified.map_err(|e| ImportError::new(ImportErrorKind::Archive(e.kind), e.message))?;
+    if nested && !store.accept_nested_folders.load(Ordering::SeqCst) {
+        return Err(ImportError::new(
+            ImportErrorKind::Store("unsupported_version".into()),
+            "nested folder ledger activation is disabled",
+        ));
+    }
     let sources: BTreeSet<LibraryId> = sink
         .libraries
         .iter()
@@ -304,7 +346,7 @@ pub fn restore_backup(
 
     // 4. Publish every library in one transaction.
     let index: Vec<(Sha256Hex, u64)> = blobs.iter().map(|(s, (l, _))| (s.clone(), *l)).collect();
-    let infos = store.bootstrap_many(&index, libraries.len(), |i| {
+    let load = |i: usize| {
         let (lib, path) = &libraries[i];
         let bytes =
             fs::read(path).map_err(|e| format!("read staged library {}: {e}", lib.library_id))?;
@@ -315,7 +357,12 @@ pub fn restore_backup(
             ));
         }
         Ok(bytes)
-    })?;
+    };
+    let infos = if versioned {
+        store.bootstrap_many_versioned(&index, libraries.len(), load)?
+    } else {
+        store.bootstrap_many(&index, libraries.len(), load)?
+    };
     for ((lib, _), info) in libraries.iter().zip(&infos) {
         debug_assert_eq!(info.library_id, lib.library_id);
         debug_assert_eq!(
@@ -374,7 +421,7 @@ fn check_mapping_shape(store: &Store, mapping: &BTreeMap<LibraryId, LibraryId>) 
                 format!("destination {target} is used more than once"),
             ));
         }
-        match store.library(&target.to_string()) {
+        match store.nested_folders_active(&target.to_string()) {
             Err(StoreError::NotFound { .. }) => {}
             Ok(_) => {
                 return Err(ImportError::new(
@@ -493,12 +540,59 @@ struct StagingSink<'a> {
 impl VerifiedEntrySink for StagingSink<'_> {
     fn snapshot(&mut self, s: VerifiedSnapshot) -> Result<(), String> {
         let source = s.source_library_id();
+        let target = self.target(source)?;
+        let restored = rekey_library(&s, target).map_err(|e| e.to_string())?;
+        let notebooks = &s.snapshot().notebooks;
+        self.stage_snapshot(
+            restored,
+            notebooks.len() as u64,
+            notebooks.iter().map(|n| n.pages.len() as u64).sum(),
+        )
+    }
+
+    fn begin_blob(&mut self, sha256: &Sha256Hex, byte_len: u64) -> Result<Box<dyn Write>, String> {
+        self.stage_blob(sha256, byte_len)
+    }
+
+    fn blob_verified(&mut self, sha256: &Sha256Hex, staged: Box<dyn Write>) -> Result<(), String> {
+        self.finish_blob(sha256, staged)
+    }
+}
+
+impl VersionedEntrySink for StagingSink<'_> {
+    fn snapshot(&mut self, s: VerifiedSnapshotV2) -> Result<(), String> {
+        let target = self.target(s.snapshot().library_id())?;
+        let restored = rekey_versioned_library(&s, target).map_err(|e| e.to_string())?;
+        let entry = &s.source().library;
+        self.stage_snapshot(restored, entry.notebook_count, entry.page_count)
+    }
+
+    fn begin_blob(&mut self, sha256: &Sha256Hex, byte_len: u64) -> Result<Box<dyn Write>, String> {
+        self.stage_blob(sha256, byte_len)
+    }
+
+    fn blob_verified(&mut self, sha256: &Sha256Hex, staged: Box<dyn Write>) -> Result<(), String> {
+        self.finish_blob(sha256, staged)
+    }
+}
+
+impl StagingSink<'_> {
+    fn target(&mut self, source: LibraryId) -> Result<LibraryId, String> {
         let Some(target) = self.mapping.get(&source) else {
             let m = format!("archive library {source} has no destination in the mapping");
             self.mapping_error = Some(m.clone());
             return Err(m);
         };
-        let restored = rekey_library(&s, *target).map_err(|e| e.to_string())?;
+        Ok(*target)
+    }
+
+    fn stage_snapshot(
+        &mut self,
+        restored: RestoredSnapshot,
+        notebook_count: u64,
+        page_count: u64,
+    ) -> Result<(), String> {
+        let source = restored.source_library_id;
         let path = self
             .dir
             .join("libraries")
@@ -510,22 +604,21 @@ impl VerifiedEntrySink for StagingSink<'_> {
             .map_err(|e| format!("stage library {source}: {e}"))?;
         f.write_all(&restored.canonical_bytes)
             .map_err(|e| format!("stage library {source}: {e}"))?;
-        let snap = s.snapshot();
         self.libraries.push((
             RestoredLibrary {
                 source_library_id: source,
                 library_id: restored.library_id,
                 source_snapshot_sha256: restored.source_snapshot_sha256,
                 restored_snapshot_sha256: restored.restored_snapshot_sha256,
-                notebook_count: snap.notebooks.len() as u64,
-                page_count: snap.notebooks.iter().map(|n| n.pages.len() as u64).sum(),
+                notebook_count,
+                page_count,
             },
             path,
         ));
         Ok(())
     }
 
-    fn begin_blob(&mut self, sha256: &Sha256Hex, byte_len: u64) -> Result<Box<dyn Write>, String> {
+    fn stage_blob(&mut self, sha256: &Sha256Hex, byte_len: u64) -> Result<Box<dyn Write>, String> {
         self.next += 1;
         let path = self
             .dir
@@ -540,7 +633,7 @@ impl VerifiedEntrySink for StagingSink<'_> {
         Ok(Box::new(BufWriter::new(f)))
     }
 
-    fn blob_verified(&mut self, sha256: &Sha256Hex, staged: Box<dyn Write>) -> Result<(), String> {
+    fn finish_blob(&mut self, sha256: &Sha256Hex, staged: Box<dyn Write>) -> Result<(), String> {
         drop(staged);
         let Some((sha, len, path)) = self.pending_blob.take().filter(|(s, _, _)| s == sha256)
         else {

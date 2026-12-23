@@ -299,6 +299,23 @@ The existing restore API still refuses format 2; the server explicitly refuses
 V2 genesis today. Atomic mixed-version genesis publication and coordinated migration
 are required before wiring this into production restore or the UI.
 
+### NF.2c.2b.2b atomic mixed-version restore publication
+
+An explicit versioned restore entry point verifies the entire format-2 archive,
+re-keys every snapshot and installs verified content-addressed blob files through
+the existing private staging pipeline. One SQLite transaction publishes all new
+libraries at sequence zero, their canonical genesis and current snapshot,
+reconstructed identity history, blob index rows and V2 activation markers.
+The nested gate must be enabled for V2 publication; it is checked before blob
+installation and again inside the transaction. Failure before commit publishes
+no libraries or index rows; already installed blob files may remain unindexed,
+as in the V1 restore contract. Replay accepts V2 genesis and continues to refuse
+V1 envelopes after activation. V1 bootstrap and public HTTP restore remain
+unchanged. The new entry point is not called by the production UI.
+
+Coordinated local metadata/epoch migration and verified client checkpoint and
+transport integration remain outstanding.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -325,7 +342,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
 - NF.2c.2b.2a: negotiated archive export and verification (this checkpoint).
-- NF.2c.2b.2b: atomic mixed-version restore publication and coordinated migration.
+- NF.2c.2b.2b: atomic mixed-version restore publication (this checkpoint).
+- NF.2c.2b.2c: coordinated local metadata and replica epoch migration.
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
 - NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
