@@ -207,7 +207,7 @@ impl LocalMaterializer<'_> {
     }
 
     pub fn reconcile_v2(&self, expected: &SyncSnapshotV2) -> Result<MaterializeReport, String> {
-        expected.validate().map_err(err)?;
+        expected.validate().map_err(|e| err(e.to_string()))?;
         if self.scope.is_some() {
             return Err(err("versioned materialization requires full verification"));
         }
