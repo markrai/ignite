@@ -1,11 +1,13 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sync_engine::{ConfirmedHead, ConfirmedReplay, PendingProjection, VerifiedCheckpoint};
-use sync_protocol::{sha256_hex, LibraryId, OperationId, ReplicaId, Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2};
+use sync_protocol::{
+    sha256_hex, LibraryId, OperationId, ReplicaId, Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2,
+};
 
 use super::versioned_journal::VersionedJournal;
 use super::{
@@ -156,10 +158,14 @@ fn fetch(
         }
         for entry in page.operations {
             let bytes = entry.envelope.get().as_bytes();
-            replay = replay.advance(entry.server_seq, bytes).map_err(|e| e.to_string())?;
+            replay = replay
+                .advance(entry.server_seq, bytes)
+                .map_err(|e| e.to_string())?;
             if let Ok(env) = SyncEnvelopeV1::parse(bytes) {
                 if env.replica_id == epoch.replica_id {
-                    if env.client_seq > epoch.acked_client_seq || entry.server_seq > epoch.server_cursor {
+                    if env.client_seq > epoch.acked_client_seq
+                        || entry.server_seq > epoch.server_cursor
+                    {
                         return Err("unexpected V1 operation after migrated baseline".into());
                     }
                     legacy_client = env.client_seq;
@@ -167,7 +173,9 @@ fn fetch(
             } else {
                 let env = SyncEnvelopeV2::parse(bytes).map_err(|e| e.to_string())?;
                 if env.replica_id == epoch.replica_id {
-                    if env.client_seq <= epoch.acked_client_seq || entry.server_seq <= epoch.server_cursor {
+                    if env.client_seq <= epoch.acked_client_seq
+                        || entry.server_seq <= epoch.server_cursor
+                    {
                         return Err("unexpected V2 operation before migrated baseline".into());
                     }
                     receipts.push(Receipt {
@@ -290,7 +298,9 @@ fn publish(
     let projection = journal.project(verified.checkpoint.state(), record.through)?;
     write_json(dir, CHECKPOINT_FILE, &record)?;
     #[cfg(unix)]
-    File::open(dir).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
     Ok(VersionedCatchUp {
         through: record.through,
         accept_nested_folders: verified.accept_nested_folders,
@@ -303,20 +313,30 @@ pub fn catch_up(
     dir: &Path,
     cfg: &SyncConfigV1,
 ) -> Result<VersionedCatchUp, String> {
-    if !root.is_dir() || !dir.is_dir() || is_within(dir, root) || is_within(root, dir)
+    if !root.is_dir()
+        || !dir.is_dir()
+        || is_within(dir, root)
+        || is_within(root, dir)
         || !super::nested_migration::migration_present(root)?
     {
         return Err("versioned catch-up requires the offline migrated library hold".into());
     }
     let mut journal = VersionedJournal::open(dir)?;
     let epoch = journal.epoch();
+    super::nested_migration::verify_epoch_binding(root, epoch)?;
     let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
     if cfg.v != 1
-        || cfg.server_base_url.trim_end_matches('/') != epoch.server_base_url.as_deref().unwrap_or("").trim_end_matches('/')
+        || cfg.server_base_url.trim_end_matches('/')
+            != epoch
+                .server_base_url
+                .as_deref()
+                .unwrap_or("")
+                .trim_end_matches('/')
         || cfg.server_id != epoch.server_id
         || cfg.token.is_empty()
         || identity.library_id != epoch.library_id
-        || sha256_hex(&fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?) != epoch.genesis_sha256
+        || sha256_hex(&fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?)
+            != epoch.genesis_sha256
     {
         return Err("versioned catch-up endpoint or library identity mismatch".into());
     }
@@ -330,7 +350,8 @@ pub fn catch_up(
         .build();
     let verified = fetch(epoch, |path, remaining| {
         let url = format!("{}{path}", cfg.server_base_url.trim_end_matches('/'));
-        let response = agent.get(&url)
+        let response = agent
+            .get(&url)
             .set("Authorization", &format!("Bearer {}", cfg.token))
             .call()
             .map_err(|e| redact(&e.to_string(), cfg))?;
@@ -338,12 +359,175 @@ pub fn catch_up(
             return Err(format!("versioned catch-up HTTP {}", response.status()));
         }
         let mut bytes = Vec::new();
-        response.into_reader().take(remaining as u64 + 1)
-            .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        response
+            .into_reader()
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
         if bytes.len() > remaining {
             return Err("versioned replay byte limit exceeded".into());
         }
         Ok(bytes)
     })?;
     publish(dir, &mut journal, verified)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use sync_engine::testkit::{fd, genesis, library, replica, Author};
+    use sync_engine::{LibraryState, LibraryStateV2};
+    use sync_protocol::{SyncOperationV1, SyncOperationV2};
+
+    use super::*;
+    use crate::sync_outbound::{tests::tmp, versioned_journal::VERSIONED_EPOCH, STATE_FILE};
+
+    struct Fixture {
+        dir: PathBuf,
+        epoch: SyncStateV1,
+        genesis: Vec<u8>,
+        env: SyncEnvelopeV2,
+        snapshot_hash: Sha256Hex,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tmp("versioned-checkpoint");
+            fs::create_dir_all(&dir).unwrap();
+            let snapshot = genesis();
+            let genesis = snapshot.to_canonical_bytes().unwrap();
+            let epoch = SyncStateV1 {
+                v: VERSIONED_EPOCH,
+                library_id: library(),
+                replica_id: replica(1),
+                genesis_sha256: sha256_hex(&genesis),
+                genesis_uploaded: true,
+                acked_client_seq: 0,
+                next_client_seq: 1,
+                server_base_url: None,
+                server_cursor: 0,
+                server_id: None,
+            };
+            write_json(&dir, STATE_FILE, &epoch).unwrap();
+            let mut author = Author::new(replica(1));
+            let mut env = SyncEnvelopeV2::from_v1(author.env(SyncOperationV1::CreateFolder {
+                folder_id: fd(1),
+                title: "Parent".into(),
+            }))
+            .unwrap();
+            env.operation = SyncOperationV2::CreateNestedFolder {
+                folder_id: fd(1),
+                title: "Parent".into(),
+                parent_folder_id: None,
+            };
+            let state = LibraryStateV2::from_v1(LibraryState::genesis(snapshot).unwrap())
+                .unwrap()
+                .apply(&env)
+                .unwrap()
+                .0;
+            let snapshot_hash = sha256_hex(&state.snapshot().unwrap().to_canonical_bytes().unwrap());
+            Self {
+                dir,
+                epoch,
+                genesis,
+                env,
+                snapshot_hash,
+            }
+        }
+
+        fn replay(&self, through: u64, bad_cursor: bool) -> Result<Verified, String> {
+            let id = self.epoch.library_id;
+            let root = format!("/v1/libraries/{id}");
+            let hash = &self.epoch.genesis_sha256;
+            let snapshot_hash = if through == 0 { hash } else { &self.snapshot_hash };
+            let version = if through == 0 { 1 } else { 2 };
+            let raw = std::str::from_utf8(&self.genesis).unwrap();
+            let envelope = self.env.to_canonical_bytes().unwrap();
+            let envelope = std::str::from_utf8(&envelope).unwrap();
+            fetch(&self.epoch, |path, _| {
+                let bytes = if path == format!("{root}?protocol=2") {
+                    serde_json::to_vec(&serde_json::json!({
+                        "library_id": id, "genesis_sha256": hash,
+                        "head_server_seq": through, "snapshot_sha256": snapshot_hash,
+                        "protocol_version": 2, "snapshot_version": version,
+                        "nested_folders_active": version == 2,
+                        "accept_nested_folders": true, "accept_set_page_background": false,
+                        "accept_replace_stroke_lineages": false
+                    }))
+                    .unwrap()
+                } else if path == format!("{root}/genesis?protocol=2") {
+                    format!(r#"{{"library_id":"{id}","genesis_sha256":"{hash}","snapshot":{raw}}}"#)
+                        .into_bytes()
+                } else if path == format!("{root}/operations?protocol=2&after=0&limit=1") {
+                    let next = u64::from(!bad_cursor);
+                    format!(
+                        r#"{{"library_id":"{id}","head_server_seq":2,"operations":[{{"server_seq":1,"envelope":{envelope}}}],"next_after":{next}}}"#
+                    )
+                    .into_bytes()
+                } else {
+                    return Err("unexpected path".into());
+                };
+                Ok(bytes)
+            })
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn verified_lost_ack_recovery_and_checkpoint_retry_survive_restart() {
+        let f = Fixture::new();
+        let mut journal = VersionedJournal::initialize(&f.dir).unwrap();
+        let flat = publish(&f.dir, &mut journal, f.replay(0, false).unwrap()).unwrap();
+        assert_eq!(flat.through, 0);
+        let bytes = f.env.to_canonical_bytes().unwrap();
+        journal.append_operation(&bytes, false).unwrap();
+        let caught = publish(&f.dir, &mut journal, f.replay(1, false).unwrap()).unwrap();
+        assert_eq!(caught.through, 1);
+        assert_eq!(caught.projection.state.version(), 2);
+        assert!(journal.pending().is_empty());
+        assert_eq!(journal.accepted()[0].op.bytes, bytes);
+        let durable = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
+        drop(journal);
+        let mut journal = VersionedJournal::open(&f.dir).unwrap();
+        assert_eq!(journal.acked_client_seq(), 1);
+        publish(&f.dir, &mut journal, f.replay(1, false).unwrap()).unwrap();
+        assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), durable);
+        assert!(publish(&f.dir, &mut journal, f.replay(0, false).unwrap()).is_err());
+        assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), durable);
+    }
+
+    #[test]
+    fn wrong_receipt_and_malformed_tail_do_not_publish() {
+        let f = Fixture::new();
+        let mut journal = VersionedJournal::initialize(&f.dir).unwrap();
+        let mut other = f.env.clone();
+        other.operation = SyncOperationV2::CreateNestedFolder {
+            folder_id: fd(2),
+            title: "Other".into(),
+            parent_folder_id: None,
+        };
+        let bytes = other.to_canonical_bytes().unwrap();
+        journal.append_operation(&bytes, false).unwrap();
+        assert!(f.replay(1, true).is_err());
+        assert!(publish(&f.dir, &mut journal, f.replay(1, false).unwrap()).is_err());
+        assert_eq!(journal.pending()[0].bytes, bytes);
+        assert_eq!(journal.acked_client_seq(), 0);
+        assert!(!f.dir.join(CHECKPOINT_FILE).exists());
+    }
+
+    #[test]
+    fn unknown_receipt_refuses_and_preserves_epoch() {
+        let f = Fixture::new();
+        let mut journal = VersionedJournal::initialize(&f.dir).unwrap();
+        assert!(publish(&f.dir, &mut journal, f.replay(1, false).unwrap()).is_err());
+        assert!(!f.dir.join(CHECKPOINT_FILE).exists());
+        let epoch: SyncStateV1 = read_json(&f.dir.join(STATE_FILE)).unwrap();
+        assert_eq!(epoch, f.epoch);
+    }
 }

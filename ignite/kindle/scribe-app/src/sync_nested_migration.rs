@@ -60,6 +60,19 @@ pub fn migration_present(root: &Path) -> Result<bool, String> {
     present(&marker(root))
 }
 
+pub(crate) fn verify_epoch_binding(root: &Path, epoch: &SyncStateV1) -> Result<(), String> {
+    let intent: Intent = read_json(&marker(root))?;
+    let mut expected = intent.epoch;
+    if intent.v != 1 || expected.v != SYNC_STATE_VERSION {
+        return Err("invalid versioned migration intent".into());
+    }
+    expected.v = VERSIONED_EPOCH;
+    if &expected != epoch {
+        return Err("versioned epoch does not match migration intent".into());
+    }
+    Ok(())
+}
+
 fn durable_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     File::open(dir)
