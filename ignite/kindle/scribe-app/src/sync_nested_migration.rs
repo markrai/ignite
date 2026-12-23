@@ -83,8 +83,12 @@ pub(crate) fn initial_local_hash(
     let (state, through) = read_confirmed_state(dir, epoch.library_id)?;
     if through != intent.head.through_server_seq
         || state.snapshot.library_id != epoch.library_id
-        || sha256_hex(&state.snapshot.to_canonical_bytes().map_err(|e| e.to_string())?)
-            != intent.head.snapshot_sha256
+        || sha256_hex(
+            &state
+                .snapshot
+                .to_canonical_bytes()
+                .map_err(|e| e.to_string())?,
+        ) != intent.head.snapshot_sha256
     {
         return Err("migrated baseline no longer matches the confirmed state".into());
     }
