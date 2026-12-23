@@ -712,6 +712,16 @@ export class ReplicaStore {
     });
   }
 
+  async markVersionedRefusal(lib: string, sent: VersionedOutboxRow, conflict: ConflictInfo): Promise<void> {
+    await this.editVersionedRows(lib, (rec, out, _acc, tx) => {
+      requireMode(rec, 2);
+      const row = out.find((entry) => entry.client_seq === sent.client_seq);
+      if (row && row.operation_id === sent.operation_id && row.envelope === sent.envelope && !rec.conflict) {
+        tx.objectStore("replica").put({ ...rec, conflict });
+      }
+    });
+  }
+
   async recordVersionedAcks(lib: string, acks: readonly { client_seq: string; operation_id: string; server_seq: bigint }[]): Promise<void> {
     await this.editVersionedRows(lib, (rec, out, acc, tx) => {
       requireMode(rec, 2);
