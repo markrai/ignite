@@ -458,6 +458,20 @@ capture. The persistent migration hold is intentionally not released. Normal
 runtime dispatch, ink capture, scalable checkpointing and qualification remain
 separate work.
 
+### NF.2b.2c.2b.3b.3b.2b runtime admission and held maintenance
+
+Normal runtime startup refuses migrated or versioned libraries before opening
+the framebuffer or repository, and checks again after adoption recovery.
+An explicitly selected standalone `--nested-sync-maintenance` command runs
+under the existing process singleton without opening hardware. Its migrate
+action obtains a verified, enabled, caught-up flat head using the bound sync
+configuration, or resumes a previously persisted migration intent. The sync,
+apply and folder-author actions use explicit geometry and existing held
+session APIs. This is a developer qualification path, not a release switch.
+Ordinary pen capture and V2 UI dispatch remain outstanding. Do not run
+migration on a production library until qualification and normal runtime
+support are complete.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -485,7 +499,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.3a: Kindle verified checkpoint catch-up (this checkpoint).
 - NF.2b.2c.2b.3b.3b.1: crash-resumable Kindle materialization (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2a: held Kindle synchronization and folder authoring boundary (this checkpoint).
-- NF.2b.2c.2b.3b.3b.2b: ordinary Kindle runtime dispatch, authoring and safe hold release.
+- NF.2b.2c.2b.3b.3b.2b: runtime admission and explicit held maintenance (this checkpoint).
+- NF.2b.2c.2b.3b.3b.2c: ordinary Kindle authoring dispatch and safe hold release.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).

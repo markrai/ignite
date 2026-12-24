@@ -19,6 +19,43 @@ use scribe_app::reader_engine::app::diagnostic::ReaderCheck;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match scribe_app::sync_nested_maintenance::parse_command(&args) {
+        Ok(Some(command)) => {
+            #[cfg(unix)]
+            {
+                use scribe_app::singleton::{
+                    process_exit_code, run_with_singleton, DEFAULT_LOCK_PATH,
+                };
+                return match run_with_singleton(std::path::Path::new(DEFAULT_LOCK_PATH), || {
+                    match command.run() {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    }
+                }) {
+                    Ok(run) => ExitCode::from(process_exit_code(run)),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = command;
+                eprintln!("nested sync maintenance requires a Unix build");
+                return ExitCode::FAILURE;
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     #[cfg(all(unix, feature = "reader"))]
     let reader_check = match ReaderCheck::parse(&args) {
         Ok(check) => check,
@@ -249,6 +286,12 @@ Usage:
              [--fb /dev/fb0] [--input /dev/input/stylus]
 
 Options:
+  --nested-sync-maintenance migrate|sync|apply|author --data-dir PATH --sync-dir PATH
+                        Developer-only offline maintenance; requires stopped ordinary runtime.
+                        sync/apply/author require --width N --height N --stride N.
+                        author also requires --operation-file PATH (JSON).
+                        migrate/sync/author use the existing bound sync config.json.
+                        Never releases the migration hold.
   --storage-capabilities
                         Emit the compiled canonical storage declaration and exit without
                         application initialization. Must be used alone.
