@@ -67,8 +67,8 @@ fn assert_coherent(line: &str) {
 
 #[test]
 fn coherence_counts_checkpoint_gc_without_counting_inclusive_timers() {
-    let mut line = "sync_startup_breakdown total_ms=62.0 attributed_ms=62.0 residual_ms=0.0"
-        .to_owned();
+    let mut line =
+        "sync_startup_breakdown total_ms=62.0 attributed_ms=62.0 residual_ms=0.0".to_owned();
     for phase in diag::PHASES {
         let value = match *phase {
             "checkpoint" => "1.0",
