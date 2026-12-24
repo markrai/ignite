@@ -86,6 +86,7 @@ use crate::prefs::{self, SideButtonAction};
 use crate::pressure::PressureStrokeSummary;
 use crate::profile::RenderProfile;
 use crate::store::{page_dir, resolve_data_dir, PageStore, RuntimeStore, DEFAULT_PAGE_ID};
+use crate::sync_outbound::versioned_checkpoint::VersionedPageAction;
 use crate::text_paint::TextOverlay;
 use crate::touch::{
     stylus_orientation_for_fb_rotate, CoalesceDecision, FingerAction, MovePreviewCoalesce,
@@ -1046,6 +1047,7 @@ pub struct RuntimeConfig {
     pub confirm_write: bool,
     pub data_dir: PathBuf,
     pub enable_dev_triggers: bool,
+    nested_capture: bool,
     /// Developer: log Down/Up/StreamGap inter-stroke dispatch diagnostics.
     pub trace_interstroke: bool,
     /// Developer: per completed stroke pressure sample summary (F6 characterization).
@@ -1359,6 +1361,84 @@ fn eraser_commit_gesture(
     }
 }
 
+fn bind_versioned_page(
+    root: &Path,
+    dir: &Path,
+    notebook_dir: &Path,
+    manifest: &PersistedNotebookManifestV1,
+    page: &str,
+    ctrl: &mut KindleCtrl,
+    current_bg: &mut Vec<u8>,
+) -> Result<RenderProfile, String> {
+    use crate::sync_outbound::{versioned_checkpoint::VersionedPageCapture, DeviceGeometry};
+    let geo = ctrl.transport().geometry();
+    let (capture, loaded) = VersionedPageCapture::open_loaded(
+        root,
+        dir,
+        DeviceGeometry {
+            width: geo.xres,
+            height: geo.yres,
+            line_length: geo.line_length,
+        },
+        &manifest.notebook_id,
+        page,
+    )?;
+    crate::store::validate_live_framebuffer(&loaded.header, &geo)?;
+    let chrome = chrome_for_page(manifest, page)?;
+    let profile = loaded.render_profile;
+    ctrl.transport_mut().set_profile(profile.clone());
+    let (texts, links) = load_and_paint_page_content(ctrl.transport_mut(), notebook_dir, page)?;
+    ctrl.transport_mut()
+        .reconstruct_page(&loaded.background, &loaded.strokes, Some(chrome))?;
+    ctrl.bind_page_with_roots(
+        BoundPageKey::new(&manifest.notebook_id, page),
+        loaded.strokes,
+        loaded.root_of,
+        RuntimeStore::Versioned(Box::new(capture)),
+        texts,
+        links,
+    )
+    .map_err(|e| e.to_string())?;
+    *current_bg = loaded.background;
+    ctrl.clear_pending_clean();
+    Ok(profile)
+}
+
+fn versioned_page_action(
+    data_dir: &Path,
+    manifest: &mut PersistedNotebookManifestV1,
+    ctrl: &mut KindleCtrl,
+    current_bg: &mut Vec<u8>,
+    action: VersionedPageAction,
+) -> Result<bool, String> {
+    let from = ctrl.session.page_id().to_owned();
+    let context = ctrl
+        .store()
+        .versioned_context()
+        .ok_or("missing versioned capture context")?;
+    let store = ctrl.store_mut_idle().map_err(|e| e.to_string())?;
+    let Some(local) = crate::sync_outbound::versioned_checkpoint::transition_page(
+        store, manifest, &from, action,
+    )?
+    else {
+        return Ok(false);
+    };
+    bind_versioned_page(
+        &context.0,
+        &context.1,
+        data_dir,
+        manifest,
+        &local.page_local,
+        ctrl,
+        current_bg,
+    )?;
+    manifest.active_page_id = local.page_local;
+    ctrl.totals.pages_created += u64::from(local.created);
+    ctrl.totals.pages_deleted += u64::from(local.deleted);
+    ctrl.totals.page_switches += u64::from(ctrl.session.page_id() != from);
+    Ok(true)
+}
+
 /// Perform a page switch/create. Returns Ok(true) if switched, Ok(false) if no-op.
 fn navigate(
     data_dir: &Path,
@@ -1376,6 +1456,28 @@ fn navigate(
     let from = ctrl.session.page_id().to_string();
     let from_idx = page_index(manifest, &from).unwrap_or(0);
     let page_count = manifest.page_ids.len();
+
+    if ctrl.store().is_versioned() {
+        let action = match action {
+            NavDownAction::Prev if from_idx > 0 => {
+                VersionedPageAction::Existing(manifest.page_ids[from_idx - 1].clone())
+            }
+            NavDownAction::NextOrCreate if from_idx + 1 < page_count => {
+                VersionedPageAction::Existing(manifest.page_ids[from_idx + 1].clone())
+            }
+            NavDownAction::NextOrCreate if ctrl.store().has_authored_history() => {
+                let template = manifest
+                    .page_ids
+                    .iter()
+                    .find(|id| id.as_str() == DEFAULT_PAGE_ID)
+                    .cloned()
+                    .unwrap_or_else(|| from.clone());
+                VersionedPageAction::Insert(template)
+            }
+            _ => return Ok(false),
+        };
+        return versioned_page_action(data_dir, manifest, ctrl, current_bg, action);
+    }
 
     let (target_id, direction, creating) = match action {
         NavDownAction::UndoLastStroke => {
@@ -1571,6 +1673,16 @@ fn delete_current_page(
         return Ok(false);
     }
 
+    if ctrl.store().is_versioned() {
+        return versioned_page_action(
+            data_dir,
+            manifest,
+            ctrl,
+            current_bg,
+            VersionedPageAction::Delete,
+        );
+    }
+
     let ticket = sync_prepare(|s| s.prepare_delete_page(&manifest.notebook_id, &page_id))?;
     let commit =
         match delete_page_durable(data_dir, manifest, &page_id, &DeletePageHooks::default()) {
@@ -1664,6 +1776,16 @@ fn move_current_page(
         println!("page_move_ignored reason=not_idle");
         return Ok(false);
     }
+    if ctrl.store().is_versioned() {
+        let mut background = current_bg.to_vec();
+        return versioned_page_action(
+            data_dir,
+            manifest,
+            ctrl,
+            &mut background,
+            VersionedPageAction::Move(direction),
+        );
+    }
     let page_id = ctrl.session.page_id().to_string();
     let dir_s = match direction {
         MovePageDirection::Left => "left",
@@ -1732,6 +1854,15 @@ fn insert_page_after_current(
         return Ok(false);
     }
     let after_id = ctrl.session.page_id().to_string();
+    if ctrl.store().is_versioned() {
+        return versioned_page_action(
+            data_dir,
+            manifest,
+            ctrl,
+            current_bg,
+            VersionedPageAction::Insert(after_id),
+        );
+    }
     let commit =
         match insert_page_after_durable(data_dir, manifest, &after_id, &InsertPageHooks::default())
         {
@@ -3984,6 +4115,27 @@ fn execute_ui_command(
     x: &mut UiExec<'_>,
     ctrl: &mut KindleCtrl,
 ) -> Result<(), String> {
+    if ctrl.store().is_versioned()
+        && !matches!(
+            &cmd,
+            UiCommand::None
+                | UiCommand::Redraw(_)
+                | UiCommand::GoHome
+                | UiCommand::ExitApp
+                | UiCommand::Undo
+                | UiCommand::ToggleEraser
+                | UiCommand::PreviousPage
+                | UiCommand::NextPage
+                | UiCommand::InsertPageAfter
+                | UiCommand::MovePageLeft
+                | UiCommand::MovePageRight
+                | UiCommand::DeletePage
+        )
+    {
+        x.ui.enter_notebook();
+        x.ui.show_error("This action is not available in nested capture qualification.");
+        return present_ui(x, ctrl, None);
+    }
     match cmd {
         UiCommand::None => Ok(()),
         #[cfg(feature = "reader")]
@@ -4137,6 +4289,9 @@ fn execute_ui_command(
             Ok(())
         }
         UiCommand::GoHome => {
+            if ctrl.store().is_versioned() {
+                return request_app_exit(x, ctrl);
+            }
             crate::chrome::clear_erase_mode();
             if x.ui.view == AppView::Sync {
                 crate::server_link::with_global(|l| {
@@ -4491,6 +4646,47 @@ fn execute_ui_command(
 
 /// Live framebuffer session. The process singleton must already be held; this
 /// function mmaps `/dev/fb0` and opens input.
+
+fn validate_nested_capture_roots(root: &Path, dir: Option<&Path>) -> Result<(), String> {
+    let dir = dir.ok_or("nested capture requires --sync-dir")?;
+    if !root.is_absolute() || !dir.is_absolute() || !root.is_dir() || !dir.is_dir() {
+        return Err("nested capture requires existing absolute directory paths".into());
+    }
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    if overlaps(&root, &dir) {
+        return Err("nested capture requires disjoint library and sync roots".into());
+    }
+    for path in [
+        crate::store::DEFAULT_DATA_DIR,
+        "/mnt/us/scribe-sync",
+        "/mnt/us/scribe-device",
+        "/mnt/us/scribe-app",
+    ] {
+        let path = Path::new(path);
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if overlaps(&root, &resolved) || overlaps(&dir, &resolved) {
+            return Err("nested capture refuses production storage roots".into());
+        }
+    }
+    if !crate::sync_outbound::nested_migration::migration_present(&root)? {
+        return Err("nested capture requires a migrated, held library".into());
+    }
+    Ok(())
+}
+
+fn runtime_admission(cfg: &RuntimeConfig) -> Result<(), String> {
+    if cfg.nested_capture {
+        validate_nested_capture_roots(&cfg.data_dir, cfg.sync_dir.as_deref())
+    } else {
+        crate::sync_outbound::nested_migration::refuse_legacy_runtime(
+            &cfg.data_dir,
+            cfg.sync_dir.as_deref(),
+        )
+    }
+}
+
 pub fn run_page_session(
     cfg: RuntimeConfig,
     stop: Arc<AtomicBool>,
@@ -4546,10 +4742,7 @@ pub fn run_page_session(
         return 1;
     }
 
-    if let Err(e) = crate::sync_outbound::nested_migration::refuse_legacy_runtime(
-        &cfg.data_dir,
-        cfg.sync_dir.as_deref(),
-    ) {
+    if let Err(e) = runtime_admission(&cfg) {
         eprintln!("REFUSE LIBRARY OPEN: {e}");
         return 1;
     }
@@ -4697,7 +4890,7 @@ pub fn run_page_session(
 
     // 1H-D1: finish (or discard) an interrupted library adoption before the library is opened,
     // so neither an empty new library nor sync is ever started over a half-published one.
-    if let Some(sync_dir) = &cfg.sync_dir {
+    if let Some(sync_dir) = cfg.sync_dir.as_ref().filter(|_| !cfg.nested_capture) {
         match crate::sync_adopt::recover_interrupted_adoption(
             &cfg.data_dir,
             sync_dir,
@@ -4714,10 +4907,7 @@ pub fn run_page_session(
         }
     }
 
-    if let Err(e) = crate::sync_outbound::nested_migration::refuse_legacy_runtime(
-        &cfg.data_dir,
-        cfg.sync_dir.as_deref(),
-    ) {
+    if let Err(e) = runtime_admission(&cfg) {
         let e = format!("REFUSE LIBRARY OPEN: {e}");
         eprintln!("{e}");
         drop(src);
@@ -4725,15 +4915,34 @@ pub fn run_page_session(
     }
 
     crate::launch_clock::mark("library_open_start");
-    let library_open =
-        match open_or_create_library_shell(&cfg.data_dir, cfg.ink_request, &g, &bg_capture) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("{e}");
-                drop(src);
-                return abort_after_loading(e);
-            }
+    let opened = if cfg.nested_capture {
+        let device = crate::sync_outbound::DeviceGeometry {
+            width: g.xres,
+            height: g.yres,
+            line_length: g.line_length,
         };
+        crate::sync_outbound::versioned_checkpoint::apply_checkpoint(
+            &cfg.data_dir,
+            cfg.sync_dir.as_deref().expect("validated sync directory"),
+            device,
+            None,
+        )
+        .and_then(|_| crate::library::open_library_read_only(&cfg.data_dir))
+        .map(|repository| crate::library::LibraryShell {
+            repository,
+            migrated_legacy: false,
+        })
+    } else {
+        open_or_create_library_shell(&cfg.data_dir, cfg.ink_request, &g, &bg_capture)
+    };
+    let library_open = match opened {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            drop(src);
+            return abort_after_loading(e);
+        }
+    };
     crate::launch_clock::mark("library_open_end");
 
     let mut library = library_open.repository;
@@ -4754,13 +4963,13 @@ pub fn run_page_session(
                 return abort_after_loading(e);
             }
         };
-    let initial_active_page = String::new();
+    let mut initial_active_page = String::new();
     let mut current_bg: Vec<u8> = Vec::new();
 
     // S2B: outbound replication only with an explicit `--sync-dir` (off by default). Sync
     // problems never block the notebook: a refusal just leaves sync off.
     crate::launch_clock::mark("sync_reconcile_begin");
-    if let Some(sync_dir) = &cfg.sync_dir {
+    if let Some(sync_dir) = cfg.sync_dir.as_ref().filter(|_| !cfg.nested_capture) {
         // The framebuffer geometry is known here: supplying it skips the first-page probe and is
         // also what startup recovery of an interrupted inbound apply materializes with.
         let device = crate::sync_outbound::DeviceGeometry {
@@ -4823,7 +5032,7 @@ pub fn run_page_session(
 
     // NBK import: a crash mid-import leaves a `pending` receipt. Remove its partial copy before
     // any UI can open it (never two copies of one Amazon notebook); the source stays retryable.
-    if crate::nbk_import::Ledger::path_for(library.root()).exists() {
+    if !cfg.nested_capture && crate::nbk_import::Ledger::path_for(library.root()).exists() {
         match crate::nbk_import::recover_interrupted(&mut library, &crate::nbk_import::GlobalSync) {
             Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
             Err(e) => eprintln!("nbk_import_recovery_failed detail={e}"),
@@ -4880,24 +5089,32 @@ pub fn run_page_session(
         ui.enable_sync();
     }
     let mut folders = FolderStore::open(library.root());
-    if let Some(e) = folders.unreadable() {
-        eprintln!("folders_unreadable detail={e} (folders are read-only this session)");
+    if !cfg.nested_capture {
+        if let Some(e) = folders.unreadable() {
+            eprintln!("folders_unreadable detail={e} (folders are read-only this session)");
+        }
+        refresh_folder_view(&mut ui, &folders, &library);
+        ui.settle_home(&g, &launch_cards);
     }
-    refresh_folder_view(&mut ui, &folders, &library);
-    ui.settle_home(&g, &launch_cards);
     crate::launch_clock::mark("home_paint_submit");
-    if let Err(e) = transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None) {
-        eprintln!("error: render Home at launch: {e}");
-        drop(src);
-        return abort_after_loading(e);
+    if !cfg.nested_capture {
+        if let Err(e) =
+            transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None)
+        {
+            eprintln!("error: render Home at launch: {e}");
+            drop(src);
+            return abort_after_loading(e);
+        }
+        crate::launch_clock::mark("home_gc16_done");
     }
-    crate::launch_clock::mark("home_gc16_done");
-    println!(
-        "app_view=home launch=true selected_notebook={} active_notebook={}",
-        library.manifest().notebook_ids[ui.home.selected_index],
-        library.active_notebook_id()
-    );
-    println!("bound_strokes=0");
+    if !cfg.nested_capture {
+        println!(
+            "app_view=home launch=true selected_notebook={} active_notebook={}",
+            library.manifest().notebook_ids[ui.home.selected_index],
+            library.active_notebook_id()
+        );
+        println!("bound_strokes=0");
+    }
 
     let mut ctrl = StrokeController::with_store(
         "unbound",
@@ -4906,6 +5123,31 @@ pub fn run_page_session(
         input_clock,
         RuntimeStore::Unbound,
     );
+    if cfg.nested_capture {
+        let result = (|| -> Result<(), String> {
+            notebook_dir = library.active_notebook_dir();
+            manifest = crate::library::read_notebook_manifest_read_only(&notebook_dir)?;
+            initial_active_page = manifest.active_page_id.clone();
+            ui.enter_notebook();
+            ctrl.transport_mut()
+                .set_chrome_visible(ui.chrome_overlay_visible());
+            notebook_profile = bind_versioned_page(
+                &cfg.data_dir,
+                cfg.sync_dir.as_deref().expect("validated sync directory"),
+                &notebook_dir,
+                &manifest,
+                &initial_active_page,
+                &mut ctrl,
+                &mut current_bg,
+            )?;
+            println!("nested_capture_ready page={initial_active_page}");
+            Ok(())
+        })();
+        if let Err(e) = result {
+            drop(src);
+            return abort_after_loading(e);
+        }
+    }
 
     let mut cal = portrait_wacom_calibration();
     // Proven rotate=3 → Portrait0; reported rotate=1 → Portrait180 (same 180° policy as touch).
@@ -5400,7 +5642,7 @@ pub fn run_page_session(
         if structure_eligible {
             if let Some(cmd) = pending_ui.take() {
                 #[cfg(feature = "reader")]
-                if cmd == UiCommand::OpenBooks {
+                if cmd == UiCommand::OpenBooks && !cfg.nested_capture {
                     if let Some(paths) = cfg.reader_library.as_ref() {
                         if ui.view != AppView::Home
                             || ui.modal_open()
@@ -7045,7 +7287,19 @@ pub fn run_page_session(
     println!("shutdown_safe={shutdown_safe}");
     println!("stylus_mode_disarm_failed={stylus_mode_disarm_failed}");
     println!("note: timings are software/ioctl intervals, not physical pen→panel latency");
-    if orient.fenced()
+    let capture_failed = if cfg.nested_capture && code == 0 && shutdown_safe && !orient.fenced() {
+        ctrl.store_mut_idle()
+            .map_err(|e| e.to_string())
+            .and_then(RuntimeStore::finish_versioned)
+            .is_err_and(|e| {
+                eprintln!("nested_capture_finish_failed detail={e}");
+                true
+            })
+    } else {
+        false
+    };
+    if capture_failed
+        || orient.fenced()
         || !shutdown_safe
         || stylus_mode_disarm_failed
         || ctrl.totals.persistence_errors > 0
@@ -7135,6 +7389,24 @@ pub fn default_config(
         .windows(2)
         .find(|w| w[0] == "--device-dir")
         .map(|w| PathBuf::from(&w[1]));
+    let nested_capture = args.iter().any(|arg| arg == "--nested-capture");
+    if nested_capture {
+        if !confirm_write
+            || display_events_stdin
+            || enable_dev_triggers
+            || device_dir.is_some()
+            || args
+                .iter()
+                .filter(|a| a.as_str() == "--nested-capture")
+                .count()
+                != 1
+            || args.windows(2).filter(|w| w[0] == "--data-dir").count() != 1
+            || args.windows(2).filter(|w| w[0] == "--sync-dir").count() != 1
+        {
+            return Err("nested capture requires standalone explicit disposable roots".into());
+        }
+        validate_nested_capture_roots(&data_dir, sync_dir.as_deref())?;
+    }
     #[cfg(feature = "reader")]
     let (reader_launch, reader_library) = {
         let production = [
@@ -7168,6 +7440,9 @@ pub fn default_config(
                 &production,
             )?;
         }
+        if nested_capture && (selection.0.is_some() || selection.1.is_some()) {
+            return Err("nested capture cannot launch the reader".into());
+        }
         selection
     };
     Ok(RuntimeConfig {
@@ -7179,6 +7454,7 @@ pub fn default_config(
         confirm_write,
         data_dir,
         enable_dev_triggers,
+        nested_capture,
         trace_interstroke,
         trace_pressure,
         display_events_stdin,
@@ -7195,6 +7471,45 @@ pub fn default_config(
 #[cfg(test)]
 mod dev_trigger_tests {
     use super::*;
+
+    #[test]
+    fn nested_capture_requires_explicit_isolated_migrated_roots() {
+        let base =
+            std::env::temp_dir().join(format!("scribe-nested-capture-{}", uuid::Uuid::now_v7()));
+        let root = base.join("library");
+        let dir = base.join("sync");
+        std::fs::create_dir_all(root.join(crate::sync_local::SYNC_DIR)).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = vec![
+            "--confirm-write".to_owned(),
+            "--nested-capture".to_owned(),
+            "--data-dir".to_owned(),
+            root.to_string_lossy().into_owned(),
+            "--sync-dir".to_owned(),
+            dir.to_string_lossy().into_owned(),
+        ];
+        assert!(default_config(8000, false, &args).is_err());
+        std::fs::write(
+            root.join(crate::sync_local::SYNC_DIR)
+                .join(crate::sync_outbound::nested_migration::MIGRATION_FILE),
+            b"test marker",
+        )
+        .unwrap();
+        let cfg = default_config(8000, false, &args).unwrap();
+        assert!(cfg.nested_capture);
+        assert!(runtime_admission(&cfg).is_ok());
+        assert!(
+            crate::sync_outbound::nested_migration::refuse_legacy_runtime(&root, Some(&dir))
+                .is_err()
+        );
+        assert!(validate_nested_capture_roots(&root, Some(&root)).is_err());
+        args.push("--enable-dev-triggers".into());
+        assert!(default_config(8000, false, &args).is_err());
+        args.pop();
+        args.push("--display-events-stdin".into());
+        assert!(default_config(8000, false, &args).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn normal_runtime_never_calls_developer_trigger_probe() {
