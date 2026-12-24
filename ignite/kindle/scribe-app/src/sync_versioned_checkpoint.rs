@@ -1838,6 +1838,12 @@ pub fn transition_page(
     let page_id = identity
         .page_id(notebook, from)
         .ok_or("missing page binding")?;
+    let crate::store::RuntimeStore::Versioned(capture) = &*store else {
+        return Err("missing versioned page capture".into());
+    };
+    if capture.notebook_id != notebook_id || capture.page_id != page_id {
+        return Err("page transition does not match bound capture".into());
+    }
     let (target, operation) = match action {
         VersionedPageAction::Existing(local) => {
             if !manifest.page_ids.contains(&local) || local == from {
@@ -2961,7 +2967,10 @@ mod tests {
         let (capture, loaded) =
             VersionedPageCapture::open_loaded(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
                 .unwrap();
-        assert_eq!(loaded.strokes.len(), f.actual().notebooks[0].pages[0].strokes.len());
+        assert_eq!(
+            loaded.strokes.len(),
+            f.actual().notebooks[0].pages[0].strokes.len()
+        );
         let mut store = RuntimeStore::Versioned(Box::new(capture));
         let mut manifest = crate::library::read_notebook_manifest_read_only(&nb).unwrap();
         let stroke = captured_stroke(1000.0);
@@ -2985,7 +2994,9 @@ mod tests {
             ))
         };
         store = reopen(&new_page);
-        store.append_committed_stroke(&captured_stroke(2000.0)).unwrap();
+        store
+            .append_committed_stroke(&captured_stroke(2000.0))
+            .unwrap();
         let moved = transition_page(
             &mut store,
             &mut manifest,

@@ -1466,7 +1466,9 @@ fn navigate(
                 VersionedPageAction::Existing(manifest.page_ids[from_idx + 1].clone())
             }
             NavDownAction::NextOrCreate if ctrl.store().has_authored_history() => {
-                let template = manifest.page_ids.iter()
+                let template = manifest
+                    .page_ids
+                    .iter()
                     .find(|id| id.as_str() == DEFAULT_PAGE_ID)
                     .cloned()
                     .unwrap_or_else(|| from.clone());
@@ -1673,7 +1675,11 @@ fn delete_current_page(
 
     if ctrl.store().is_versioned() {
         return versioned_page_action(
-            data_dir, manifest, ctrl, current_bg, VersionedPageAction::Delete,
+            data_dir,
+            manifest,
+            ctrl,
+            current_bg,
+            VersionedPageAction::Delete,
         );
     }
 
@@ -1773,7 +1779,11 @@ fn move_current_page(
     if ctrl.store().is_versioned() {
         let mut background = current_bg.to_vec();
         return versioned_page_action(
-            data_dir, manifest, ctrl, &mut background, VersionedPageAction::Move(direction),
+            data_dir,
+            manifest,
+            ctrl,
+            &mut background,
+            VersionedPageAction::Move(direction),
         );
     }
     let page_id = ctrl.session.page_id().to_string();
@@ -1846,7 +1856,11 @@ fn insert_page_after_current(
     let after_id = ctrl.session.page_id().to_string();
     if ctrl.store().is_versioned() {
         return versioned_page_action(
-            data_dir, manifest, ctrl, current_bg, VersionedPageAction::Insert(after_id),
+            data_dir,
+            manifest,
+            ctrl,
+            current_bg,
+            VersionedPageAction::Insert(after_id),
         );
     }
     let commit =
@@ -5084,7 +5098,9 @@ pub fn run_page_session(
     }
     crate::launch_clock::mark("home_paint_submit");
     if !cfg.nested_capture {
-        if let Err(e) = transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None) {
+        if let Err(e) =
+            transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None)
+        {
             eprintln!("error: render Home at launch: {e}");
             drop(src);
             return abort_after_loading(e);
@@ -5113,7 +5129,8 @@ pub fn run_page_session(
             manifest = crate::library::read_notebook_manifest_read_only(&notebook_dir)?;
             initial_active_page = manifest.active_page_id.clone();
             ui.enter_notebook();
-            ctrl.transport_mut().set_chrome_visible(ui.chrome_overlay_visible());
+            ctrl.transport_mut()
+                .set_chrome_visible(ui.chrome_overlay_visible());
             notebook_profile = bind_versioned_page(
                 &cfg.data_dir,
                 cfg.sync_dir.as_deref().expect("validated sync directory"),
@@ -7453,7 +7470,8 @@ mod dev_trigger_tests {
 
     #[test]
     fn nested_capture_requires_explicit_isolated_migrated_roots() {
-        let base = std::env::temp_dir().join(format!("scribe-nested-capture-{}", uuid::Uuid::now_v7()));
+        let base =
+            std::env::temp_dir().join(format!("scribe-nested-capture-{}", uuid::Uuid::now_v7()));
         let root = base.join("library");
         let dir = base.join("sync");
         std::fs::create_dir_all(root.join(crate::sync_local::SYNC_DIR)).unwrap();
@@ -7476,7 +7494,10 @@ mod dev_trigger_tests {
         let cfg = default_config(8000, false, &args).unwrap();
         assert!(cfg.nested_capture);
         assert!(runtime_admission(&cfg).is_ok());
-        assert!(crate::sync_outbound::nested_migration::refuse_legacy_runtime(&root, Some(&dir)).is_err());
+        assert!(
+            crate::sync_outbound::nested_migration::refuse_legacy_runtime(&root, Some(&dir))
+                .is_err()
+        );
         assert!(validate_nested_capture_roots(&root, Some(&root)).is_err());
         args.push("--enable-dev-triggers".into());
         assert!(default_config(8000, false, &args).is_err());
