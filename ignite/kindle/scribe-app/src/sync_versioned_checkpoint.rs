@@ -1057,7 +1057,9 @@ fn cached_authoring(
             SyncOperationV1::SetPageBackground { .. } if !cached.accept_set_page_background => {
                 return Err("verified head does not accept page background operations".into());
             }
-            SyncOperationV1::ReplaceStrokeLineages { .. } if !cached.accept_replace_stroke_lineages => {
+            SyncOperationV1::ReplaceStrokeLineages { .. }
+                if !cached.accept_replace_stroke_lineages =>
+            {
                 return Err("verified head does not accept stroke lineage replacement".into());
             }
             _ => {}
@@ -1774,14 +1776,7 @@ mod tests {
         let original = f.stage();
         let notebook = &original.notebooks[0];
         let page = &notebook.pages[0];
-        let stroke = line(
-            sk(99),
-            sk(99),
-            (1000.0, 2000.0),
-            (3000.0, 2000.0),
-            5,
-            true,
-        );
+        let stroke = line(sk(99), sk(99), (1000.0, 2000.0), (3000.0, 2000.0), 5, true);
         let operation = SyncOperationV2::Legacy {
             operation: SyncOperationV1::AddStroke {
                 notebook_id: notebook.notebook_id,
@@ -1798,15 +1793,8 @@ mod tests {
             }
         };
         assert!(matches!(
-            author_offline_with_hook(
-                &f.root,
-                &f.dir,
-                f.device(),
-                id,
-                operation.clone(),
-                &fail,
-            )
-            .unwrap(),
+            author_offline_with_hook(&f.root, &f.dir, f.device(), id, operation.clone(), &fail,)
+                .unwrap(),
             OfflineAuthorResult::JournaledNeedsRecovery(_)
         ));
         assert_eq!(f.actual(), original);
@@ -1850,25 +1838,11 @@ mod tests {
         let path = f.dir.join(AUTHORING_FILE);
         let saved = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        assert!(author_offline(
-            &f.root,
-            &f.dir,
-            f.device(),
-            id,
-            operation.clone(),
-        )
-        .is_err());
+        assert!(author_offline(&f.root, &f.dir, f.device(), id, operation.clone(),).is_err());
         let mut cached: CachedAuthoring = serde_json::from_slice(&saved).unwrap();
         cached.checkpoint_sha256 = sha256_hex(b"different checkpoint");
         write_json(&f.dir, AUTHORING_FILE, &cached).unwrap();
-        assert!(author_offline(
-            &f.root,
-            &f.dir,
-            f.device(),
-            id,
-            operation.clone(),
-        )
-        .is_err());
+        assert!(author_offline(&f.root, &f.dir, f.device(), id, operation.clone(),).is_err());
         fs::write(&path, &saved).unwrap();
         let background = SyncOperationV2::Legacy {
             operation: SyncOperationV1::SetPageBackground {
@@ -1882,14 +1856,7 @@ mod tests {
         publish(&f.dir, &mut journal, verified_with_local(&f, None, false)).unwrap();
         assert_eq!(journal.next_client_seq(), Some(2));
         drop(journal);
-        assert!(author_offline(
-            &f.root,
-            &f.dir,
-            f.device(),
-            id,
-            operation.clone(),
-        )
-        .is_err());
+        assert!(author_offline(&f.root, &f.dir, f.device(), id, operation.clone(),).is_err());
         let mut journal = open_migrated(&f.root, &f.dir).unwrap();
         publish(&f.dir, &mut journal, verified_with_local(&f, None, true)).unwrap();
         drop(journal);
