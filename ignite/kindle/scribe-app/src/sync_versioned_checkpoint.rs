@@ -28,8 +28,8 @@ use super::{
 
 use crate::pressure_curve::{STYLE_LEGACY_FIXED_V1, STYLE_PRESSURE_WIDTH_V1};
 use crate::store::{
-    load_existing_page, prepare_replace_strokes, stroke_record_line, FsPageStore, PageStore,
-    LoadedPage, PersistTiming, PersistedReplacementV2, VisibleModel,
+    load_existing_page, prepare_replace_strokes, stroke_record_line, FsPageStore, LoadedPage,
+    PageStore, PersistTiming, PersistedReplacementV2, VisibleModel,
 };
 use crate::sync_materialize::{
     no_hook, profile_for, DeviceGeometry, Hook, LocalMaterializer, MaterializeReport,
@@ -1392,8 +1392,7 @@ impl VersionedPageCapture {
         notebook_local: &str,
         page_local: &str,
     ) -> Result<Self, String> {
-        Self::open_loaded(root, dir, device, notebook_local, page_local)
-            .map(|(capture, _)| capture)
+        Self::open_loaded(root, dir, device, notebook_local, page_local).map(|(capture, _)| capture)
     }
 
     pub fn open_loaded(
@@ -1850,7 +1849,9 @@ pub fn transition_page(
                 return Ok(None);
             }
             (
-                identity.page_id(notebook, &local).ok_or("missing target binding")?,
+                identity
+                    .page_id(notebook, &local)
+                    .ok_or("missing target binding")?,
                 None,
             )
         }
@@ -1924,7 +1925,13 @@ pub fn transition_page(
         let id = OperationId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
         created = matches!(&operation, SyncOperationV1::CreatePage { .. });
         deleted = matches!(&operation, SyncOperationV1::DeletePage { .. });
-        match author_offline(&root, &dir, device, id, SyncOperationV2::Legacy { operation })? {
+        match author_offline(
+            &root,
+            &dir,
+            device,
+            id,
+            SyncOperationV2::Legacy { operation },
+        )? {
             OfflineAuthorResult::Materialized | OfflineAuthorResult::AlreadyJournaled => {}
             OfflineAuthorResult::JournaledNeedsRecovery(e) => return Err(e),
         }

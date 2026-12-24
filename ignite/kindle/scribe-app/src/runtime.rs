@@ -1361,7 +1361,6 @@ fn eraser_commit_gesture(
     }
 }
 
-
 fn bind_versioned_page(
     root: &Path,
     dir: &Path,
@@ -1420,7 +1419,8 @@ fn versioned_page_action(
     let store = ctrl.store_mut_idle().map_err(|e| e.to_string())?;
     let Some(local) = crate::sync_outbound::versioned_checkpoint::transition_page(
         store, manifest, &from, action,
-    )? else {
+    )?
+    else {
         return Ok(false);
     };
     bind_versioned_page(
@@ -7395,7 +7395,11 @@ pub fn default_config(
             || display_events_stdin
             || enable_dev_triggers
             || device_dir.is_some()
-            || args.iter().filter(|a| a.as_str() == "--nested-capture").count() != 1
+            || args
+                .iter()
+                .filter(|a| a.as_str() == "--nested-capture")
+                .count()
+                != 1
             || args.windows(2).filter(|w| w[0] == "--data-dir").count() != 1
             || args.windows(2).filter(|w| w[0] == "--sync-dir").count() != 1
         {
