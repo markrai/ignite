@@ -17,6 +17,7 @@ enum Action {
     Sync(DeviceGeometry),
     Apply(DeviceGeometry),
     Author(DeviceGeometry, PathBuf),
+    AuthorOffline(DeviceGeometry, PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -95,7 +96,7 @@ pub fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
         match action.as_str() {
             "sync" => Action::Sync(device),
             "apply" => Action::Apply(device),
-            "author" => {
+            "author" | "author-offline" => {
                 let path = PathBuf::from(
                     flags
                         .remove("--operation-file")
@@ -104,7 +105,11 @@ pub fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
                 if !path.is_absolute() {
                     return Err("operation file path must be absolute".into());
                 }
-                Action::Author(device, path)
+                if action == "author-offline" {
+                    Action::AuthorOffline(device, path)
+                } else {
+                    Action::Author(device, path)
+                }
             }
             _ => return Err("unknown nested sync maintenance action".into()),
         }
@@ -113,6 +118,18 @@ pub fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
         return Err("unexpected flag for nested sync maintenance action".into());
     }
     Ok(Some(Command { root, dir, action }))
+}
+
+fn read_request(path: PathBuf) -> Result<FolderRequest, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_OPERATION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_OPERATION_BYTES {
+        return Err("nested sync operation file exceeds byte limit".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 impl Command {
@@ -137,16 +154,7 @@ impl Command {
                 println!("nested_sync_apply_complete changed={}", report.changed());
             }
             Action::Author(device, path) => {
-                let file = fs::File::open(path).map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                file.take(MAX_OPERATION_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() as u64 > MAX_OPERATION_BYTES {
-                    return Err("nested sync operation file exceeds byte limit".into());
-                }
-                let request: FolderRequest =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                let request = read_request(path)?;
                 let cfg = read_config(&dir)?;
                 match versioned_checkpoint::author_folder(
                     &root,
@@ -162,6 +170,29 @@ impl Command {
                     versioned_checkpoint::FolderAuthorResult::JournaledNeedsRecovery(error) => {
                         return Err(format!(
                             "nested_sync_author_journaled_needs_recovery: {error}"
+                        ));
+                    }
+                }
+            }
+            Action::AuthorOffline(device, path) => {
+                let request = read_request(path)?;
+                use versioned_checkpoint::OfflineAuthorResult;
+                match versioned_checkpoint::author_offline(
+                    &root,
+                    &dir,
+                    device,
+                    request.operation_id,
+                    request.operation,
+                )? {
+                    OfflineAuthorResult::Materialized => {
+                        println!("nested_sync_offline_author_materialized");
+                    }
+                    OfflineAuthorResult::AlreadyJournaled => {
+                        println!("nested_sync_offline_author_already_journaled");
+                    }
+                    OfflineAuthorResult::JournaledNeedsRecovery(error) => {
+                        return Err(format!(
+                            "nested_sync_offline_author_journaled_needs_recovery: {error}"
                         ));
                     }
                 }
@@ -235,6 +266,11 @@ mod tests {
         assert!(matches!(
             parse(&request).unwrap().unwrap().action,
             Action::Author(_, _)
+        ));
+        request[1] = "author-offline";
+        assert!(matches!(
+            parse(&request).unwrap().unwrap().action,
+            Action::AuthorOffline(_, _)
         ));
     }
 }

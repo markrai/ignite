@@ -472,6 +472,26 @@ Ordinary pen capture and V2 UI dispatch remain outstanding. Do not run
 migration on a production library until qualification and normal runtime
 support are complete.
 
+### NF.2b.2c.2b.3b.3b.2c.1 offline ordinary-operation authoring
+
+Verified catch-up now persists the nested-folder, page-background and lineage
+replacement capabilities in a separate record bound to the exact durable
+checkpoint bytes. A publication invalidates the old capability record before
+changing the checkpoint or ACKs. A missing or mismatched record refuses new
+offline authoring until a fresh verified pull.
+
+The held offline authoring entry point accepts canonical V2 folder and legacy
+notebook/page/ink/text/link operations against an already confirmed active V2
+head; it never activates a flat library offline. It projects and preflights
+the prospective target and required local backgrounds before append, then
+durably journals the operation before materialization. An exact operation-ID
+retry recovers the prior materialization and consumes no additional sequence;
+different bytes under the same ID refuse. Online upload still rechecks the
+live gate. `author-offline` exposes this path without credentials or network
+access. The existing migration hold remains active; this full-library apply
+path is not appropriate for the interactive per-stroke hot path. Runtime
+capture and safe release remain separate.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -500,7 +520,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.3b.1: crash-resumable Kindle materialization (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2a: held Kindle synchronization and folder authoring boundary (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2b: runtime admission and explicit held maintenance (this checkpoint).
-- NF.2b.2c.2b.3b.3b.2c: ordinary Kindle authoring dispatch and safe hold release.
+- NF.2b.2c.2b.3b.3b.2c.1: offline ordinary-operation authoring (this checkpoint).
+- NF.2b.2c.2b.3b.3b.2c.2: ordinary Kindle capture dispatch and safe hold release.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
