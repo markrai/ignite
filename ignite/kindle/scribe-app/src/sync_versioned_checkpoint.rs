@@ -1479,20 +1479,23 @@ impl VersionedPageCapture {
         };
         write_json(dir, CAPTURE_FILE, &intent)?;
         sync_directory(dir)?;
-        Ok((Self {
-            root: root.to_path_buf(),
-            dir: dir.to_path_buf(),
-            device,
-            journal,
-            store,
-            notebook_id,
-            page_id,
-            used,
-            pressure_supported,
-            replace_supported: cached.accept_replace_stroke_lineages,
-            model,
-            faulted: false,
-        }, loaded))
+        Ok((
+            Self {
+                root: root.to_path_buf(),
+                dir: dir.to_path_buf(),
+                device,
+                journal,
+                store,
+                notebook_id,
+                page_id,
+                used,
+                pressure_supported,
+                replace_supported: cached.accept_replace_stroke_lineages,
+                model,
+                faulted: false,
+            },
+            loaded,
+        ))
     }
 
     pub fn context(&self) -> (PathBuf, PathBuf, DeviceGeometry) {
@@ -1800,6 +1803,139 @@ impl PageStore for VersionedPageCapture {
     fn has_authored_history(&self) -> bool {
         self.store.has_authored_history()
     }
+}
+
+pub enum VersionedPageAction {
+    Existing(String),
+    Insert(String),
+    Delete,
+    Move(crate::notebook::MovePageDirection),
+}
+
+pub struct PageTransition {
+    pub page_local: String,
+    pub created: bool,
+    pub deleted: bool,
+}
+
+pub fn transition_page(
+    store: &mut crate::store::RuntimeStore,
+    manifest: &mut crate::notebook::PersistedNotebookManifestV1,
+    from: &str,
+    action: VersionedPageAction,
+) -> Result<Option<PageTransition>, String> {
+    use sync_protocol::{PageId, PageSpec};
+
+    let (root, dir, device) = store
+        .versioned_context()
+        .ok_or("missing versioned capture context")?;
+    let data_dir = root.join("notebooks").join(&manifest.notebook_id);
+    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
+    let notebook = &manifest.notebook_id;
+    let notebook_id = identity
+        .notebook_id(notebook)
+        .ok_or("missing notebook binding")?;
+    let page_id = identity
+        .page_id(notebook, from)
+        .ok_or("missing page binding")?;
+    let (target, operation) = match action {
+        VersionedPageAction::Existing(local) => {
+            if !manifest.page_ids.contains(&local) || local == from {
+                return Ok(None);
+            }
+            (
+                identity.page_id(notebook, &local).ok_or("missing target binding")?,
+                None,
+            )
+        }
+        VersionedPageAction::Insert(template) => {
+            let template = identity
+                .page_id(notebook, &template)
+                .ok_or("missing template binding")?;
+            let snapshot = crate::sync_local::build_snapshot_v2_read_only(&root, &identity)?;
+            let template = snapshot
+                .notebooks
+                .iter()
+                .find(|n| n.notebook_id == notebook_id)
+                .and_then(|n| n.pages.iter().find(|p| p.page_id == template))
+                .ok_or("missing canonical page template")?;
+            let id = PageId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+            (
+                id,
+                Some(SyncOperationV1::CreatePage {
+                    notebook_id,
+                    page: PageSpec {
+                        page_id: id,
+                        background: template.background.clone(),
+                        render: template.render.clone(),
+                    },
+                    after_page_id: Some(page_id),
+                }),
+            )
+        }
+        VersionedPageAction::Delete => {
+            let Ok(successor) = crate::notebook::successor_after_delete(manifest, from) else {
+                return Ok(None);
+            };
+            let target = identity
+                .page_id(notebook, &successor)
+                .ok_or("missing successor binding")?;
+            (
+                target,
+                Some(SyncOperationV1::DeletePage {
+                    notebook_id,
+                    page_id,
+                }),
+            )
+        }
+        VersionedPageAction::Move(direction) => {
+            let Ok((planned, _, to)) = crate::notebook::plan_move_page(manifest, from, direction)
+            else {
+                return Ok(None);
+            };
+            let after_page_id = to
+                .checked_sub(1)
+                .map(|i| {
+                    identity
+                        .page_id(notebook, &planned.page_ids[i])
+                        .ok_or("missing anchor binding")
+                })
+                .transpose()?;
+            (
+                page_id,
+                Some(SyncOperationV1::MovePage {
+                    notebook_id,
+                    page_id,
+                    after_page_id,
+                }),
+            )
+        }
+    };
+    store.finish_versioned()?;
+    let mut created = false;
+    let mut deleted = false;
+    if let Some(operation) = operation {
+        let id = OperationId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+        created = matches!(&operation, SyncOperationV1::CreatePage { .. });
+        deleted = matches!(&operation, SyncOperationV1::DeletePage { .. });
+        match author_offline(&root, &dir, device, id, SyncOperationV2::Legacy { operation })? {
+            OfflineAuthorResult::Materialized | OfflineAuthorResult::AlreadyJournaled => {}
+            OfflineAuthorResult::JournaledNeedsRecovery(e) => return Err(e),
+        }
+    }
+    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing updated identity")?;
+    *manifest = crate::library::read_notebook_manifest_read_only(&data_dir)?;
+    let local = manifest
+        .page_ids
+        .iter()
+        .find(|local| identity.page_id(&manifest.notebook_id, local) == Some(target))
+        .cloned()
+        .ok_or("versioned target page not materialized")?;
+    Ok(Some(PageTransition {
+        page_local: local,
+        created,
+        deleted,
+    }))
 }
 
 #[cfg(test)]
@@ -2812,5 +2948,93 @@ mod tests {
             assert_eq!(page.strokes.last().unwrap().stroke_id, gid);
             assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
         }
+    }
+
+    #[test]
+    fn runtime_store_transitions_pages_without_legacy_mutations() {
+        use crate::notebook::MovePageDirection;
+        use crate::store::RuntimeStore;
+
+        let f = ApplyFixture::new();
+        f.stage();
+        let nb = f.root.join("notebooks").join("notebook-1");
+        let (capture, loaded) =
+            VersionedPageCapture::open_loaded(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                .unwrap();
+        assert_eq!(loaded.strokes.len(), f.actual().notebooks[0].pages[0].strokes.len());
+        let mut store = RuntimeStore::Versioned(Box::new(capture));
+        let mut manifest = crate::library::read_notebook_manifest_read_only(&nb).unwrap();
+        let stroke = captured_stroke(1000.0);
+        store.append_committed_stroke(&stroke).unwrap();
+        let inserted = transition_page(
+            &mut store,
+            &mut manifest,
+            "page-1",
+            VersionedPageAction::Insert("page-1".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(inserted.created);
+        assert!(!store.is_bound());
+        assert_eq!(manifest.page_ids.len(), 2);
+        let new_page = inserted.page_local;
+        let reopen = |page: &str| {
+            RuntimeStore::Versioned(Box::new(
+                VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", page)
+                    .unwrap(),
+            ))
+        };
+        store = reopen(&new_page);
+        store.append_committed_stroke(&captured_stroke(2000.0)).unwrap();
+        let moved = transition_page(
+            &mut store,
+            &mut manifest,
+            &new_page,
+            VersionedPageAction::Move(MovePageDirection::Left),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(moved.page_local, new_page);
+        assert_eq!(manifest.page_ids[0], new_page);
+        store = reopen(&new_page);
+        let existing = transition_page(
+            &mut store,
+            &mut manifest,
+            &new_page,
+            VersionedPageAction::Existing("page-1".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(existing.page_local, "page-1");
+        store = reopen("page-1");
+        let deleted = transition_page(
+            &mut store,
+            &mut manifest,
+            "page-1",
+            VersionedPageAction::Delete,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(deleted.deleted);
+        assert_eq!(deleted.page_local, new_page);
+        assert_eq!(manifest.page_ids, vec![new_page.clone()]);
+        store = reopen(&new_page);
+        assert!(transition_page(
+            &mut store,
+            &mut manifest,
+            &new_page,
+            VersionedPageAction::Delete,
+        )
+        .unwrap()
+        .is_none());
+        assert!(store.is_versioned());
+        store.finish_versioned().unwrap();
+        assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+        assert!(read_capture(&f.dir).unwrap().is_none());
+        let actual = f.actual();
+        assert_eq!(actual.notebooks[0].pages.len(), 1);
+        assert_eq!(actual.notebooks[0].pages[0].strokes.len(), 1);
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert_eq!(journal.pending().len(), 6);
     }
 }

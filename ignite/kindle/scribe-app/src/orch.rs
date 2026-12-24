@@ -334,7 +334,9 @@ impl<T: InkTransport, S: PageStore> StrokeController<T, S> {
 
     pub(crate) fn store_mut_idle(&mut self) -> Result<&mut S, CtrlError> {
         if !self.session.is_idle() || self.life.is_armed() {
-            return Err(CtrlError::Recoverable("store change requires idle, disarmed page".into()));
+            return Err(CtrlError::Recoverable(
+                "store change requires idle, disarmed page".into(),
+            ));
         }
         Ok(&mut self.store)
     }

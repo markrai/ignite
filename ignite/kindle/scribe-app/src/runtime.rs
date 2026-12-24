@@ -86,6 +86,7 @@ use crate::prefs::{self, SideButtonAction};
 use crate::pressure::PressureStrokeSummary;
 use crate::profile::RenderProfile;
 use crate::store::{page_dir, resolve_data_dir, PageStore, RuntimeStore, DEFAULT_PAGE_ID};
+use crate::sync_outbound::versioned_checkpoint::VersionedPageAction;
 use crate::text_paint::TextOverlay;
 use crate::touch::{
     stylus_orientation_for_fb_rotate, CoalesceDecision, FingerAction, MovePreviewCoalesce,
@@ -1404,13 +1405,6 @@ fn bind_versioned_page(
     Ok(profile)
 }
 
-enum VersionedPageAction {
-    Existing(String),
-    Insert(String),
-    Delete,
-    Move(MovePageDirection),
-}
-
 fn versioned_page_action(
     data_dir: &Path,
     manifest: &mut PersistedNotebookManifestV1,
@@ -1418,87 +1412,29 @@ fn versioned_page_action(
     current_bg: &mut Vec<u8>,
     action: VersionedPageAction,
 ) -> Result<bool, String> {
-    use crate::sync_outbound::versioned_checkpoint::{author_offline, OfflineAuthorResult};
-    use sync_protocol::{OperationId, PageId, PageSpec, SyncOperationV1, SyncOperationV2};
-
-    let (root, dir, device) = ctrl
+    let from = ctrl.session.page_id().to_owned();
+    let context = ctrl
         .store()
         .versioned_context()
         .ok_or("missing versioned capture context")?;
-    let from = ctrl.session.page_id().to_owned();
-    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
-    let notebook = &manifest.notebook_id;
-    let notebook_id = identity.notebook_id(notebook).ok_or("missing notebook binding")?;
-    let page_id = identity.page_id(notebook, &from).ok_or("missing page binding")?;
-    let (target, operation) = match action {
-        VersionedPageAction::Existing(local) => {
-            if !manifest.page_ids.contains(&local) || local == from {
-                return Ok(false);
-            }
-            (identity.page_id(notebook, &local).ok_or("missing target binding")?, None)
-        }
-        VersionedPageAction::Insert(template) => {
-            let template = identity.page_id(notebook, &template).ok_or("missing template binding")?;
-            let snapshot = crate::sync_local::build_snapshot_v2_read_only(&root, &identity)?;
-            let template = snapshot.notebooks.iter()
-                .find(|n| n.notebook_id == notebook_id)
-                .and_then(|n| n.pages.iter().find(|p| p.page_id == template))
-                .ok_or("missing canonical page template")?;
-            let id = PageId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
-            (id, Some(SyncOperationV1::CreatePage {
-                notebook_id,
-                page: PageSpec {
-                    page_id: id,
-                    background: template.background.clone(),
-                    render: template.render.clone(),
-                },
-                after_page_id: Some(page_id),
-            }))
-        }
-        VersionedPageAction::Delete => {
-            let Ok(successor) = crate::notebook::successor_after_delete(manifest, &from) else {
-                return Ok(false);
-            };
-            let target = identity.page_id(notebook, &successor).ok_or("missing successor binding")?;
-            (target, Some(SyncOperationV1::DeletePage { notebook_id, page_id }))
-        }
-        VersionedPageAction::Move(direction) => {
-            let Ok((planned, _, to)) = crate::notebook::plan_move_page(manifest, &from, direction)
-            else {
-                return Ok(false);
-            };
-            let after_page_id = to.checked_sub(1)
-                .map(|i| identity.page_id(notebook, &planned.page_ids[i]).ok_or("missing anchor binding"))
-                .transpose()?;
-            (page_id, Some(SyncOperationV1::MovePage { notebook_id, page_id, after_page_id }))
-        }
+    let store = ctrl.store_mut_idle().map_err(|e| e.to_string())?;
+    let Some(local) = crate::sync_outbound::versioned_checkpoint::transition_page(
+        store, manifest, &from, action,
+    )? else {
+        return Ok(false);
     };
-    ctrl.store_mut_idle()
-        .map_err(|e| e.to_string())?
-        .finish_versioned()?;
-    if let Some(operation) = operation {
-        let id = OperationId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
-        let creates = matches!(&operation, SyncOperationV1::CreatePage { .. });
-        let deletes = matches!(&operation, SyncOperationV1::DeletePage { .. });
-        match author_offline(&root, &dir, device, id, SyncOperationV2::Legacy { operation })? {
-            OfflineAuthorResult::Materialized | OfflineAuthorResult::AlreadyJournaled => {}
-            OfflineAuthorResult::JournaledNeedsRecovery(e) => return Err(e),
-        }
-        if creates {
-            ctrl.totals.pages_created += 1;
-        }
-        if deletes {
-            ctrl.totals.pages_deleted += 1;
-        }
-    }
-    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing updated identity")?;
-    *manifest = crate::library::read_notebook_manifest_read_only(data_dir)?;
-    let local = manifest.page_ids.iter()
-        .find(|local| identity.page_id(&manifest.notebook_id, local) == Some(target))
-        .cloned()
-        .ok_or("versioned target page not materialized")?;
-    bind_versioned_page(&root, &dir, data_dir, manifest, &local, ctrl, current_bg)?;
-    manifest.active_page_id = local;
+    bind_versioned_page(
+        &context.0,
+        &context.1,
+        data_dir,
+        manifest,
+        &local.page_local,
+        ctrl,
+        current_bg,
+    )?;
+    manifest.active_page_id = local.page_local;
+    ctrl.totals.pages_created += u64::from(local.created);
+    ctrl.totals.pages_deleted += u64::from(local.deleted);
     ctrl.totals.page_switches += u64::from(ctrl.session.page_id() != from);
     Ok(true)
 }
@@ -5139,11 +5075,13 @@ pub fn run_page_session(
         ui.enable_sync();
     }
     let mut folders = FolderStore::open(library.root());
-    if let Some(e) = folders.unreadable().filter(|_| !cfg.nested_capture) {
-        eprintln!("folders_unreadable detail={e} (folders are read-only this session)");
+    if !cfg.nested_capture {
+        if let Some(e) = folders.unreadable() {
+            eprintln!("folders_unreadable detail={e} (folders are read-only this session)");
+        }
+        refresh_folder_view(&mut ui, &folders, &library);
+        ui.settle_home(&g, &launch_cards);
     }
-    refresh_folder_view(&mut ui, &folders, &library);
-    ui.settle_home(&g, &launch_cards);
     crate::launch_clock::mark("home_paint_submit");
     if !cfg.nested_capture {
         if let Err(e) = transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None) {
@@ -5153,12 +5091,14 @@ pub fn run_page_session(
         }
         crate::launch_clock::mark("home_gc16_done");
     }
-    println!(
-        "app_view=home launch=true selected_notebook={} active_notebook={}",
-        library.manifest().notebook_ids[ui.home.selected_index],
-        library.active_notebook_id()
-    );
-    println!("bound_strokes=0");
+    if !cfg.nested_capture {
+        println!(
+            "app_view=home launch=true selected_notebook={} active_notebook={}",
+            library.manifest().notebook_ids[ui.home.selected_index],
+            library.active_notebook_id()
+        );
+        println!("bound_strokes=0");
+    }
 
     let mut ctrl = StrokeController::with_store(
         "unbound",
@@ -7330,7 +7270,7 @@ pub fn run_page_session(
     println!("shutdown_safe={shutdown_safe}");
     println!("stylus_mode_disarm_failed={stylus_mode_disarm_failed}");
     println!("note: timings are software/ioctl intervals, not physical pen→panel latency");
-    let capture_failed = if code == 0 && shutdown_safe && !orient.fenced() {
+    let capture_failed = if cfg.nested_capture && code == 0 && shutdown_safe && !orient.fenced() {
         ctrl.store_mut_idle()
             .map_err(|e| e.to_string())
             .and_then(RuntimeStore::finish_versioned)
@@ -7341,7 +7281,8 @@ pub fn run_page_session(
     } else {
         false
     };
-    if capture_failed || orient.fenced()
+    if capture_failed
+        || orient.fenced()
         || !shutdown_safe
         || stylus_mode_disarm_failed
         || ctrl.totals.persistence_errors > 0
@@ -7437,7 +7378,9 @@ pub fn default_config(
             || display_events_stdin
             || enable_dev_triggers
             || device_dir.is_some()
-            || !args.windows(2).any(|w| w[0] == "--data-dir")
+            || args.iter().filter(|a| a.as_str() == "--nested-capture").count() != 1
+            || args.windows(2).filter(|w| w[0] == "--data-dir").count() != 1
+            || args.windows(2).filter(|w| w[0] == "--sync-dir").count() != 1
         {
             return Err("nested capture requires standalone explicit disposable roots".into());
         }
@@ -7507,6 +7450,41 @@ pub fn default_config(
 #[cfg(test)]
 mod dev_trigger_tests {
     use super::*;
+
+    #[test]
+    fn nested_capture_requires_explicit_isolated_migrated_roots() {
+        let base = std::env::temp_dir().join(format!("scribe-nested-capture-{}", uuid::Uuid::now_v7()));
+        let root = base.join("library");
+        let dir = base.join("sync");
+        std::fs::create_dir_all(root.join(crate::sync_local::SYNC_DIR)).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = vec![
+            "--confirm-write".to_owned(),
+            "--nested-capture".to_owned(),
+            "--data-dir".to_owned(),
+            root.to_string_lossy().into_owned(),
+            "--sync-dir".to_owned(),
+            dir.to_string_lossy().into_owned(),
+        ];
+        assert!(default_config(8000, false, &args).is_err());
+        std::fs::write(
+            root.join(crate::sync_local::SYNC_DIR)
+                .join(crate::sync_outbound::nested_migration::MIGRATION_FILE),
+            b"test marker",
+        )
+        .unwrap();
+        let cfg = default_config(8000, false, &args).unwrap();
+        assert!(cfg.nested_capture);
+        assert!(runtime_admission(&cfg).is_ok());
+        assert!(crate::sync_outbound::nested_migration::refuse_legacy_runtime(&root, Some(&dir)).is_err());
+        assert!(validate_nested_capture_roots(&root, Some(&root)).is_err());
+        args.push("--enable-dev-triggers".into());
+        assert!(default_config(8000, false, &args).is_err());
+        args.pop();
+        args.push("--display-events-stdin".into());
+        assert!(default_config(8000, false, &args).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn normal_runtime_never_calls_developer_trigger_probe() {

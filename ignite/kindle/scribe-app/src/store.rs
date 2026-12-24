@@ -731,7 +731,9 @@ impl RuntimeStore {
         !matches!(self, Self::Unbound)
     }
 
-    pub fn versioned_context(&self) -> Option<(PathBuf, PathBuf, crate::sync_outbound::DeviceGeometry)> {
+    pub fn versioned_context(
+        &self,
+    ) -> Option<(PathBuf, PathBuf, crate::sync_outbound::DeviceGeometry)> {
         match self {
             Self::Versioned(capture) => Some(capture.context()),
             _ => None,
