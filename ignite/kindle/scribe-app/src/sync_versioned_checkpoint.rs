@@ -14,9 +14,9 @@ use sync_engine::{
 };
 use sync_protocol::{
     sha256_hex, BackgroundRef, LibraryId, NotebookId, OperationId, PageId, ReplicaId,
-    ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1,
-    SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1,
-    SyncSnapshotV2, SyncStroke, REPLICA_STATE_FILE,
+    ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1, SyncEnvelopeV2,
+    SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
+    REPLICA_STATE_FILE,
 };
 
 use super::versioned_journal::{VersionedJournal, VersionedOp};
@@ -1296,7 +1296,9 @@ fn recover_capture(
     let target_hash = snapshot_hash(&target)?;
     let page = capture_page(&mut target, &intent)?;
     if page.strokes.len().checked_sub(intent.stroke_count) != Some(suffix.len())
-        || !page.strokes[intent.stroke_count..].iter().eq(suffix.iter().copied())
+        || !page.strokes[intent.stroke_count..]
+            .iter()
+            .eq(suffix.iter().copied())
     {
         return Err("page capture target does not match journal suffix".into());
     }
@@ -1318,7 +1320,9 @@ fn recover_capture(
         .checked_sub(intent.stroke_count)
         .ok_or("page capture local stroke prefix is missing")?;
     if count > suffix.len()
-        || !page.strokes[intent.stroke_count..].iter().eq(suffix[..count].iter().copied())
+        || !page.strokes[intent.stroke_count..]
+            .iter()
+            .eq(suffix[..count].iter().copied())
     {
         return Err("page capture local strokes are not an exact journal prefix".into());
     }
@@ -1373,8 +1377,7 @@ impl VersionedPageCapture {
         resume_apply(root, dir, device, None, &journal)?;
         apply_locked(root, dir, device, None, &no_hook, &journal)?;
         let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
-        let record: DurableCheckpoint =
-            serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         if record.snapshot_version != 2 {
             return Err("page capture requires confirmed V2 activation".into());
         }
@@ -1386,7 +1389,8 @@ impl VersionedPageCapture {
             return Err("page capture requires matching enabled capabilities".into());
         }
         let confirmed = confirmed_from_checkpoint(&journal, &record)?;
-        let ProjectionState::V2(projected) = journal.project(&confirmed, record.through)?.state else {
+        let ProjectionState::V2(projected) = journal.project(&confirmed, record.through)?.state
+        else {
             return Err("page capture requires V2 projection".into());
         };
         let mut used = projected.history().known_roots.clone();
@@ -1400,8 +1404,7 @@ impl VersionedPageCapture {
                 .flat_map(|p| &p.strokes)
                 .map(|s| s.stroke_id),
         );
-        let identity =
-            crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
+        let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
         let notebook_id = identity
             .notebook_id(notebook_local)
             .ok_or("unbound capture notebook")?;
@@ -1482,7 +1485,9 @@ impl VersionedPageCapture {
         }
         let style = match stroke.brush.as_deref() {
             None | Some(STYLE_LEGACY_FIXED_V1) => StrokeStyle::LegacyFixedV1,
-            Some(STYLE_PRESSURE_WIDTH_V1) if self.pressure_supported => StrokeStyle::PressureWidthV1,
+            Some(STYLE_PRESSURE_WIDTH_V1) if self.pressure_supported => {
+                StrokeStyle::PressureWidthV1
+            }
             _ => return Err("unsupported capture stroke style".into()),
         };
         stroke_record_line(stroke)?;
@@ -1552,8 +1557,8 @@ impl VersionedPageCapture {
 
 impl PageStore for VersionedPageCapture {
     fn append_committed_stroke(&mut self, stroke: &Stroke) -> Result<PersistTiming, String> {
-        let operation_id = OperationId::from_uuid(uuid::Uuid::now_v7())
-            .map_err(|e| e.to_string())?;
+        let operation_id =
+            OperationId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
         self.append_with_hook(operation_id, stroke, &no_hook)
     }
 
@@ -2424,7 +2429,9 @@ mod tests {
         let nb = f.root.join("notebooks").join("notebook-1");
         crate::sync_verified::permit_sync_mutations(|| {
             let (mut store, _) = load_existing_page(&nb, "page-1").unwrap();
-            store.append_committed_stroke(&captured_stroke(1000.0)).unwrap();
+            store
+                .append_committed_stroke(&captured_stroke(1000.0))
+                .unwrap();
         });
         let actual = f.actual();
         let before = fs::read(f.dir.join(CAPTURE_FILE)).unwrap();
