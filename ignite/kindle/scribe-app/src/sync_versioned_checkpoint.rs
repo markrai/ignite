@@ -1057,9 +1057,7 @@ fn cached_authoring(
             SyncOperationV1::SetPageBackground { .. } if !cached.accept_set_page_background => {
                 return Err("verified head does not accept page background operations".into());
             }
-            SyncOperationV1::ReplaceStrokeLineages { .. }
-                if !cached.accept_replace_stroke_lineages =>
-            {
+            SyncOperationV1::ReplaceStrokeLineages { .. } if !cached.accept_replace_stroke_lineages => {
                 return Err("verified head does not accept stroke lineage replacement".into());
             }
             _ => {}
@@ -1117,13 +1115,8 @@ fn author_offline_with_hook(
         nested_folders_active: true,
         accept_nested_folders: true,
     };
-    let bytes = journal.prepare_operation(
-        &confirmed,
-        record.through,
-        head,
-        operation_id,
-        operation,
-    )?;
+    let bytes =
+        journal.prepare_operation(&confirmed, record.through, head, operation_id, operation)?;
     if bytes.len() + 16 > MAX_BATCH_BYTES {
         return Err("offline operation exceeds upload byte limit".into());
     }
@@ -1771,5 +1764,176 @@ mod tests {
             folder.folder_id == fd(3) && folder.parent_folder_id == Some(parent)
         }));
         assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+    }
+
+    #[test]
+    fn offline_ink_survives_interruption_and_exact_operation_retry() {
+        use sync_engine::testkit::{line, sk};
+
+        let f = ApplyFixture::new();
+        let original = f.stage();
+        let notebook = &original.notebooks[0];
+        let page = &notebook.pages[0];
+        let stroke = line(
+            sk(99),
+            sk(99),
+            (1000.0, 2000.0),
+            (3000.0, 2000.0),
+            5,
+            true,
+        );
+        let operation = SyncOperationV2::Legacy {
+            operation: SyncOperationV1::AddStroke {
+                notebook_id: notebook.notebook_id,
+                page_id: page.page_id,
+                stroke: stroke.clone(),
+            },
+        };
+        let id = Author::new(f.epoch.replica_id).op_id(2);
+        let fail = |point: &str| {
+            if point == "after_offline_author_journal" {
+                Err("interrupted".into())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            author_offline_with_hook(
+                &f.root,
+                &f.dir,
+                f.device(),
+                id,
+                operation.clone(),
+                &fail,
+            )
+            .unwrap(),
+            OfflineAuthorResult::JournaledNeedsRecovery(_)
+        ));
+        assert_eq!(f.actual(), original);
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert_eq!(journal.next_client_seq(), Some(3));
+        let bytes = journal.pending()[1].bytes.clone();
+        drop(journal);
+        assert_eq!(
+            author_offline(&f.root, &f.dir, f.device(), id, operation).unwrap(),
+            OfflineAuthorResult::AlreadyJournaled
+        );
+        let actual = f.actual();
+        assert!(actual.notebooks[0].pages[0].strokes.contains(&stroke));
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert_eq!(journal.next_client_seq(), Some(3));
+        assert_eq!(journal.pending()[1].bytes, bytes);
+        drop(journal);
+        let different = SyncOperationV2::Legacy {
+            operation: SyncOperationV1::RenameNotebook {
+                notebook_id: notebook.notebook_id,
+                title: "Different".into(),
+            },
+        };
+        assert!(author_offline(&f.root, &f.dir, f.device(), id, different).is_err());
+        assert_eq!(f.actual(), actual);
+        assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+    }
+
+    #[test]
+    fn offline_author_requires_matching_capabilities_and_refuses_gated_operations() {
+        let f = ApplyFixture::new();
+        let original = f.stage();
+        let notebook = &original.notebooks[0];
+        let operation = SyncOperationV2::Legacy {
+            operation: SyncOperationV1::RenameNotebook {
+                notebook_id: notebook.notebook_id,
+                title: "Offline rename".into(),
+            },
+        };
+        let id = Author::new(f.epoch.replica_id).op_id(2);
+        let path = f.dir.join(AUTHORING_FILE);
+        let saved = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(author_offline(
+            &f.root,
+            &f.dir,
+            f.device(),
+            id,
+            operation.clone(),
+        )
+        .is_err());
+        let mut cached: CachedAuthoring = serde_json::from_slice(&saved).unwrap();
+        cached.checkpoint_sha256 = sha256_hex(b"different checkpoint");
+        write_json(&f.dir, AUTHORING_FILE, &cached).unwrap();
+        assert!(author_offline(
+            &f.root,
+            &f.dir,
+            f.device(),
+            id,
+            operation.clone(),
+        )
+        .is_err());
+        fs::write(&path, &saved).unwrap();
+        let background = SyncOperationV2::Legacy {
+            operation: SyncOperationV1::SetPageBackground {
+                notebook_id: notebook.notebook_id,
+                page_id: notebook.pages[0].page_id,
+                background: BackgroundRef::Blank,
+            },
+        };
+        assert!(author_offline(&f.root, &f.dir, f.device(), id, background).is_err());
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        publish(&f.dir, &mut journal, verified_with_local(&f, None, false)).unwrap();
+        assert_eq!(journal.next_client_seq(), Some(2));
+        drop(journal);
+        assert!(author_offline(
+            &f.root,
+            &f.dir,
+            f.device(),
+            id,
+            operation.clone(),
+        )
+        .is_err());
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        publish(&f.dir, &mut journal, verified_with_local(&f, None, true)).unwrap();
+        drop(journal);
+        assert_eq!(
+            author_offline(&f.root, &f.dir, f.device(), id, operation).unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        assert_eq!(f.actual().notebooks[0].title, "Offline rename");
+    }
+
+    #[test]
+    fn offline_author_cannot_activate_flat_server_history() {
+        let f = ApplyFixture::new();
+        let raw = f.flat.to_canonical_bytes().unwrap();
+        let head = ConfirmedHead {
+            library_id: f.epoch.library_id,
+            genesis_sha256: sha256_hex(&raw),
+            through_server_seq: 0,
+            snapshot_version: 1,
+            snapshot_sha256: sha256_hex(&raw),
+        };
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        publish(
+            &f.dir,
+            &mut journal,
+            Verified {
+                checkpoint: ConfirmedReplay::new(head, &raw).unwrap().finish().unwrap(),
+                receipts: Vec::new(),
+                accept_nested_folders: true,
+                accept_set_page_background: true,
+                accept_replace_stroke_lineages: true,
+            },
+        )
+        .unwrap();
+        drop(journal);
+        let operation = SyncOperationV2::CreateNestedFolder {
+            folder_id: fd(99),
+            title: "Must not activate".into(),
+            parent_folder_id: None,
+        };
+        let id = Author::new(f.epoch.replica_id).op_id(1);
+        assert!(author_offline(&f.root, &f.dir, f.device(), id, operation).is_err());
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert_eq!(journal.next_client_seq(), Some(1));
+        assert_eq!(f.actual(), SyncSnapshotV2::from_v1(f.flat.clone()).unwrap());
     }
 }

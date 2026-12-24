@@ -267,5 +267,10 @@ mod tests {
             parse(&request).unwrap().unwrap().action,
             Action::Author(_, _)
         ));
+        request[1] = "author-offline";
+        assert!(matches!(
+            parse(&request).unwrap().unwrap().action,
+            Action::AuthorOffline(_, _)
+        ));
     }
 }
