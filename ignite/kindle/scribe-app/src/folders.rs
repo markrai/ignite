@@ -80,6 +80,7 @@ impl Default for FoldersFileV1 {
 /// One folder as Home shows it: members are the live notebooks, in library order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderInfo {
+    pub parent_id: Option<String>,
     pub id: String,
     pub title: String,
     pub notebook_ids: Vec<String>,
@@ -92,6 +93,7 @@ pub fn default_folder_title(ordinal: u64) -> String {
 pub struct FolderStore {
     dir: PathBuf,
     data: FoldersFileV1,
+    nested: Option<versioned::FoldersFileV2>,
     /// Set when the file exists but could not be read: nothing is ever written then.
     unreadable: Option<String>,
 }
@@ -257,8 +259,39 @@ impl FolderStore {
         Self {
             dir,
             data,
+            nested: None,
             unreadable,
         }
+    }
+
+    pub fn open_versioned(root: &Path, library: LibraryId) -> Result<Self, String> {
+        let versioned::LocalFolders::V2(nested) = versioned::read_local(root, library)? else {
+            return Err("expected versioned folder metadata".into());
+        };
+        let data = FoldersFileV1 {
+            v: 1,
+            next_folder_ordinal: nested.next_folder_ordinal,
+            folders: nested
+                .folders
+                .iter()
+                .map(|f| FolderV1 {
+                    id: f.id.clone(),
+                    title: f.title.clone(),
+                    notebook_ids: f.notebook_ids.clone(),
+                    sync_id: f.sync_id,
+                })
+                .collect(),
+        };
+        Ok(Self {
+            dir: root.join(FOLDERS_DIR),
+            data,
+            nested: Some(nested),
+            unreadable: None,
+        })
+    }
+
+    pub fn versioned(&self) -> Option<&versioned::FoldersFileV2> {
+        self.nested.as_ref()
     }
 
     /// Re-read the file (after sync materialized remote folder changes).
@@ -297,6 +330,9 @@ impl FolderStore {
             .map(|f| {
                 let members: HashSet<&str> = f.notebook_ids.iter().map(String::as_str).collect();
                 FolderInfo {
+                    parent_id: self.nested.as_ref().and_then(|nested| {
+                        nested.folders.iter().find(|v| v.id == f.id)?.parent_id.clone()
+                    }),
                     id: f.id.clone(),
                     title: f.title.clone(),
                     notebook_ids: library_order
@@ -330,6 +366,9 @@ impl FolderStore {
 
     /// Validate `next`, persist it atomically, and only then adopt it (memory == disk).
     fn commit(&mut self, mut next: FoldersFileV1, live: &[String]) -> Result<(), String> {
+        if self.nested.is_some() {
+            return Err("versioned folders require journaled authoring".into());
+        }
         if let Some(why) = &self.unreadable {
             return Err(format!("folders are read-only: {why}"));
         }

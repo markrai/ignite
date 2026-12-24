@@ -25,6 +25,7 @@ mod tests {
 
     fn folder(n: usize, members: &[usize]) -> FolderInfo {
         FolderInfo {
+            parent_id: None,
             id: format!("folder-{n}"),
             title: format!("Folder {n}"),
             notebook_ids: members.iter().map(|i| format!("notebook-{i}")).collect(),

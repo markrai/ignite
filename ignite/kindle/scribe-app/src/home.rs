@@ -163,60 +163,64 @@ pub fn home_rows(
     open: Option<&str>,
     query: Option<&str>,
 ) -> Vec<HomeRow> {
-    if let Some(q) = query {
-        if let Some(f) = open.and_then(|id| folders.iter().find(|f| f.id == id)) {
-            return cards
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| {
-                    f.notebook_ids.contains(&c.notebook_id) && notebook_title_matches(&c.title, q)
-                })
-                .map(|(i, _)| HomeRow::Notebook(i))
-                .collect();
+    let open_folder = open.and_then(|id| folders.iter().find(|f| f.id == id));
+    let scope = open_folder.map(|f| f.id.as_str());
+    let matching_folders: Vec<usize> = folders
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            let in_scope = if query.is_some() && scope.is_none() {
+                true
+            } else {
+                f.parent_id.as_deref() == scope
+            };
+            in_scope && query.is_none_or(|q| folder_title_matches(&f.title, q))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let folder_rows = matching_folders
+        .chunks(FOLDERS_PER_ROW)
+        .map(|c| HomeRow::Folders(c.to_vec()));
+    let notebook_rows = cards.iter().enumerate().filter(|(_, c)| {
+        if let Some(q) = query {
+            notebook_title_matches(&c.title, q)
+                && open_folder.is_none_or(|f| f.notebook_ids.contains(&c.notebook_id))
+        } else if let Some(f) = open_folder {
+            f.notebook_ids.contains(&c.notebook_id)
+        } else {
+            !folders.iter().any(|f| f.notebook_ids.contains(&c.notebook_id))
         }
-        let matching_folders: Vec<usize> = folders
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| folder_title_matches(&f.title, q))
-            .map(|(i, _)| i)
-            .collect();
-        return cards
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| notebook_title_matches(&c.title, q))
-            .map(|(i, _)| HomeRow::Notebook(i))
-            .chain(
-                matching_folders
-                    .chunks(FOLDERS_PER_ROW)
-                    .map(|c| HomeRow::Folders(c.to_vec())),
-            )
-            .collect();
+    }).map(|(i, _)| HomeRow::Notebook(i));
+    if query.is_some() && scope.is_none() {
+        notebook_rows.chain(folder_rows).collect()
+    } else {
+        folder_rows.chain(notebook_rows).collect()
     }
-    match open.and_then(|id| folders.iter().find(|f| f.id == id)) {
-        Some(f) => cards
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| f.notebook_ids.contains(&c.notebook_id))
-            .map(|(i, _)| HomeRow::Notebook(i))
-            .collect(),
-        None => {
-            let foldered: std::collections::HashSet<&str> = folders
-                .iter()
-                .flat_map(|f| f.notebook_ids.iter().map(String::as_str))
-                .collect();
-            let idx: Vec<usize> = (0..folders.len()).collect();
-            idx.chunks(FOLDERS_PER_ROW)
-                .map(|c| HomeRow::Folders(c.to_vec()))
-                .chain(
-                    cards
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| !foldered.contains(c.notebook_id.as_str()))
-                        .map(|(i, _)| HomeRow::Notebook(i)),
-                )
-                .collect()
+}
+
+pub fn folder_path<'a>(folders: &'a [FolderInfo], id: &str) -> Vec<&'a FolderInfo> {
+    let mut path = Vec::new();
+    let mut next = Some(id);
+    while let Some(id) = next {
+        let Some(folder) = folders.iter().find(|f| f.id == id) else {
+            break;
+        };
+        if path.iter().any(|f: &&FolderInfo| f.id == folder.id) {
+            break;
         }
+        path.push(folder);
+        next = folder.parent_id.as_deref();
     }
+    path.reverse();
+    path
+}
+
+pub fn folder_breadcrumb(folders: &[FolderInfo], id: &str) -> String {
+    folder_path(folders, id)
+        .iter()
+        .map(|f| f.title.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 /// The row showing card `card` in this view: its own row, or (main list) its folder's tile row.
@@ -227,10 +231,11 @@ pub fn row_of_card(
     card: usize,
 ) -> Option<usize> {
     let id = &cards.get(card)?.notebook_id;
-    let folder = folders.iter().position(|f| f.notebook_ids.contains(id));
+    let path = folders.iter().find(|f| f.notebook_ids.contains(id))
+        .map(|f| folder_path(folders, &f.id)).unwrap_or_default();
     rows.iter().position(|r| match r {
         HomeRow::Notebook(i) => *i == card,
-        HomeRow::Folders(v) => folder.is_some_and(|f| v.contains(&f)),
+        HomeRow::Folders(v) => v.iter().any(|i| path.iter().any(|f| f.id == folders[*i].id)),
     })
 }
 
@@ -1015,10 +1020,11 @@ pub fn render_home_view_with(
     let text_y = layout.search.y + (BAR_H - GLYPH_H * 7) / 2;
     if let Some(f) = open_folder {
         draw_back_icon(&mut c, layout.exit_icon);
+        let path = folder_breadcrumb(folders, &f.id);
         let title = if query.is_some() {
-            format!("{} (filtered)", f.title)
+            format!("{path} (filtered)")
         } else {
-            f.title.clone()
+            path
         };
         let name = fit_text(&title, 8, layout.search.w.saturating_sub(40));
         c.text(
@@ -1098,7 +1104,12 @@ pub fn render_home_view_with(
         );
         // Search tiles that matched by folder title show full membership, not hit count.
         let count = f.notebook_ids.len();
-        let (meta, meta_scale) = folder_count_label(count, content.meta.w);
+        let children = folders.iter().filter(|child| child.parent_id.as_deref() == Some(&f.id)).count();
+        let (meta, meta_scale) = if children == 0 {
+            folder_count_label(count, content.meta.w)
+        } else {
+            (fit_text(&format!("{children} F / {count} N"), 5, content.meta.w), 5)
+        };
         let meta_y = content.meta.y + content.meta.h.saturating_sub(GLYPH_H * meta_scale) / 2;
         c.text(content.meta.x, meta_y, meta_scale, &meta, BLACK);
     }
@@ -1424,6 +1435,7 @@ mod tests {
     fn search_rows_notebook_only_excludes_parent_folder() {
         let cards = search_cards();
         let folders = vec![FolderInfo {
+            parent_id: None,
             id: "folder-1".into(),
             title: "Projects".into(),
             notebook_ids: vec!["notebook-3".into()],
@@ -1461,11 +1473,13 @@ mod tests {
         let cards = search_cards();
         let folders = vec![
             FolderInfo {
+                parent_id: None,
                 id: "folder-1".into(),
                 title: "Alpha Archive".into(),
                 notebook_ids: vec!["notebook-2".into(), "notebook-3".into()],
             },
             FolderInfo {
+                parent_id: None,
                 id: "folder-2".into(),
                 title: "alpha empty".into(),
                 notebook_ids: vec![],
@@ -1500,6 +1514,7 @@ mod tests {
             .collect();
         let folders: Vec<FolderInfo> = (1..=4)
             .map(|n| FolderInfo {
+                parent_id: None,
                 id: format!("folder-{n}"),
                 title: format!("Alpha Folder {n}"),
                 notebook_ids: vec![format!("notebook-{n}")],
@@ -1558,6 +1573,7 @@ mod tests {
             .map(|f| {
                 let start = f * per_folder;
                 FolderInfo {
+                    parent_id: None,
                     id: format!("folder-{f}"),
                     // Titles do not match "alpha"; child notebooks do.
                     title: format!("Folder {f}"),

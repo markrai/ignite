@@ -96,6 +96,9 @@ pub enum Modal {
         folder_id: String,
         title: String,
     },
+    NestedFolderMenu { folder_id: String, title: String },
+    ConfirmDeleteNestedFolder { folder_id: String, title: String },
+    FolderMovePicker { folder_id: String, title: String, options: Vec<(String, String)>, page: usize },
     ConfirmDeleteFolder {
         folder_id: String,
         title: String,
@@ -215,6 +218,7 @@ pub enum ButtonId {
     ChangeFolder,
     RemoveFromFolder,
     DeleteFolder,
+    MoveFolder,
     /// Index into the picker's `options`.
     PickFolder(usize),
     PickerPrevious,
@@ -312,6 +316,26 @@ pub fn dialog_spec(modal: &Modal) -> Option<DialogSpec> {
             ],
             vertical: true,
         },
+        Modal::NestedFolderMenu { title, .. } => DialogSpec {
+            heading: title.clone(),
+            body: Vec::new(),
+            buttons: vec![
+                button(ButtonId::Rename, "RENAME"),
+                button(ButtonId::MoveFolder, "MOVE"),
+                button(ButtonId::DeleteFolder, "DELETE"),
+                button(ButtonId::Cancel, "CANCEL"),
+            ],
+            vertical: true,
+        },
+        Modal::ConfirmDeleteNestedFolder { title, .. } => DialogSpec {
+            heading: format!("Delete folder \"{title}\"?"),
+            body: vec!["Notebooks and subfolders move up one level. Nothing else is deleted.".into()],
+            buttons: vec![
+                button(ButtonId::Cancel, "CANCEL"),
+                DialogButton { emphasized: true, ..button(ButtonId::ConfirmDelete, "DELETE") },
+            ],
+            vertical: false,
+        },
         Modal::ConfirmDeleteFolder { title, .. } => DialogSpec {
             heading: format!("Delete folder \"{title}\"?"),
             body: vec!["Its notebooks move back to the main list. No notebook is deleted.".into()],
@@ -324,12 +348,8 @@ pub fn dialog_spec(modal: &Modal) -> Option<DialogSpec> {
             ],
             vertical: false,
         },
-        Modal::FolderPicker {
-            title,
-            options,
-            page,
-            ..
-        } => {
+        Modal::FolderPicker { title, options, page, .. }
+        | Modal::FolderMovePicker { title, options, page, .. } => {
             let start = (page * PICKER_PAGE).min(options.len());
             let end = (start + PICKER_PAGE).min(options.len());
             let mut buttons: Vec<DialogButton> = options[start..end]
