@@ -835,7 +835,7 @@ impl UiState {
                 self.home_folder = if self.nested_folders {
                     self.folder_back_stack.pop().unwrap_or_else(|| self.open_folder().and_then(|f| f.parent_id.clone()))
                 } else { None };
-                self.home_search = None;
+                if self.nested_folders { self.home_search = None; }
                 if self.home_folder.is_none() { self.restore_parked_home_search(); }
                 let vp = self.home_viewport(geo);
                 let main = self.home_rows(cards);

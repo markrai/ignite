@@ -288,7 +288,7 @@ Usage:
 Options:
   --nested-capture      Standalone interactive V2 qualification on disposable migrated roots.
                         Requires --confirm-write, --data-dir and --sync-dir; no hosted launch.
-                        Opens the active notebook; Home exits. Ordinary production launch is unchanged.
+                        Opens nested Home; ordinary production launch is unchanged.
   --nested-sync-maintenance migrate|sync|apply|author|author-offline
                              --data-dir PATH --sync-dir PATH
                         Developer-only maintenance; requires stopped ordinary runtime.

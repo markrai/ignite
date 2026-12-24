@@ -553,6 +553,23 @@ Unsupported commands (including notebook/folder UI, background and link
 changes) refuse. Other notebook/folder operations remain available through
 held author-offline maintenance. No production runtime fence is removed.
 
+### NF.3 Kindle nested Home qualification
+
+The isolated `--nested-capture` mode now starts in a hierarchy-aware Home.
+Folder tiles show direct children and membership, Back returns to the prior
+scope, and the folder title displays a breadcrumb. Global title search
+includes nested folders. Creation is offered only below the three-level
+limit; the move picker excludes cycles and subtree depth overflow. Folder
+deletion promotes immediate children and notebooks. Flat V1 Home stays
+unchanged.
+
+Folder and notebook mutations in this mode use the held offline V2 authoring
+API. Opening a notebook binds its exact native V2 capture store; returning
+Home finalizes capture. Creating a notebook in a folder uses two journaled
+operations (create, then file); a crash between them can leave the new
+notebook in Home. Background/link editing and production hold release remain
+gated. Device qualification is still required.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a

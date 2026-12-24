@@ -1165,6 +1165,30 @@ fn author_offline_with_hook(
     }
 }
 
+pub fn cache_local_background(
+    dir: &Path,
+    pixels: &[u8],
+    device: DeviceGeometry,
+) -> Result<BackgroundRef, String> {
+    let background = crate::sync_local::background_ref_for(
+        pixels,
+        device.width,
+        device.height,
+        device.line_length,
+    )?;
+    if let BackgroundRef::Blob { sha256, .. } = &background {
+        if pixels.len() > MAX_BLOB_BYTES {
+            return Err("background exceeds versioned byte limit".into());
+        }
+        let cached = super::store_blob(dir, pixels)?;
+        if &cached != sha256 {
+            return Err("cached background identity mismatch".into());
+        }
+        sync_directory(&dir.join(BLOB_DIR))?;
+    }
+    Ok(background)
+}
+
 pub fn author_offline(
     root: &Path,
     dir: &Path,

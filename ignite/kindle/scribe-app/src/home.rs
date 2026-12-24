@@ -1104,7 +1104,7 @@ pub fn render_home_view_with(
         );
         // Search tiles that matched by folder title show full membership, not hit count.
         let count = f.notebook_ids.len();
-        let children = folders.iter().filter(|child| child.parent_id.as_deref() == Some(&f.id)).count();
+        let children = folders.iter().filter(|child| child.parent_id.as_deref() == Some(f.id.as_str())).count();
         let (meta, meta_scale) = if children == 0 {
             folder_count_label(count, content.meta.w)
         } else {
