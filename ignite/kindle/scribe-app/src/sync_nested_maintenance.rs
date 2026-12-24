@@ -34,7 +34,10 @@ struct FolderRequest {
 }
 
 pub fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
-    if !args.iter().any(|arg| arg == FLAG || arg.starts_with("--nested-sync-maintenance=")) {
+    if !args
+        .iter()
+        .any(|arg| arg == FLAG || arg.starts_with("--nested-sync-maintenance="))
+    {
         return Ok(None);
     }
     if args.first().map(String::as_str) != Some(FLAG) {
@@ -92,7 +95,9 @@ pub fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
             "apply" => Action::Apply(device),
             "author" => {
                 let path = PathBuf::from(
-                    flags.remove("--operation-file").ok_or("missing --operation-file")?,
+                    flags
+                        .remove("--operation-file")
+                        .ok_or("missing --operation-file")?,
                 );
                 if !path.is_absolute() {
                     return Err("operation file path must be absolute".into());
@@ -120,8 +125,10 @@ impl Command {
             Action::Sync(device) => {
                 let cfg = read_config(&dir)?;
                 let report = versioned_checkpoint::synchronize_once(&root, &dir, device, &cfg)?;
-                println!("nested_sync_complete through={} uploaded={} pending={} gate={}",
-                    report.through, report.uploaded, report.pending, report.accept_nested_folders);
+                println!(
+                    "nested_sync_complete through={} uploaded={} pending={} gate={}",
+                    report.through, report.uploaded, report.pending, report.accept_nested_folders
+                );
             }
             Action::Apply(device) => {
                 let report = versioned_checkpoint::apply_checkpoint(&root, &dir, device, None)?;
@@ -151,7 +158,9 @@ impl Command {
                         println!("nested_sync_author_materialized");
                     }
                     versioned_checkpoint::FolderAuthorResult::JournaledNeedsRecovery(error) => {
-                        return Err(format!("nested_sync_author_journaled_needs_recovery: {error}"));
+                        return Err(format!(
+                            "nested_sync_author_journaled_needs_recovery: {error}"
+                        ));
                     }
                 }
             }
@@ -160,7 +169,7 @@ impl Command {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -171,23 +180,59 @@ mod tests {
     #[test]
     fn maintenance_is_explicit_and_strict() {
         assert!(parse(&["--confirm-write"]).unwrap().is_none());
-        let args = [FLAG, "migrate", "--data-dir", "/library", "--sync-dir", "/sync"];
-        assert!(matches!(parse(&args).unwrap().unwrap().action, Action::Migrate));
+        let args = [
+            FLAG,
+            "migrate",
+            "--data-dir",
+            "/library",
+            "--sync-dir",
+            "/sync",
+        ];
+        assert!(matches!(
+            parse(&args).unwrap().unwrap().action,
+            Action::Migrate
+        ));
         assert!(parse(&[FLAG, "migrate", "--data-dir", "/library"]).is_err());
-        assert!(parse(&[FLAG, "migrate", "--data-dir", "/library", "--sync-dir", "/sync", "--confirm-write", "yes"]).is_err());
+        let mut extra = args.to_vec();
+        extra.extend(["--confirm-write", "yes"]);
+        assert!(parse(&extra).is_err());
         assert!(parse(&["--confirm-write", FLAG, "migrate"]).is_err());
-        assert!(parse(&[FLAG, "migrate", "--data-dir", "/library", "--data-dir", "/other"]).is_err());
+        let mut duplicate = args.to_vec();
+        duplicate.extend(["--data-dir", "/other"]);
+        assert!(parse(&duplicate).is_err());
     }
 
     #[test]
     fn geometry_and_author_request_are_required() {
-        let args = [FLAG, "sync", "--data-dir", "/library", "--sync-dir", "/sync", "--width", "200", "--height", "160", "--stride", "208"];
-        assert!(matches!(parse(&args).unwrap().unwrap().action, Action::Sync(_)));
+        let args = [
+            FLAG,
+            "sync",
+            "--data-dir",
+            "/library",
+            "--sync-dir",
+            "/sync",
+            "--width",
+            "200",
+            "--height",
+            "160",
+            "--stride",
+            "208",
+        ];
+        assert!(matches!(
+            parse(&args).unwrap().unwrap().action,
+            Action::Sync(_)
+        ));
         let mut wrong = args;
         wrong[11] = "199";
         assert!(parse(&wrong).is_err());
         let mut author = args;
         author[1] = "author";
         assert!(parse(&author).is_err());
+        let mut request = author.to_vec();
+        request.extend(["--operation-file", "/request.json"]);
+        assert!(matches!(
+            parse(&request).unwrap().unwrap().action,
+            Action::Author(_, _)
+        ));
     }
 }

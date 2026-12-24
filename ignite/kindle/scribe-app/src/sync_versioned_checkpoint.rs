@@ -438,7 +438,10 @@ pub fn migrate_verified(
     }
     let head = super::nested_migration::VerifiedFlatHead {
         library_id: epoch.library_id,
-        server_base_url: epoch.server_base_url.clone().ok_or("missing bound endpoint")?,
+        server_base_url: epoch
+            .server_base_url
+            .clone()
+            .ok_or("missing bound endpoint")?,
         server_id: epoch.server_id,
         genesis_sha256: head.genesis_sha256.clone(),
         snapshot_sha256: head.snapshot_sha256.clone(),

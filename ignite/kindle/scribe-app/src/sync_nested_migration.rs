@@ -62,32 +62,32 @@ pub fn migration_present(root: &Path) -> Result<bool, String> {
 
 pub fn refuse_legacy_runtime(root: &Path, dir: Option<&Path>) -> Result<(), String> {
     if migration_present(root)? {
-        return Err("nested folder migration requires versioned maintenance; ordinary runtime is not enabled".into());
+        return Err(
+            "nested folder migration requires versioned maintenance; ordinary runtime is not enabled"
+                .into(),
+        );
     }
-    if let Some(dir) = dir {
-        if let Ok(epoch) = read_json::<SyncStateV1>(&dir.join(STATE_FILE)) {
-            if epoch.v == VERSIONED_EPOCH {
-                return Err("versioned sync epoch cannot open in the ordinary runtime".into());
-            }
-        }
-    }
-    let folder_path = root.join(FOLDERS_DIR).join(crate::folders::FOLDERS_FILE);
     #[derive(Deserialize)]
     struct Header {
         v: u32,
     }
-    if let Ok(bytes) = fs::read(folder_path) {
-        if serde_json::from_slice::<Header>(&bytes).is_ok_and(|header| header.v == 2) {
-            return Err("versioned folder metadata cannot open in the ordinary runtime".into());
-        }
+    fn version(path: &Path) -> Option<u32> {
+        let file = File::open(path).ok()?;
+        serde_json::from_reader::<_, Header>(std::io::BufReader::new(file))
+            .ok()
+            .map(|header| header.v)
+    }
+    if dir.is_some_and(|dir| version(&dir.join(STATE_FILE)).is_some_and(|v| v > 2)) {
+        return Err("versioned sync epoch cannot open in the ordinary runtime".into());
+    }
+    let folder_path = root.join(FOLDERS_DIR).join(crate::folders::FOLDERS_FILE);
+    if version(&folder_path).is_some_and(|v| v > 1) {
+        return Err("versioned folder metadata cannot open in the ordinary runtime".into());
     }
     Ok(())
 }
 
-pub(crate) fn resume_drained_migration(
-    root: &Path,
-    dir: &Path,
-) -> Result<SyncStateV1, String> {
+pub(crate) fn resume_drained_migration(root: &Path, dir: &Path) -> Result<SyncStateV1, String> {
     let intent: Intent = read_json(&marker(root))?;
     migrate_drained_epoch(root, dir, &intent.head)
 }
@@ -426,6 +426,21 @@ mod tests {
             sync_verified::clear_registry_for(&self.root);
             let _ = fs::remove_dir_all(self.root.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn legacy_startup_fences_each_independent_versioned_indicator() {
+        let f = Fixture::new();
+        assert!(refuse_legacy_runtime(&f.root, Some(&f.dir)).is_ok());
+        assert!(refuse_legacy_runtime(&f.root, None).is_ok());
+        f.migrate().unwrap();
+        assert!(refuse_legacy_runtime(&f.root, Some(&f.dir)).is_err());
+        assert!(refuse_legacy_runtime(&f.root, None).is_err());
+        fs::remove_file(marker(&f.root)).unwrap();
+        assert!(refuse_legacy_runtime(&f.root, None).is_err());
+        fs::remove_file(f.root.join(FOLDERS_DIR).join(crate::folders::FOLDERS_FILE)).unwrap();
+        assert!(refuse_legacy_runtime(&f.root, Some(&f.dir)).is_err());
+        assert!(refuse_legacy_runtime(&f.root, None).is_ok());
     }
 
     #[test]

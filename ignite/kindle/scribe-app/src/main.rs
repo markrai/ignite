@@ -19,6 +19,43 @@ use scribe_app::reader_engine::app::diagnostic::ReaderCheck;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match scribe_app::sync_nested_maintenance::parse_command(&args) {
+        Ok(Some(command)) => {
+            #[cfg(unix)]
+            {
+                use scribe_app::singleton::{
+                    process_exit_code, run_with_singleton, DEFAULT_LOCK_PATH,
+                };
+                return match run_with_singleton(std::path::Path::new(DEFAULT_LOCK_PATH), || {
+                    match command.run() {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    }
+                }) {
+                    Ok(run) => ExitCode::from(process_exit_code(run)),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = command;
+                eprintln!("nested sync maintenance requires a Unix build");
+                return ExitCode::FAILURE;
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     #[cfg(all(unix, feature = "reader"))]
     let reader_check = match ReaderCheck::parse(&args) {
         Ok(check) => check,
@@ -131,41 +168,6 @@ fn main() -> ExitCode {
         Ok(scribe_app::seal_authorized_install::SealCommand::NotRequested) => {}
         Err(error) => {
             eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    }
-
-    match scribe_app::sync_nested_maintenance::parse_command(&args) {
-        Ok(Some(command)) => {
-            #[cfg(unix)]
-            {
-                use scribe_app::singleton::{process_exit_code, run_with_singleton, DEFAULT_LOCK_PATH};
-                return match run_with_singleton(std::path::Path::new(DEFAULT_LOCK_PATH), || {
-                    match command.run() {
-                        Ok(()) => 0,
-                        Err(e) => {
-                            eprintln!("{e}");
-                            1
-                        }
-                    }
-                }) {
-                    Ok(run) => ExitCode::from(process_exit_code(run)),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        ExitCode::FAILURE
-                    }
-                };
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = command;
-                eprintln!("nested sync maintenance requires a Unix build");
-                return ExitCode::FAILURE;
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     }
