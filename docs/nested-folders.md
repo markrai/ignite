@@ -515,6 +515,24 @@ installed by the interactive runtime. Structural changes, erase/undo,
 background and other edits must remain fenced until their runtime capture
 paths are integrated.
 
+### NF.2b.2c.2b.3b.3b.2c.2b held native stroke edits
+
+Page capture also implements native atomic replacement and deletion. Native
+replacement preflight determines the exact before/after lineage membership.
+A complete single-lineage removal uses DeleteStrokeLineage; other changes
+require the verified replacement capability and a shared reducer result
+identical to native geometry and order. This includes compatible fragment
+replacement and same-ID movement. If canonical order cannot represent a
+native edit, the edit refuses before either journal is changed.
+
+Recovery verifies the original journal-prefix projection, confines the suffix
+to the captured page's stroke operations, and accepts only the final or
+immediately preceding canonical state before publishing recovery intent.
+Once that exact intent is durable, interrupted materialization may resume.
+Ordinary stroke append still avoids full replay; replacement preflight
+currently replays the verified projection, so erase/move latency remains
+unqualified. Interactive dispatch and hold release are not included.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -545,7 +563,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.3b.2b: runtime admission and explicit held maintenance (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2c.1: offline ordinary-operation authoring (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2c.2a: page-scoped stroke capture (this checkpoint).
-- NF.2b.2c.2b.3b.3b.2c.2b: interactive dispatch, remaining mutations and safe hold release.
+- NF.2b.2c.2b.3b.3b.2c.2b: held native stroke edits (this checkpoint).
+- NF.2b.2c.2b.3b.3b.2c.2c: interactive dispatch, remaining mutations and safe hold release.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
