@@ -13,10 +13,10 @@ use sync_engine::{
     PendingProjection, ProjectionState, VerifiedCheckpoint,
 };
 use sync_protocol::{
-    sha256_hex, BackgroundRef, LibraryId, NotebookId, OperationId, PageId, ReplicaId,
-    ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1, SyncEnvelopeV2,
-    SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
-    REPLICA_STATE_FILE,
+    sha256_hex, BackgroundRef, LibraryId, LineageReplacement, NotebookId, OperationId, PageId,
+    ReplicaId, ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1,
+    SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1, SyncSnapshotV2,
+    SyncStroke, REPLICA_STATE_FILE,
 };
 
 use super::versioned_journal::{VersionedJournal, VersionedOp};
@@ -28,8 +28,8 @@ use super::{
 
 use crate::pressure_curve::{STYLE_LEGACY_FIXED_V1, STYLE_PRESSURE_WIDTH_V1};
 use crate::store::{
-    load_existing_page, stroke_record_line, FsPageStore, PageStore, PersistTiming,
-    PersistedReplacementV2,
+    load_existing_page, prepare_replace_strokes, stroke_record_line, FsPageStore, PageStore,
+    PersistTiming, PersistedReplacementV2, VisibleModel,
 };
 use crate::sync_materialize::{
     no_hook, profile_for, DeviceGeometry, Hook, LocalMaterializer, MaterializeReport,
@@ -1270,41 +1270,54 @@ fn recover_capture(
     if record.through != base.through {
         return Err("page capture cursor changed".into());
     }
-    let mut suffix = Vec::new();
+    let confirmed = confirmed_from_checkpoint(journal, &record)?;
+    let mut baseline = projection_snapshot(
+        journal
+            .project_before(&confirmed, record.through, start)?
+            .state,
+    )?;
+    if snapshot_hash(&baseline)? != base.target_sha256 {
+        return Err("page capture projection does not match original baseline".into());
+    }
+    let original = capture_page(&mut baseline, &intent)?.strokes.clone();
+    if original.len() != intent.stroke_count {
+        return Err("page capture baseline stroke count changed".into());
+    }
+    let mut last = None;
     for op in journal
         .pending()
         .iter()
         .filter(|op| op.envelope.client_seq >= start)
     {
-        let SyncOperationV2::Legacy {
-            operation:
-                SyncOperationV1::AddStroke {
-                    notebook_id,
-                    page_id,
-                    stroke,
-                },
-        } = &op.envelope.operation
-        else {
-            return Err("unexpected operation during page capture".into());
-        };
-        if *notebook_id != intent.notebook_id || *page_id != intent.page_id {
-            return Err("page capture operation targets another page".into());
+        match &op.envelope.operation {
+            SyncOperationV2::Legacy {
+                operation:
+                    SyncOperationV1::AddStroke {
+                        notebook_id,
+                        page_id,
+                        ..
+                    }
+                    | SyncOperationV1::DeleteStrokeLineage {
+                        notebook_id,
+                        page_id,
+                        ..
+                    }
+                    | SyncOperationV1::ReplaceStrokeLineages {
+                        notebook_id,
+                        page_id,
+                        ..
+                    },
+            } if *notebook_id == intent.notebook_id && *page_id == intent.page_id => {}
+            _ => return Err("unexpected operation during page capture".into()),
         }
-        suffix.push(stroke);
+        last = Some(op.envelope.client_seq);
     }
-    let mut target = projected_target(journal, &record)?;
+    let mut target = projection_snapshot(journal.project(&confirmed, record.through)?.state)?;
     let target_hash = snapshot_hash(&target)?;
-    let page = capture_page(&mut target, &intent)?;
-    if page.strokes.len().checked_sub(intent.stroke_count) != Some(suffix.len())
-        || !page.strokes[intent.stroke_count..]
-            .iter()
-            .eq(suffix.iter().copied())
-    {
-        return Err("page capture target does not match journal suffix".into());
-    }
-    page.strokes.truncate(intent.stroke_count);
+    let final_strokes = capture_page(&mut target, &intent)?.strokes.clone();
+    capture_page(&mut target, &intent)?.strokes = original.clone();
     if snapshot_hash(&target)? != base.target_sha256 {
-        return Err("page capture projection does not match original baseline".into());
+        return Err("page capture target changed outside captured strokes".into());
     }
     let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
     if identity.notebook_id(&intent.notebook_local) != Some(intent.notebook_id)
@@ -1313,23 +1326,21 @@ fn recover_capture(
         return Err("page capture identity binding changed".into());
     }
     let mut actual = crate::sync_local::build_snapshot_v2_read_only(root, &identity)?;
-    let page = capture_page(&mut actual, &intent)?;
-    let count = page
-        .strokes
-        .len()
-        .checked_sub(intent.stroke_count)
-        .ok_or("page capture local stroke prefix is missing")?;
-    if count > suffix.len()
-        || !page.strokes[intent.stroke_count..]
-            .iter()
-            .eq(suffix[..count].iter().copied())
-    {
-        return Err("page capture local strokes are not an exact journal prefix".into());
-    }
-    page.strokes.truncate(intent.stroke_count);
+    let actual_strokes =
+        std::mem::replace(&mut capture_page(&mut actual, &intent)?.strokes, original);
     if snapshot_hash(&actual)? != base.target_sha256 {
         return Err("page capture contains unrelated local changes".into());
     }
+    let matches_last = if let Some(last) = last {
+        let mut previous = projection_snapshot(
+            journal
+                .project_before(&confirmed, record.through, last)?
+                .state,
+        )?;
+        capture_page(&mut previous, &intent)?.strokes == actual_strokes
+    } else {
+        false
+    };
     let mut next = base.clone();
     next.target_sha256 = target_hash;
     next.journal_sha256 = journal_hash(dir)?;
@@ -1340,6 +1351,12 @@ fn recover_capture(
     completed.finished = true;
     if prior != *base && prior != next && prior != completed {
         return Err("page capture apply marker changed".into());
+    }
+    if prior == *base && actual_strokes != final_strokes && !matches_last {
+        return Err("page capture local strokes do not match the final or preceding state".into());
+    }
+    if prior == completed && actual_strokes != final_strokes {
+        return Err("completed page capture no longer matches its target".into());
     }
     let nb_dir = root.join("notebooks").join(&intent.notebook_local);
     crate::sync_verified::permit_sync_mutations(|| {
@@ -1362,6 +1379,8 @@ pub struct VersionedPageCapture {
     page_id: PageId,
     used: BTreeSet<StrokeId>,
     pressure_supported: bool,
+    replace_supported: bool,
+    model: VisibleModel,
     faulted: bool,
 }
 
@@ -1424,9 +1443,14 @@ impl VersionedPageCapture {
             return Err("page capture baseline is incomplete or exhausted".into());
         }
         let nb_dir = root.join("notebooks").join(notebook_local);
-        let (store, _) = crate::sync_verified::permit_sync_mutations(|| {
+        let (store, loaded) = crate::sync_verified::permit_sync_mutations(|| {
             load_existing_page(&nb_dir, page_local)
         })?;
+        let model = VisibleModel {
+            strokes: loaded.strokes,
+            root_of: loaded.root_of,
+            known_ids: store.ids_ever_used().clone(),
+        };
         for local in store.ids_ever_used() {
             used.insert(crate::sync_local::kindle_global_stroke_id(page_id, local)?);
         }
@@ -1454,6 +1478,8 @@ impl VersionedPageCapture {
             page_id,
             used,
             pressure_supported,
+            replace_supported: cached.accept_replace_stroke_lineages,
+            model,
             faulted: false,
         })
     }
@@ -1533,6 +1559,172 @@ impl VersionedPageCapture {
         hook("after_capture_local")?;
         timing.fsync_us = timing.fsync_us.saturating_add(journal_us);
         self.used.insert(id);
+        let local = stroke.id.as_str().to_owned();
+        self.model.known_ids.insert(local.clone());
+        self.model.root_of.insert(local.clone(), local);
+        let mut native = stroke.clone();
+        if native.brush.as_deref() == Some(STYLE_LEGACY_FIXED_V1) {
+            native.brush = None;
+        }
+        self.model.strokes.push(native);
+        self.faulted = false;
+        Ok(timing)
+    }
+
+    fn canonical_strokes(&self, model: &VisibleModel) -> Result<Vec<SyncStroke>, String> {
+        model
+            .strokes
+            .iter()
+            .map(|stroke| {
+                let local = stroke.id.as_str();
+                let root = model
+                    .root_of
+                    .get(local)
+                    .map(String::as_str)
+                    .unwrap_or(local);
+                let style = match stroke.brush.as_deref() {
+                    None | Some(STYLE_LEGACY_FIXED_V1) => StrokeStyle::LegacyFixedV1,
+                    Some(STYLE_PRESSURE_WIDTH_V1) if self.pressure_supported => {
+                        StrokeStyle::PressureWidthV1
+                    }
+                    _ => return Err("unsupported capture stroke style".into()),
+                };
+                Ok(SyncStroke {
+                    stroke_id: crate::sync_local::kindle_global_stroke_id(self.page_id, local)?,
+                    root_id: crate::sync_local::kindle_global_stroke_id(self.page_id, root)?,
+                    style,
+                    points: stroke
+                        .points
+                        .iter()
+                        .map(|p| SyncPoint::new(p.x, p.y, p.pressure))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
+    fn replace_with_hook(
+        &mut self,
+        replacements: &[PersistedReplacementV2],
+        hook: Hook<'_>,
+    ) -> Result<PersistTiming, String> {
+        if self.faulted {
+            return Err("page capture must be reopened for recovery".into());
+        }
+        let prepared = prepare_replace_strokes(&self.model, replacements)?;
+        let candidate = VisibleModel {
+            strokes: prepared.strokes,
+            root_of: prepared.root_of,
+            known_ids: prepared.known_ids,
+        };
+        let before = self.canonical_strokes(&self.model)?;
+        let after = self.canonical_strokes(&candidate)?;
+        if before == after {
+            return Err("stroke replacement does not change canonical state".into());
+        }
+        let mut roots = BTreeSet::new();
+        for replacement in replacements {
+            let root = self
+                .model
+                .root_of
+                .get(&replacement.target_stroke_id)
+                .map(String::as_str)
+                .unwrap_or(&replacement.target_stroke_id);
+            roots.insert(crate::sync_local::kindle_global_stroke_id(
+                self.page_id,
+                root,
+            )?);
+        }
+        let changes: Vec<_> = roots
+            .into_iter()
+            .filter_map(|root_id| {
+                let expected: Vec<_> = before
+                    .iter()
+                    .filter(|s| s.root_id == root_id)
+                    .cloned()
+                    .collect();
+                let next: Vec<_> = after
+                    .iter()
+                    .filter(|s| s.root_id == root_id)
+                    .cloned()
+                    .collect();
+                (expected != next).then_some(LineageReplacement {
+                    root_id,
+                    expected,
+                    after: next,
+                })
+            })
+            .collect();
+        let operation = if changes.len() == 1 && changes[0].after.is_empty() {
+            SyncOperationV1::DeleteStrokeLineage {
+                notebook_id: self.notebook_id,
+                page_id: self.page_id,
+                root_id: changes[0].root_id,
+            }
+        } else {
+            if !self.replace_supported {
+                return Err("verified head does not accept stroke lineage replacement".into());
+            }
+            SyncOperationV1::ReplaceStrokeLineages {
+                notebook_id: self.notebook_id,
+                page_id: self.page_id,
+                replacements: changes,
+            }
+        };
+        let raw = fs::read(self.dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
+        let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let confirmed = confirmed_from_checkpoint(&self.journal, &record)?;
+        let ProjectionState::V2(projected) =
+            self.journal.project(&confirmed, record.through)?.state
+        else {
+            return Err("page capture requires V2 projection".into());
+        };
+        let epoch = self.journal.epoch();
+        let envelope = SyncEnvelopeV2 {
+            v: 2,
+            operation_id: OperationId::from_uuid(uuid::Uuid::now_v7())
+                .map_err(|e| e.to_string())?,
+            library_id: epoch.library_id,
+            replica_id: epoch.replica_id,
+            client_seq: self
+                .journal
+                .next_client_seq()
+                .ok_or("capture sequence exhausted")?,
+            operation: SyncOperationV2::Legacy { operation },
+        };
+        let bytes = envelope.to_canonical_bytes().map_err(|e| e.to_string())?;
+        if bytes.len() + 16 > MAX_BATCH_BYTES {
+            return Err("captured replacement exceeds upload byte limit".into());
+        }
+        let page_strokes = |snapshot: SyncSnapshotV2| -> Result<Vec<SyncStroke>, String> {
+            snapshot
+                .notebooks
+                .into_iter()
+                .find(|n| n.notebook_id == self.notebook_id)
+                .and_then(|n| n.pages.into_iter().find(|p| p.page_id == self.page_id))
+                .map(|p| p.strokes)
+                .ok_or_else(|| "capture page missing from projection".into())
+        };
+        if page_strokes(projected.snapshot().map_err(|e| e.to_string())?)? != before {
+            return Err("native stroke model differs from canonical projection".into());
+        }
+        let (next, _) = projected.apply(&envelope).map_err(|e| e.to_string())?;
+        if page_strokes(next.snapshot().map_err(|e| e.to_string())?)? != after {
+            return Err("native replacement differs from canonical lineage ordering".into());
+        }
+        self.faulted = true;
+        let start = std::time::Instant::now();
+        self.journal.append_operation(&bytes, false)?;
+        let journal_us = start.elapsed().as_micros() as u64;
+        hook("after_capture_journal")?;
+        let mut timing = crate::sync_verified::permit_sync_mutations(|| {
+            self.store.append_replace_strokes(replacements)
+        })?;
+        hook("after_capture_local")?;
+        timing.fsync_us = timing.fsync_us.saturating_add(journal_us);
+        self.used
+            .extend(after.iter().map(|stroke| stroke.stroke_id));
+        self.model = candidate;
         self.faulted = false;
         Ok(timing)
     }
@@ -1564,16 +1756,22 @@ impl PageStore for VersionedPageCapture {
 
     fn append_delete_stroke(
         &mut self,
-        _: &notebook_core::StrokeId,
+        stroke: &notebook_core::StrokeId,
     ) -> Result<PersistTiming, String> {
-        Err("versioned page capture does not yet support undo".into())
+        self.replace_with_hook(
+            &[PersistedReplacementV2 {
+                target_stroke_id: stroke.as_str().to_owned(),
+                fragments: Vec::new(),
+            }],
+            &no_hook,
+        )
     }
 
     fn append_replace_strokes(
         &mut self,
-        _: &[PersistedReplacementV2],
+        replacements: &[PersistedReplacementV2],
     ) -> Result<PersistTiming, String> {
-        Err("versioned page capture does not yet support stroke replacement".into())
+        self.replace_with_hook(replacements, &no_hook)
     }
 
     fn is_writable(&self) -> bool {
@@ -2357,7 +2555,9 @@ mod tests {
         capture.append_stroke(author.op_id(2), &first).unwrap();
         PageStore::append_committed_stroke(&mut capture, &second).unwrap();
         assert!(capture.append_stroke(author.op_id(4), &first).is_err());
-        assert!(capture.append_delete_stroke(&first.id).is_err());
+        assert!(capture
+            .append_delete_stroke(&notebook_core::new_stroke_id())
+            .is_err());
         assert!(capture.append_replace_strokes(&[]).is_err());
         assert!(capture.is_writable());
         assert!(VersionedJournal::open(&f.dir).is_err());
@@ -2438,5 +2638,164 @@ mod tests {
         assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_err());
         assert_eq!(fs::read(f.dir.join(CAPTURE_FILE)).unwrap(), before);
         assert_eq!(f.actual(), actual);
+    }
+
+    fn enable_replacements(f: &ApplyFixture) {
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let mut verified = verified_with_local(f, None, true);
+        verified.accept_replace_stroke_lineages = true;
+        publish(&f.dir, &mut journal, verified).unwrap();
+    }
+
+    fn replacement_fragment(
+        stroke: &Stroke,
+        id: String,
+        dx: f32,
+    ) -> crate::store::PersistedFragmentV2 {
+        crate::store::PersistedFragmentV2 {
+            id,
+            style: stroke.brush.clone(),
+            points: stroke
+                .points
+                .iter()
+                .map(|point| crate::store::PersistedPointV1 {
+                    x: point.x + dx,
+                    y: point.y,
+                    pressure: point.pressure,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn native_undo_and_replacement_obey_gate_and_preserve_exact_order() {
+        let f = ApplyFixture::new();
+        let original = f.stage();
+        let mut capture =
+            VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                .unwrap();
+        let stroke = captured_stroke(1000.0);
+        capture.append_committed_stroke(&stroke).unwrap();
+        let fragment = replacement_fragment(
+            &stroke,
+            notebook_core::new_stroke_id().as_str().to_owned(),
+            100.0,
+        );
+        let edit = PersistedReplacementV2 {
+            target_stroke_id: stroke.id.as_str().to_owned(),
+            fragments: vec![fragment.clone()],
+        };
+        let before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        assert!(capture.append_replace_strokes(&[edit.clone()]).is_err());
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), before);
+        capture.append_delete_stroke(&stroke.id).unwrap();
+        capture.finish().unwrap();
+        assert_eq!(f.actual(), original);
+        enable_replacements(&f);
+        let mut capture =
+            VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                .unwrap();
+        let stroke = captured_stroke(2000.0);
+        capture.append_committed_stroke(&stroke).unwrap();
+        let fragment = replacement_fragment(&stroke, fragment.id, 100.0);
+        capture
+            .append_replace_strokes(&[PersistedReplacementV2 {
+                target_stroke_id: stroke.id.as_str().to_owned(),
+                fragments: vec![fragment.clone()],
+            }])
+            .unwrap();
+        let actual = f.actual();
+        let page = &actual.notebooks[0].pages[0];
+        let gid = crate::sync_local::kindle_global_stroke_id(page.page_id, &fragment.id).unwrap();
+        let root =
+            crate::sync_local::kindle_global_stroke_id(page.page_id, stroke.id.as_str()).unwrap();
+        assert_eq!(page.strokes.last().unwrap().stroke_id, gid);
+        assert_eq!(page.strokes.last().unwrap().root_id, root);
+        let moved = PersistedReplacementV2 {
+            target_stroke_id: fragment.id.clone(),
+            fragments: vec![crate::store::PersistedFragmentV2 {
+                points: fragment
+                    .points
+                    .iter()
+                    .map(|point| crate::store::PersistedPointV1 {
+                        x: point.x + 200.0,
+                        y: point.y,
+                        pressure: point.pressure,
+                    })
+                    .collect(),
+                ..fragment
+            }],
+        };
+        capture.append_replace_strokes(&[moved]).unwrap();
+        let actual = f.actual();
+        assert_eq!(
+            actual.notebooks[0].pages[0]
+                .strokes
+                .last()
+                .unwrap()
+                .stroke_id,
+            gid
+        );
+        capture.finish().unwrap();
+        assert_eq!(f.actual(), actual);
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert!(matches!(
+            &journal.pending()[2].envelope.operation,
+            SyncOperationV2::Legacy {
+                operation: SyncOperationV1::DeleteStrokeLineage { .. },
+            }
+        ));
+        assert!(matches!(
+            &journal.pending()[4].envelope.operation,
+            SyncOperationV2::Legacy {
+                operation: SyncOperationV1::ReplaceStrokeLineages { .. },
+            }
+        ));
+    }
+
+    #[test]
+    fn native_replacement_recovers_after_either_durable_boundary() {
+        for point in ["after_capture_journal", "after_capture_local"] {
+            let f = ApplyFixture::new();
+            let original = f.stage();
+            enable_replacements(&f);
+            let mut capture =
+                VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                    .unwrap();
+            let stroke = captured_stroke(1000.0);
+            capture.append_committed_stroke(&stroke).unwrap();
+            let fragment = replacement_fragment(
+                &stroke,
+                notebook_core::new_stroke_id().as_str().to_owned(),
+                100.0,
+            );
+            let edit = PersistedReplacementV2 {
+                target_stroke_id: stroke.id.as_str().to_owned(),
+                fragments: vec![fragment.clone()],
+            };
+            let fail = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(capture.replace_with_hook(&[edit], &fail).is_err());
+            assert!(capture.finish().is_err());
+            let journal = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+            apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+            assert!(read_capture(&f.dir).unwrap().is_none());
+            assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal);
+            let actual = f.actual();
+            let page = &actual.notebooks[0].pages[0];
+            assert_eq!(
+                page.strokes.len(),
+                original.notebooks[0].pages[0].strokes.len() + 1
+            );
+            let gid =
+                crate::sync_local::kindle_global_stroke_id(page.page_id, &fragment.id).unwrap();
+            assert_eq!(page.strokes.last().unwrap().stroke_id, gid);
+            assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+        }
     }
 }

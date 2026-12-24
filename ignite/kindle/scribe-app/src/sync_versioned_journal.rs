@@ -369,6 +369,43 @@ impl VersionedJournal {
         self.state.projection(confirmed, through)
     }
 
+    pub(crate) fn project_before(
+        &self,
+        confirmed: &ProjectionState,
+        through: u64,
+        before: u64,
+    ) -> Result<PendingProjection, String> {
+        if self.poisoned
+            || self.state.prep.is_some()
+            || through < self.state.epoch.server_cursor
+            || confirmed.library_id() != self.state.epoch.library_id
+            || before <= self.state.acked
+        {
+            return Err("invalid versioned capture prefix".into());
+        }
+        let rows: Vec<_> = self
+            .state
+            .accepted
+            .iter()
+            .map(|a| PendingEnvelope {
+                bytes: &a.op.bytes,
+                accepted_server_seq: Some(a.server_seq),
+            })
+            .chain(
+                self.state
+                    .pending
+                    .iter()
+                    .take_while(|op| op.envelope.client_seq < before)
+                    .map(|op| PendingEnvelope {
+                        bytes: &op.bytes,
+                        accepted_server_seq: None,
+                    }),
+            )
+            .collect();
+        project_pending(confirmed, through, self.state.epoch.replica_id, &rows)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn prepare_operation(
         &self,
         confirmed: &ProjectionState,
