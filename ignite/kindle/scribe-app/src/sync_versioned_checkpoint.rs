@@ -3079,4 +3079,58 @@ mod tests {
         let journal = open_migrated(&f.root, &f.dir).unwrap();
         assert_eq!(journal.pending().len(), 6);
     }
+
+    #[test]
+    fn nested_home_projection_tracks_journaled_move_and_promotion() {
+        let f = ApplyFixture::new();
+        let snapshot = f.stage();
+        apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+        let parent = snapshot.folders[0].folder_id;
+        let child = snapshot.folders[1].folder_id;
+        let identity = crate::sync_local::read_identity(&f.root).unwrap().unwrap();
+        let read = || crate::folders::FolderStore::open_versioned(&f.root, identity.library_id).unwrap();
+        let live = vec!["notebook-1".to_owned()];
+        let mut store = read();
+        let view = store.view(&live);
+        assert_eq!(view[1].parent_id.as_deref(), Some(view[0].id.as_str()));
+        assert!(store.create("No direct writes", &live).is_err());
+        let author = Author::new(f.epoch.replica_id);
+        assert_eq!(
+            author_offline(
+                &f.root,
+                &f.dir,
+                f.device(),
+                author.op_id(2),
+                SyncOperationV2::MoveFolder { folder_id: child, parent_folder_id: None },
+            ).unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        let view = read().view(&live);
+        assert!(view.iter().all(|folder| folder.parent_id.is_none()));
+        assert_eq!(
+            author_offline(
+                &f.root,
+                &f.dir,
+                f.device(),
+                author.op_id(3),
+                SyncOperationV2::MoveFolder { folder_id: child, parent_folder_id: Some(parent) },
+            ).unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        assert_eq!(
+            author_offline(
+                &f.root,
+                &f.dir,
+                f.device(),
+                author.op_id(4),
+                SyncOperationV2::Legacy { operation: SyncOperationV1::DeleteFolder { folder_id: parent } },
+            ).unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        let view = read().view(&live);
+        assert_eq!(view.len(), 1);
+        assert!(view[0].parent_id.is_none());
+        assert!(view[0].notebook_ids.is_empty());
+        assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+    }
 }

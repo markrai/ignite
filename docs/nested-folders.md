@@ -540,8 +540,8 @@ library and sync roots, an explicit write confirmation and a migration hold.
 It refuses installed storage roots, hosted launch, pairing and developer
 trigger combinations. It recovers held state before opening the read-only
 repository, never installs the V1 outbound worker, and binds the native
-versioned PageStore directly to the existing pen controller. Home exits
-instead of presenting a misleading flat folder view.
+versioned PageStore directly to the existing pen controller. At that checkpoint Home exited
+instead of presenting a misleading flat folder view; NF.3 replaces this.
 
 Completed strokes, undo, replacement and movement use the versioned store.
 Existing-page navigation closes the prior capture before opening another.

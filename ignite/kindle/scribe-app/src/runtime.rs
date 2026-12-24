@@ -4176,6 +4176,9 @@ fn nested_folder_command(
     ctrl: &mut KindleCtrl,
 ) -> Result<(), String> {
     use sync_protocol::{FolderId, SyncOperationV1 as V1, SyncOperationV2 as V2};
+    if x.ui.view != AppView::Home || ctrl.store().is_bound() {
+        return Err("nested folder commands require Home with capture closed".into());
+    }
     let identity = crate::sync_local::read_identity(x.library.root())?.ok_or("missing library identity")?;
     let library = identity.library_id;
     let folder = |id: &str| x.folders.sync_id(id, library).ok_or_else(|| format!("unknown folder {id}"));
@@ -4228,6 +4231,9 @@ fn nested_create_notebook(
     target: Option<String>,
 ) -> Result<(), String> {
     use sync_protocol::{NotebookId, PageId, PageSpec, SyncOperationV1 as V1, SyncOperationV2 as V2};
+    if x.ui.view != AppView::Home || ctrl.store().is_bound() {
+        return Err("nested notebook creation requires Home with capture closed".into());
+    }
     let (root, dir, device) = nested_context(x)?;
     let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
     let folder = target.as_deref().map(|id| x.folders.sync_id(id, identity.library_id).ok_or("unknown target folder")).transpose()?;

@@ -388,7 +388,11 @@ impl UiState {
     /// Drop a vanished open folder and fit the Home viewport to the current rows.
     pub fn settle_home(&mut self, geo: &FbGeometry, cards: &[HomeCard]) {
         if self.home_folder.is_some() && self.open_folder().is_none() {
-            self.home_folder = self.folder_back_stack.pop().flatten().filter(|id| self.folders.iter().any(|f| &f.id == id));
+            self.home_folder = self
+                .folder_back_stack
+                .pop()
+                .flatten()
+                .filter(|id| self.folders.iter().any(|f| &f.id == id));
             self.home.reveal = true;
             self.restore_parked_home_search();
         }
@@ -833,10 +837,17 @@ impl UiState {
                 // Back to the main list, showing the folder just left. Prefer the parked
                 // global query over any live in-folder filter so results match drill-in.
                 self.home_folder = if self.nested_folders {
-                    self.folder_back_stack.pop().unwrap_or_else(|| self.open_folder().and_then(|f| f.parent_id.clone()))
-                } else { None };
-                if self.nested_folders { self.home_search = None; }
-                if self.home_folder.is_none() { self.restore_parked_home_search(); }
+                    let parent = self.open_folder().and_then(|f| f.parent_id.clone());
+                    self.folder_back_stack.pop().unwrap_or(parent)
+                } else {
+                    None
+                };
+                if self.nested_folders {
+                    self.home_search = None;
+                }
+                if self.home_folder.is_none() {
+                    self.restore_parked_home_search();
+                }
                 let vp = self.home_viewport(geo);
                 let main = self.home_rows(cards);
                 if let Some(fi) = open
@@ -859,9 +870,13 @@ impl UiState {
                 }
                 // Park global search so the folder opens with full membership; Back restores it.
                 // An in-folder search can still set `home_search` while the folder is open.
-                if self.nested_folders { self.folder_back_stack.push(open.clone()); }
+                if self.nested_folders {
+                    self.folder_back_stack.push(open.clone());
+                }
                 if let Some(q) = self.home_search.take() {
-                    if open.is_none() { self.home_search_parked = Some(q); }
+                    if open.is_none() || !self.nested_folders {
+                        self.home_search_parked = Some(q);
+                    }
                 }
                 self.home_folder = Some(self.folders[fi].id.clone());
                 self.home.page = 0;

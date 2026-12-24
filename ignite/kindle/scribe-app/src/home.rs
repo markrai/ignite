@@ -181,16 +181,24 @@ pub fn home_rows(
     let folder_rows = matching_folders
         .chunks(FOLDERS_PER_ROW)
         .map(|c| HomeRow::Folders(c.to_vec()));
-    let notebook_rows = cards.iter().enumerate().filter(|(_, c)| {
-        if let Some(q) = query {
-            notebook_title_matches(&c.title, q)
-                && open_folder.is_none_or(|f| f.notebook_ids.contains(&c.notebook_id))
-        } else if let Some(f) = open_folder {
-            f.notebook_ids.contains(&c.notebook_id)
-        } else {
-            !folders.iter().any(|f| f.notebook_ids.contains(&c.notebook_id))
-        }
-    }).map(|(i, _)| HomeRow::Notebook(i));
+    let foldered: std::collections::HashSet<&str> = folders
+        .iter()
+        .flat_map(|f| f.notebook_ids.iter().map(String::as_str))
+        .collect();
+    let notebook_rows = cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if let Some(q) = query {
+                notebook_title_matches(&c.title, q)
+                    && open_folder.is_none_or(|f| f.notebook_ids.contains(&c.notebook_id))
+            } else if let Some(f) = open_folder {
+                f.notebook_ids.contains(&c.notebook_id)
+            } else {
+                !foldered.contains(c.notebook_id.as_str())
+            }
+        })
+        .map(|(i, _)| HomeRow::Notebook(i));
     if query.is_some() && scope.is_none() {
         notebook_rows.chain(folder_rows).collect()
     } else {
@@ -231,8 +239,11 @@ pub fn row_of_card(
     card: usize,
 ) -> Option<usize> {
     let id = &cards.get(card)?.notebook_id;
-    let path = folders.iter().find(|f| f.notebook_ids.contains(id))
-        .map(|f| folder_path(folders, &f.id)).unwrap_or_default();
+    let path = folders
+        .iter()
+        .find(|f| f.notebook_ids.contains(id))
+        .map(|f| folder_path(folders, &f.id))
+        .unwrap_or_default();
     rows.iter().position(|r| match r {
         HomeRow::Notebook(i) => *i == card,
         HomeRow::Folders(v) => v.iter().any(|i| path.iter().any(|f| f.id == folders[*i].id)),
@@ -1026,7 +1037,11 @@ pub fn render_home_view_with(
         } else {
             path
         };
-        let name = fit_text(&title, 8, layout.search.w.saturating_sub(40));
+        let name = if f.parent_id.is_some() {
+            fit_text_tail(&title, 8, layout.search.w.saturating_sub(40))
+        } else {
+            fit_text(&title, 8, layout.search.w.saturating_sub(40))
+        };
         c.text(
             layout.search.x + 20,
             layout.search.y + (BAR_H - GLYPH_H * 8) / 2,
@@ -1104,7 +1119,10 @@ pub fn render_home_view_with(
         );
         // Search tiles that matched by folder title show full membership, not hit count.
         let count = f.notebook_ids.len();
-        let children = folders.iter().filter(|child| child.parent_id.as_deref() == Some(f.id.as_str())).count();
+        let children = folders
+            .iter()
+            .filter(|child| child.parent_id.as_deref() == Some(f.id.as_str()))
+            .count();
         let (meta, meta_scale) = if children == 0 {
             folder_count_label(count, content.meta.w)
         } else {
