@@ -14,8 +14,8 @@ use sync_engine::{
 };
 use sync_protocol::{
     sha256_hex, BackgroundRef, LibraryId, LineageReplacement, NotebookId, OperationId, PageId,
-    ReplicaId,
-    ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1, SyncEnvelopeV2,
+    ReplicaId, ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1,
+    SyncEnvelopeV2,
     SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
     REPLICA_STATE_FILE,
 };
@@ -1273,7 +1273,9 @@ fn recover_capture(
     }
     let confirmed = confirmed_from_checkpoint(journal, &record)?;
     let mut baseline = projection_snapshot(
-        journal.project_before(&confirmed, record.through, start)?.state,
+        journal
+            .project_before(&confirmed, record.through, start)?
+            .state,
     )?;
     if snapshot_hash(&baseline)? != base.target_sha256 {
         return Err("page capture projection does not match original baseline".into());
@@ -1291,9 +1293,21 @@ fn recover_capture(
         match &op.envelope.operation {
             SyncOperationV2::Legacy {
                 operation:
-                    SyncOperationV1::AddStroke { notebook_id, page_id, .. }
-                    | SyncOperationV1::DeleteStrokeLineage { notebook_id, page_id, .. }
-                    | SyncOperationV1::ReplaceStrokeLineages { notebook_id, page_id, .. },
+                    SyncOperationV1::AddStroke {
+                        notebook_id,
+                        page_id,
+                        ..
+                    }
+                    | SyncOperationV1::DeleteStrokeLineage {
+                        notebook_id,
+                        page_id,
+                        ..
+                    }
+                    | SyncOperationV1::ReplaceStrokeLineages {
+                        notebook_id,
+                        page_id,
+                        ..
+                    },
             } if *notebook_id == intent.notebook_id && *page_id == intent.page_id => {}
             _ => return Err("unexpected operation during page capture".into()),
         }
@@ -1313,16 +1327,16 @@ fn recover_capture(
         return Err("page capture identity binding changed".into());
     }
     let mut actual = crate::sync_local::build_snapshot_v2_read_only(root, &identity)?;
-    let actual_strokes = std::mem::replace(
-        &mut capture_page(&mut actual, &intent)?.strokes,
-        original,
-    );
+    let actual_strokes =
+        std::mem::replace(&mut capture_page(&mut actual, &intent)?.strokes, original);
     if snapshot_hash(&actual)? != base.target_sha256 {
         return Err("page capture contains unrelated local changes".into());
     }
     let matches_last = if let Some(last) = last {
         let mut previous = projection_snapshot(
-            journal.project_before(&confirmed, record.through, last)?.state,
+            journal
+                .project_before(&confirmed, record.through, last)?
+                .state,
         )?;
         capture_page(&mut previous, &intent)?.strokes == actual_strokes
     } else {
@@ -1666,7 +1680,10 @@ impl VersionedPageCapture {
                 .map_err(|e| e.to_string())?,
             library_id: epoch.library_id,
             replica_id: epoch.replica_id,
-            client_seq: self.journal.next_client_seq().ok_or("capture sequence exhausted")?,
+            client_seq: self
+                .journal
+                .next_client_seq()
+                .ok_or("capture sequence exhausted")?,
             operation: SyncOperationV2::Legacy { operation },
         };
         let bytes = envelope.to_canonical_bytes().map_err(|e| e.to_string())?;
@@ -2614,5 +2631,160 @@ mod tests {
         assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_err());
         assert_eq!(fs::read(f.dir.join(CAPTURE_FILE)).unwrap(), before);
         assert_eq!(f.actual(), actual);
+    }
+
+    fn enable_replacements(f: &ApplyFixture) {
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let mut verified = verified_with_local(f, None, true);
+        verified.accept_replace_stroke_lineages = true;
+        publish(&f.dir, &mut journal, verified).unwrap();
+    }
+
+    fn replacement_fragment(
+        stroke: &Stroke,
+        id: String,
+        dx: f32,
+    ) -> crate::store::PersistedFragmentV2 {
+        crate::store::PersistedFragmentV2 {
+            id,
+            style: stroke.brush.clone(),
+            points: stroke
+                .points
+                .iter()
+                .map(|point| crate::store::PersistedPointV1 {
+                    x: point.x + dx,
+                    y: point.y,
+                    pressure: point.pressure,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn native_undo_and_replacement_obey_gate_and_preserve_exact_order() {
+        let f = ApplyFixture::new();
+        let original = f.stage();
+        let mut capture =
+            VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                .unwrap();
+        let stroke = captured_stroke(1000.0);
+        capture.append_committed_stroke(&stroke).unwrap();
+        let fragment = replacement_fragment(
+            &stroke,
+            notebook_core::new_stroke_id().as_str().to_owned(),
+            100.0,
+        );
+        let edit = PersistedReplacementV2 {
+            target_stroke_id: stroke.id.as_str().to_owned(),
+            fragments: vec![fragment.clone()],
+        };
+        let before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        assert!(capture.append_replace_strokes(&[edit.clone()]).is_err());
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), before);
+        capture.append_delete_stroke(&stroke.id).unwrap();
+        capture.finish().unwrap();
+        assert_eq!(f.actual(), original);
+        enable_replacements(&f);
+        let mut capture =
+            VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                .unwrap();
+        let stroke = captured_stroke(2000.0);
+        capture.append_committed_stroke(&stroke).unwrap();
+        let fragment = replacement_fragment(&stroke, fragment.id, 100.0);
+        capture
+            .append_replace_strokes(&[PersistedReplacementV2 {
+                target_stroke_id: stroke.id.as_str().to_owned(),
+                fragments: vec![fragment.clone()],
+            }])
+            .unwrap();
+        let actual = f.actual();
+        let page = &actual.notebooks[0].pages[0];
+        let gid = crate::sync_local::kindle_global_stroke_id(page.page_id, &fragment.id).unwrap();
+        let root =
+            crate::sync_local::kindle_global_stroke_id(page.page_id, stroke.id.as_str()).unwrap();
+        assert_eq!(page.strokes.last().unwrap().stroke_id, gid);
+        assert_eq!(page.strokes.last().unwrap().root_id, root);
+        let moved = PersistedReplacementV2 {
+            target_stroke_id: fragment.id.clone(),
+            fragments: vec![crate::store::PersistedFragmentV2 {
+                points: fragment
+                    .points
+                    .iter()
+                    .map(|point| crate::store::PersistedPointV1 {
+                        x: point.x + 200.0,
+                        y: point.y,
+                        pressure: point.pressure,
+                    })
+                    .collect(),
+                ..fragment
+            }],
+        };
+        capture.append_replace_strokes(&[moved]).unwrap();
+        let actual = f.actual();
+        assert_eq!(
+            actual.notebooks[0].pages[0].strokes.last().unwrap().stroke_id,
+            gid
+        );
+        capture.finish().unwrap();
+        assert_eq!(f.actual(), actual);
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert!(matches!(
+            &journal.pending()[2].envelope.operation,
+            SyncOperationV2::Legacy {
+                operation: SyncOperationV1::DeleteStrokeLineage { .. },
+            }
+        ));
+        assert!(matches!(
+            &journal.pending()[4].envelope.operation,
+            SyncOperationV2::Legacy {
+                operation: SyncOperationV1::ReplaceStrokeLineages { .. },
+            }
+        ));
+    }
+
+    #[test]
+    fn native_replacement_recovers_after_either_durable_boundary() {
+        for point in ["after_capture_journal", "after_capture_local"] {
+            let f = ApplyFixture::new();
+            let original = f.stage();
+            enable_replacements(&f);
+            let mut capture =
+                VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                    .unwrap();
+            let stroke = captured_stroke(1000.0);
+            capture.append_committed_stroke(&stroke).unwrap();
+            let fragment = replacement_fragment(
+                &stroke,
+                notebook_core::new_stroke_id().as_str().to_owned(),
+                100.0,
+            );
+            let edit = PersistedReplacementV2 {
+                target_stroke_id: stroke.id.as_str().to_owned(),
+                fragments: vec![fragment.clone()],
+            };
+            let fail = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(capture.replace_with_hook(&[edit], &fail).is_err());
+            assert!(capture.finish().is_err());
+            let journal = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+            apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+            assert!(read_capture(&f.dir).unwrap().is_none());
+            assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal);
+            let actual = f.actual();
+            let page = &actual.notebooks[0].pages[0];
+            assert_eq!(
+                page.strokes.len(),
+                original.notebooks[0].pages[0].strokes.len() + 1
+            );
+            let gid =
+                crate::sync_local::kindle_global_stroke_id(page.page_id, &fragment.id).unwrap();
+            assert_eq!(page.strokes.last().unwrap().stroke_id, gid);
+            assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+        }
     }
 }
