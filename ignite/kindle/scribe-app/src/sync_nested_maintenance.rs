@@ -43,7 +43,9 @@ pub fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
     if args.first().map(String::as_str) != Some(FLAG) {
         return Err("nested sync maintenance must be a standalone command".into());
     }
-    let action = args.get(1).ok_or("missing nested sync maintenance action")?;
+    let action = args
+        .get(1)
+        .ok_or("missing nested sync maintenance action")?;
     let mut flags = BTreeMap::new();
     let mut chunks = args[2..].chunks_exact(2);
     for pair in &mut chunks {
