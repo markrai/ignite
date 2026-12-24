@@ -509,9 +509,11 @@ rather than being overwritten. Recovery finishes missing strokes, verifies
 the complete target and updates the apply marker before clearing the intent.
 Catch-up cannot replace the checkpoint while capture is unfinished.
 
-This is a page-scoped integration primitive, not yet the interactive
-runtime dispatch. Structural changes, erase/undo, background and other edits
-must remain fenced until their runtime capture paths are integrated.
+This implements the existing PageStore interface for completed strokes;
+unsupported undo and replacement methods explicitly refuse. It is not yet
+installed by the interactive runtime. Structural changes, erase/undo,
+background and other edits must remain fenced until their runtime capture
+paths are integrated.
 
 ## Interface
 

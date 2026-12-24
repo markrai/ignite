@@ -27,7 +27,10 @@ use super::{
 };
 
 use crate::pressure_curve::{STYLE_LEGACY_FIXED_V1, STYLE_PRESSURE_WIDTH_V1};
-use crate::store::{load_existing_page, stroke_record_line, FsPageStore, PageStore};
+use crate::store::{
+    load_existing_page, stroke_record_line, FsPageStore, PageStore, PersistTiming,
+    PersistedReplacementV2,
+};
 use crate::sync_materialize::{
     no_hook, profile_for, DeviceGeometry, Hook, LocalMaterializer, MaterializeReport,
 };
@@ -1370,7 +1373,8 @@ impl VersionedPageCapture {
         resume_apply(root, dir, device, None, &journal)?;
         apply_locked(root, dir, device, None, &no_hook, &journal)?;
         let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
-        let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let record: DurableCheckpoint =
+            serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         if record.snapshot_version != 2 {
             return Err("page capture requires confirmed V2 activation".into());
         }
@@ -1396,7 +1400,8 @@ impl VersionedPageCapture {
                 .flat_map(|p| &p.strokes)
                 .map(|s| s.stroke_id),
         );
-        let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
+        let identity =
+            crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
         let notebook_id = identity
             .notebook_id(notebook_local)
             .ok_or("unbound capture notebook")?;
@@ -1456,6 +1461,7 @@ impl VersionedPageCapture {
         stroke: &Stroke,
     ) -> Result<(), String> {
         self.append_with_hook(operation_id, stroke, &no_hook)
+            .map(|_| ())
     }
 
     fn append_with_hook(
@@ -1463,7 +1469,7 @@ impl VersionedPageCapture {
         operation_id: OperationId,
         stroke: &Stroke,
         hook: Hook<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<PersistTiming, String> {
         if self.faulted {
             return Err("page capture must be reopened for recovery".into());
         }
@@ -1512,15 +1518,18 @@ impl VersionedPageCapture {
             return Err("captured stroke exceeds upload byte limit".into());
         }
         self.faulted = true;
+        let start = std::time::Instant::now();
         self.journal.append_operation(&bytes, false)?;
+        let journal_us = start.elapsed().as_micros() as u64;
         hook("after_capture_journal")?;
-        crate::sync_verified::permit_sync_mutations(|| {
+        let mut timing = crate::sync_verified::permit_sync_mutations(|| {
             self.store.append_committed_stroke(stroke)
         })?;
         hook("after_capture_local")?;
+        timing.fsync_us = timing.fsync_us.saturating_add(journal_us);
         self.used.insert(id);
         self.faulted = false;
-        Ok(())
+        Ok(timing)
     }
 
     pub fn finish(self) -> Result<(), String> {
@@ -1538,6 +1547,40 @@ impl VersionedPageCapture {
             return Err("page capture requires reopening for recovery".into());
         }
         recover_capture(&root, &dir, device, &journal)
+    }
+}
+
+impl PageStore for VersionedPageCapture {
+    fn append_committed_stroke(&mut self, stroke: &Stroke) -> Result<PersistTiming, String> {
+        let operation_id = OperationId::from_uuid(uuid::Uuid::now_v7())
+            .map_err(|e| e.to_string())?;
+        self.append_with_hook(operation_id, stroke, &no_hook)
+    }
+
+    fn append_delete_stroke(
+        &mut self,
+        _: &notebook_core::StrokeId,
+    ) -> Result<PersistTiming, String> {
+        Err("versioned page capture does not yet support undo".into())
+    }
+
+    fn append_replace_strokes(
+        &mut self,
+        _: &[PersistedReplacementV2],
+    ) -> Result<PersistTiming, String> {
+        Err("versioned page capture does not yet support stroke replacement".into())
+    }
+
+    fn is_writable(&self) -> bool {
+        !self.faulted && self.store.is_writable()
+    }
+
+    fn stroke_count(&self) -> usize {
+        self.store.stroke_count()
+    }
+
+    fn has_authored_history(&self) -> bool {
+        self.store.has_authored_history()
     }
 }
 
@@ -2307,8 +2350,11 @@ mod tests {
         let first = captured_stroke(1000.0);
         let second = captured_stroke(2000.0);
         capture.append_stroke(author.op_id(2), &first).unwrap();
-        capture.append_stroke(author.op_id(3), &second).unwrap();
+        PageStore::append_committed_stroke(&mut capture, &second).unwrap();
         assert!(capture.append_stroke(author.op_id(4), &first).is_err());
+        assert!(capture.append_delete_stroke(&first.id).is_err());
+        assert!(capture.append_replace_strokes(&[]).is_err());
+        assert!(capture.is_writable());
         assert!(VersionedJournal::open(&f.dir).is_err());
         assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
         assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint);
