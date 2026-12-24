@@ -15,9 +15,8 @@ use sync_engine::{
 use sync_protocol::{
     sha256_hex, BackgroundRef, LibraryId, LineageReplacement, NotebookId, OperationId, PageId,
     ReplicaId, ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1,
-    SyncEnvelopeV2,
-    SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1, SyncSnapshotV2, SyncStroke,
-    REPLICA_STATE_FILE,
+    SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1, SyncSnapshotV2,
+    SyncStroke, REPLICA_STATE_FILE,
 };
 
 use super::versioned_journal::{VersionedJournal, VersionedOp};
@@ -1572,14 +1571,17 @@ impl VersionedPageCapture {
         Ok(timing)
     }
 
-
     fn canonical_strokes(&self, model: &VisibleModel) -> Result<Vec<SyncStroke>, String> {
         model
             .strokes
             .iter()
             .map(|stroke| {
                 let local = stroke.id.as_str();
-                let root = model.root_of.get(local).map(String::as_str).unwrap_or(local);
+                let root = model
+                    .root_of
+                    .get(local)
+                    .map(String::as_str)
+                    .unwrap_or(local);
                 let style = match stroke.brush.as_deref() {
                     None | Some(STYLE_LEGACY_FIXED_V1) => StrokeStyle::LegacyFixedV1,
                     Some(STYLE_PRESSURE_WIDTH_V1) if self.pressure_supported => {
@@ -1628,7 +1630,10 @@ impl VersionedPageCapture {
                 .get(&replacement.target_stroke_id)
                 .map(String::as_str)
                 .unwrap_or(&replacement.target_stroke_id);
-            roots.insert(crate::sync_local::kindle_global_stroke_id(self.page_id, root)?);
+            roots.insert(crate::sync_local::kindle_global_stroke_id(
+                self.page_id,
+                root,
+            )?);
         }
         let changes: Vec<_> = roots
             .into_iter()
@@ -1669,7 +1674,8 @@ impl VersionedPageCapture {
         let raw = fs::read(self.dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
         let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         let confirmed = confirmed_from_checkpoint(&self.journal, &record)?;
-        let ProjectionState::V2(projected) = self.journal.project(&confirmed, record.through)?.state
+        let ProjectionState::V2(projected) =
+            self.journal.project(&confirmed, record.through)?.state
         else {
             return Err("page capture requires V2 projection".into());
         };
@@ -1716,7 +1722,8 @@ impl VersionedPageCapture {
         })?;
         hook("after_capture_local")?;
         timing.fsync_us = timing.fsync_us.saturating_add(journal_us);
-        self.used.extend(after.iter().map(|stroke| stroke.stroke_id));
+        self.used
+            .extend(after.iter().map(|stroke| stroke.stroke_id));
         self.model = candidate;
         self.faulted = false;
         Ok(timing)
@@ -2722,7 +2729,11 @@ mod tests {
         capture.append_replace_strokes(&[moved]).unwrap();
         let actual = f.actual();
         assert_eq!(
-            actual.notebooks[0].pages[0].strokes.last().unwrap().stroke_id,
+            actual.notebooks[0].pages[0]
+                .strokes
+                .last()
+                .unwrap()
+                .stroke_id,
             gid
         );
         capture.finish().unwrap();
