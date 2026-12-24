@@ -723,11 +723,34 @@ pub trait PageStore {
 pub enum RuntimeStore {
     Unbound,
     Bound(FsPageStore),
+    Versioned(Box<crate::sync_outbound::versioned_checkpoint::VersionedPageCapture>),
 }
 
 impl RuntimeStore {
     pub fn is_bound(&self) -> bool {
-        matches!(self, Self::Bound(_))
+        !matches!(self, Self::Unbound)
+    }
+
+    pub fn versioned_context(&self) -> Option<(PathBuf, PathBuf, crate::sync_outbound::DeviceGeometry)> {
+        match self {
+            Self::Versioned(capture) => Some(capture.context()),
+            _ => None,
+        }
+    }
+
+    pub fn is_versioned(&self) -> bool {
+        matches!(self, Self::Versioned(_))
+    }
+
+    pub fn finish_versioned(&mut self) -> Result<(), String> {
+        if !self.is_versioned() {
+            return Ok(());
+        }
+        if let Self::Versioned(capture) = std::mem::replace(self, Self::Unbound) {
+            capture.finish()
+        } else {
+            unreachable!()
+        }
     }
 }
 
@@ -736,12 +759,14 @@ impl PageStore for RuntimeStore {
         match self {
             Self::Unbound => Err("REFUSE: no notebook bound".into()),
             Self::Bound(s) => s.append_committed_stroke(stroke),
+            Self::Versioned(s) => s.append_committed_stroke(stroke),
         }
     }
     fn append_delete_stroke(&mut self, stroke_id: &StrokeId) -> Result<PersistTiming, String> {
         match self {
             Self::Unbound => Err("REFUSE: no notebook bound".into()),
             Self::Bound(s) => s.append_delete_stroke(stroke_id),
+            Self::Versioned(s) => s.append_delete_stroke(stroke_id),
         }
     }
     fn append_replace_strokes(
@@ -751,24 +776,28 @@ impl PageStore for RuntimeStore {
         match self {
             Self::Unbound => Err("REFUSE: no notebook bound".into()),
             Self::Bound(s) => s.append_replace_strokes(replacements),
+            Self::Versioned(s) => s.append_replace_strokes(replacements),
         }
     }
     fn is_writable(&self) -> bool {
         match self {
             Self::Unbound => false,
             Self::Bound(s) => s.is_writable(),
+            Self::Versioned(s) => s.is_writable(),
         }
     }
     fn stroke_count(&self) -> usize {
         match self {
             Self::Unbound => 0,
             Self::Bound(s) => s.stroke_count(),
+            Self::Versioned(s) => s.stroke_count(),
         }
     }
     fn has_authored_history(&self) -> bool {
         match self {
             Self::Unbound => false,
             Self::Bound(s) => s.has_authored_history(),
+            Self::Versioned(s) => s.has_authored_history(),
         }
     }
 }

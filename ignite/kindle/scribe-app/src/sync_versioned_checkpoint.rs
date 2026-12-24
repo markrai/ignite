@@ -29,7 +29,7 @@ use super::{
 use crate::pressure_curve::{STYLE_LEGACY_FIXED_V1, STYLE_PRESSURE_WIDTH_V1};
 use crate::store::{
     load_existing_page, prepare_replace_strokes, stroke_record_line, FsPageStore, PageStore,
-    PersistTiming, PersistedReplacementV2, VisibleModel,
+    LoadedPage, PersistTiming, PersistedReplacementV2, VisibleModel,
 };
 use crate::sync_materialize::{
     no_hook, profile_for, DeviceGeometry, Hook, LocalMaterializer, MaterializeReport,
@@ -1392,6 +1392,17 @@ impl VersionedPageCapture {
         notebook_local: &str,
         page_local: &str,
     ) -> Result<Self, String> {
+        Self::open_loaded(root, dir, device, notebook_local, page_local)
+            .map(|(capture, _)| capture)
+    }
+
+    pub fn open_loaded(
+        root: &Path,
+        dir: &Path,
+        device: DeviceGeometry,
+        notebook_local: &str,
+        page_local: &str,
+    ) -> Result<(Self, LoadedPage), String> {
         let journal = open_migrated(root, dir)?;
         resume_apply(root, dir, device, None, &journal)?;
         apply_locked(root, dir, device, None, &no_hook, &journal)?;
@@ -1447,8 +1458,8 @@ impl VersionedPageCapture {
             load_existing_page(&nb_dir, page_local)
         })?;
         let model = VisibleModel {
-            strokes: loaded.strokes,
-            root_of: loaded.root_of,
+            strokes: loaded.strokes.clone(),
+            root_of: loaded.root_of.clone(),
             known_ids: store.ids_ever_used().clone(),
         };
         for local in store.ids_ever_used() {
@@ -1468,7 +1479,7 @@ impl VersionedPageCapture {
         };
         write_json(dir, CAPTURE_FILE, &intent)?;
         sync_directory(dir)?;
-        Ok(Self {
+        Ok((Self {
             root: root.to_path_buf(),
             dir: dir.to_path_buf(),
             device,
@@ -1481,7 +1492,11 @@ impl VersionedPageCapture {
             replace_supported: cached.accept_replace_stroke_lineages,
             model,
             faulted: false,
-        })
+        }, loaded))
+    }
+
+    pub fn context(&self) -> (PathBuf, PathBuf, DeviceGeometry) {
+        (self.root.clone(), self.dir.clone(), self.device)
     }
 
     pub fn append_stroke(

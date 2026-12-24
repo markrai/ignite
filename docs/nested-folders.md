@@ -533,6 +533,26 @@ Ordinary stroke append still avoids full replay; replacement preflight
 currently replays the verified projection, so erase/move latency remains
 unqualified. Interactive dispatch and hold release are not included.
 
+### NF.2b.2c.2b.3b.3b.2c.2c interactive qualification dispatch
+
+A standalone `--nested-capture` session requires existing disjoint disposable
+library and sync roots, an explicit write confirmation and a migration hold.
+It refuses installed storage roots, hosted launch, pairing and developer
+trigger combinations. It recovers held state before opening the read-only
+repository, never installs the V1 outbound worker, and binds the native
+versioned PageStore directly to the existing pen controller. Home exits
+instead of presenting a misleading flat folder view.
+
+Completed strokes, undo, replacement and movement use the versioned store.
+Existing-page navigation closes the prior capture before opening another.
+Page insertion, deletion and reordering finish capture, author the canonical
+operation offline, reload durable bindings and rebind. Structural refusal
+after a page capture closes fails the session rather than falling back to V1.
+Page selection during qualification is replica-local and not persisted.
+Unsupported commands (including notebook/folder UI, background and link
+changes) refuse. Other notebook/folder operations remain available through
+held author-offline maintenance. No production runtime fence is removed.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -564,7 +584,7 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.3b.2c.1: offline ordinary-operation authoring (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2c.2a: page-scoped stroke capture (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2c.2b: held native stroke edits (this checkpoint).
-- NF.2b.2c.2b.3b.3b.2c.2c: interactive dispatch, remaining mutations and safe hold release.
+- NF.2b.2c.2b.3b.3b.2c.2c: interactive held page dispatch (this checkpoint); notebook/folder UI integration and hold release remain gated.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).
