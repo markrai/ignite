@@ -503,7 +503,10 @@ mod tests {
             panic!("expected move picker");
         };
         assert_eq!(
-            options.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            options
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
             vec!["", "folder-3"]
         );
         assert_eq!(

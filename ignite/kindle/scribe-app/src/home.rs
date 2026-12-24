@@ -246,7 +246,9 @@ pub fn row_of_card(
         .unwrap_or_default();
     rows.iter().position(|r| match r {
         HomeRow::Notebook(i) => *i == card,
-        HomeRow::Folders(v) => v.iter().any(|i| path.iter().any(|f| f.id == folders[*i].id)),
+        HomeRow::Folders(v) => v
+            .iter()
+            .any(|i| path.iter().any(|f| f.id == folders[*i].id)),
     })
 }
 
@@ -1126,7 +1128,10 @@ pub fn render_home_view_with(
         let (meta, meta_scale) = if children == 0 {
             folder_count_label(count, content.meta.w)
         } else {
-            (fit_text(&format!("{children} F / {count} N"), 5, content.meta.w), 5)
+            (
+                fit_text(&format!("{children} F / {count} N"), 5, content.meta.w),
+                5,
+            )
         };
         let meta_y = content.meta.y + content.meta.h.saturating_sub(GLYPH_H * meta_scale) / 2;
         c.text(content.meta.x, meta_y, meta_scale, &meta, BLACK);

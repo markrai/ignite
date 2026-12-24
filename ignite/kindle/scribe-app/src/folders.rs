@@ -331,7 +331,12 @@ impl FolderStore {
                 let members: HashSet<&str> = f.notebook_ids.iter().map(String::as_str).collect();
                 FolderInfo {
                     parent_id: self.nested.as_ref().and_then(|nested| {
-                        nested.folders.iter().find(|v| v.id == f.id)?.parent_id.clone()
+                        nested
+                            .folders
+                            .iter()
+                            .find(|v| v.id == f.id)?
+                            .parent_id
+                            .clone()
                     }),
                     id: f.id.clone(),
                     title: f.title.clone(),

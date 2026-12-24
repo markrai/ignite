@@ -96,9 +96,20 @@ pub enum Modal {
         folder_id: String,
         title: String,
     },
-    NestedFolderMenu { folder_id: String, title: String },
-    ConfirmDeleteNestedFolder { folder_id: String, title: String },
-    FolderMovePicker { folder_id: String, title: String, options: Vec<(String, String)>, page: usize },
+    NestedFolderMenu {
+        folder_id: String,
+        title: String,
+    },
+    ConfirmDeleteNestedFolder {
+        folder_id: String,
+        title: String,
+    },
+    FolderMovePicker {
+        folder_id: String,
+        title: String,
+        options: Vec<(String, String)>,
+        page: usize,
+    },
     ConfirmDeleteFolder {
         folder_id: String,
         title: String,
@@ -329,10 +340,15 @@ pub fn dialog_spec(modal: &Modal) -> Option<DialogSpec> {
         },
         Modal::ConfirmDeleteNestedFolder { title, .. } => DialogSpec {
             heading: format!("Delete folder \"{title}\"?"),
-            body: vec!["Notebooks and subfolders move up one level. Nothing else is deleted.".into()],
+            body: vec![
+                "Notebooks and subfolders move up one level. Nothing else is deleted.".into(),
+            ],
             buttons: vec![
                 button(ButtonId::Cancel, "CANCEL"),
-                DialogButton { emphasized: true, ..button(ButtonId::ConfirmDelete, "DELETE") },
+                DialogButton {
+                    emphasized: true,
+                    ..button(ButtonId::ConfirmDelete, "DELETE")
+                },
             ],
             vertical: false,
         },
@@ -348,8 +364,18 @@ pub fn dialog_spec(modal: &Modal) -> Option<DialogSpec> {
             ],
             vertical: false,
         },
-        Modal::FolderPicker { title, options, page, .. }
-        | Modal::FolderMovePicker { title, options, page, .. } => {
+        Modal::FolderPicker {
+            title,
+            options,
+            page,
+            ..
+        }
+        | Modal::FolderMovePicker {
+            title,
+            options,
+            page,
+            ..
+        } => {
             let start = (page * PICKER_PAGE).min(options.len());
             let end = (start + PICKER_PAGE).min(options.len());
             let mut buttons: Vec<DialogButton> = options[start..end]

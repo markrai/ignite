@@ -430,7 +430,12 @@ impl UiState {
             .folders
             .iter()
             .filter(|f| Some(f.id.as_str()) != exclude)
-            .map(|f| (f.id.clone(), crate::home::folder_breadcrumb(&self.folders, &f.id)))
+            .map(|f| {
+                (
+                    f.id.clone(),
+                    crate::home::folder_breadcrumb(&self.folders, &f.id),
+                )
+            })
             .collect();
         if options.is_empty() {
             return if exclude.is_some() {
@@ -902,10 +907,16 @@ impl UiState {
                 }
                 self.modal = Some(match open {
                     // Inside a folder: pick paper, then title; notebook is filed in that folder.
-                    Some(ref folder_id) if self.nested_folders && crate::home::folder_path(&self.folders, folder_id).len() < sync_protocol::MAX_FOLDER_DEPTH as usize => Modal::NewChooser {
-                        notebook_title: next_default_title.to_string(),
-                        folder_title: self.next_folder_title.clone(),
-                    },
+                    Some(ref folder_id)
+                        if self.nested_folders
+                            && crate::home::folder_path(&self.folders, folder_id).len()
+                                < sync_protocol::MAX_FOLDER_DEPTH as usize =>
+                    {
+                        Modal::NewChooser {
+                            notebook_title: next_default_title.to_string(),
+                            folder_title: self.next_folder_title.clone(),
+                        }
+                    }
                     Some(folder_id) => Modal::PaperChooser {
                         notebook_title: next_default_title.to_string(),
                         folder_id: Some(folder_id),
@@ -1210,7 +1221,11 @@ impl UiState {
             (Modal::NewChooser { notebook_title, .. }, ButtonId::NewNotebook) => {
                 self.modal = Some(Modal::PaperChooser {
                     notebook_title,
-                    folder_id: if self.nested_folders { self.home_folder.clone() } else { None },
+                    folder_id: if self.nested_folders {
+                        self.home_folder.clone()
+                    } else {
+                        None
+                    },
                     change_page: None,
                 });
                 UiCommand::Redraw(Redraw::Full)
@@ -1258,7 +1273,11 @@ impl UiState {
                 });
                 UiCommand::Redraw(Redraw::Full)
             }
-            (Modal::FolderMenu { folder_id, title } | Modal::NestedFolderMenu { folder_id, title }, ButtonId::Rename) => {
+            (
+                Modal::FolderMenu { folder_id, title }
+                | Modal::NestedFolderMenu { folder_id, title },
+                ButtonId::Rename,
+            ) => {
                 self.modal = Some(Modal::TitleEntry {
                     editor: TitleEditor::new(&title),
                     purpose: TitlePurpose::RenameFolder {
@@ -1279,33 +1298,73 @@ impl UiState {
             (Modal::NestedFolderMenu { folder_id, title }, ButtonId::MoveFolder) => {
                 let mut options = vec![(String::new(), "Home".to_owned())];
                 let depth = crate::home::folder_path(&self.folders, &folder_id).len();
-                let height = self.folders.iter().map(|f| crate::home::folder_path(&self.folders, &f.id))
+                let height = self
+                    .folders
+                    .iter()
+                    .map(|f| crate::home::folder_path(&self.folders, &f.id))
                     .filter(|p| p.iter().any(|f| f.id == folder_id))
-                    .map(|p| p.len().saturating_sub(depth) + 1).max().unwrap_or(1);
+                    .map(|p| p.len().saturating_sub(depth) + 1)
+                    .max()
+                    .unwrap_or(1);
                 for f in &self.folders {
                     let path = crate::home::folder_path(&self.folders, &f.id);
                     if !path.iter().any(|f| f.id == folder_id)
                         && path.len() + height <= sync_protocol::MAX_FOLDER_DEPTH as usize
                     {
-                        options.push((f.id.clone(), crate::home::folder_breadcrumb(&self.folders, &f.id)));
+                        options.push((
+                            f.id.clone(),
+                            crate::home::folder_breadcrumb(&self.folders, &f.id),
+                        ));
                     }
                 }
-                self.modal = Some(Modal::FolderMovePicker { folder_id, title, options, page: 0 });
+                self.modal = Some(Modal::FolderMovePicker {
+                    folder_id,
+                    title,
+                    options,
+                    page: 0,
+                });
                 UiCommand::Redraw(Redraw::Full)
             }
-            (Modal::FolderMovePicker { folder_id, options, .. }, ButtonId::PickFolder(k)) if k < options.len() => {
+            (
+                Modal::FolderMovePicker {
+                    folder_id, options, ..
+                },
+                ButtonId::PickFolder(k),
+            ) if k < options.len() => {
                 let parent = &options[k].0;
-                UiCommand::MoveFolder { folder_id, parent: (!parent.is_empty()).then(|| parent.clone()) }
+                UiCommand::MoveFolder {
+                    folder_id,
+                    parent: (!parent.is_empty()).then(|| parent.clone()),
+                }
             }
-            (Modal::FolderMovePicker { folder_id, title, options, page }, ButtonId::PickerPrevious | ButtonId::PickerNext) => {
+            (
+                Modal::FolderMovePicker {
+                    folder_id,
+                    title,
+                    options,
+                    page,
+                },
+                ButtonId::PickerPrevious | ButtonId::PickerNext,
+            ) => {
                 let pages = options.len().div_ceil(PICKER_PAGE).max(1);
-                let page = if button == ButtonId::PickerNext { (page + 1).min(pages - 1) } else { page.saturating_sub(1) };
-                self.modal = Some(Modal::FolderMovePicker { folder_id, title, options, page });
+                let page = if button == ButtonId::PickerNext {
+                    (page + 1).min(pages - 1)
+                } else {
+                    page.saturating_sub(1)
+                };
+                self.modal = Some(Modal::FolderMovePicker {
+                    folder_id,
+                    title,
+                    options,
+                    page,
+                });
                 UiCommand::Redraw(Redraw::Full)
             }
-            (Modal::ConfirmDeleteFolder { folder_id, .. } | Modal::ConfirmDeleteNestedFolder { folder_id, .. }, ButtonId::ConfirmDelete) => {
-                UiCommand::DeleteFolder(folder_id)
-            }
+            (
+                Modal::ConfirmDeleteFolder { folder_id, .. }
+                | Modal::ConfirmDeleteNestedFolder { folder_id, .. },
+                ButtonId::ConfirmDelete,
+            ) => UiCommand::DeleteFolder(folder_id),
             (
                 Modal::PageMenu {
                     page_number,

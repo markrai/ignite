@@ -3088,7 +3088,8 @@ mod tests {
         let parent = snapshot.folders[0].folder_id;
         let child = snapshot.folders[1].folder_id;
         let identity = crate::sync_local::read_identity(&f.root).unwrap().unwrap();
-        let read = || crate::folders::FolderStore::open_versioned(&f.root, identity.library_id).unwrap();
+        let read =
+            || crate::folders::FolderStore::open_versioned(&f.root, identity.library_id).unwrap();
         let live = vec!["notebook-1".to_owned()];
         let mut store = read();
         let view = store.view(&live);
@@ -3101,8 +3102,12 @@ mod tests {
                 &f.dir,
                 f.device(),
                 author.op_id(2),
-                SyncOperationV2::MoveFolder { folder_id: child, parent_folder_id: None },
-            ).unwrap(),
+                SyncOperationV2::MoveFolder {
+                    folder_id: child,
+                    parent_folder_id: None
+                },
+            )
+            .unwrap(),
             OfflineAuthorResult::Materialized
         );
         let view = read().view(&live);
@@ -3113,8 +3118,12 @@ mod tests {
                 &f.dir,
                 f.device(),
                 author.op_id(3),
-                SyncOperationV2::MoveFolder { folder_id: child, parent_folder_id: Some(parent) },
-            ).unwrap(),
+                SyncOperationV2::MoveFolder {
+                    folder_id: child,
+                    parent_folder_id: Some(parent)
+                },
+            )
+            .unwrap(),
             OfflineAuthorResult::Materialized
         );
         assert_eq!(
@@ -3123,8 +3132,11 @@ mod tests {
                 &f.dir,
                 f.device(),
                 author.op_id(4),
-                SyncOperationV2::Legacy { operation: SyncOperationV1::DeleteFolder { folder_id: parent } },
-            ).unwrap(),
+                SyncOperationV2::Legacy {
+                    operation: SyncOperationV1::DeleteFolder { folder_id: parent }
+                },
+            )
+            .unwrap(),
             OfflineAuthorResult::Materialized
         );
         let view = read().view(&live);
