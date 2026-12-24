@@ -60,6 +60,38 @@ pub fn migration_present(root: &Path) -> Result<bool, String> {
     present(&marker(root))
 }
 
+pub fn refuse_legacy_runtime(root: &Path, dir: Option<&Path>) -> Result<(), String> {
+    if migration_present(root)? {
+        return Err("nested folder migration requires versioned maintenance; ordinary runtime is not enabled".into());
+    }
+    if let Some(dir) = dir {
+        if let Ok(epoch) = read_json::<SyncStateV1>(&dir.join(STATE_FILE)) {
+            if epoch.v == VERSIONED_EPOCH {
+                return Err("versioned sync epoch cannot open in the ordinary runtime".into());
+            }
+        }
+    }
+    let folder_path = root.join(FOLDERS_DIR).join(crate::folders::FOLDERS_FILE);
+    #[derive(Deserialize)]
+    struct Header {
+        v: u32,
+    }
+    if let Ok(bytes) = fs::read(folder_path) {
+        if serde_json::from_slice::<Header>(&bytes).is_ok_and(|header| header.v == 2) {
+            return Err("versioned folder metadata cannot open in the ordinary runtime".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resume_drained_migration(
+    root: &Path,
+    dir: &Path,
+) -> Result<SyncStateV1, String> {
+    let intent: Intent = read_json(&marker(root))?;
+    migrate_drained_epoch(root, dir, &intent.head)
+}
+
 pub(crate) fn verify_epoch_binding(root: &Path, epoch: &SyncStateV1) -> Result<(), String> {
     let intent: Intent = read_json(&marker(root))?;
     let mut expected = intent.epoch;

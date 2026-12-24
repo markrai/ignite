@@ -411,6 +411,44 @@ fn bounded_get(
     Ok(bytes)
 }
 
+pub fn migrate_verified(
+    root: &Path,
+    dir: &Path,
+    cfg: &SyncConfigV1,
+) -> Result<SyncStateV1, String> {
+    if !root.is_dir() || !dir.is_dir() || is_within(dir, root) || is_within(root, dir) {
+        return Err("migration requires separate existing library and sync directories".into());
+    }
+    let epoch: SyncStateV1 = read_json(&dir.join(super::STATE_FILE))?;
+    check_link(&epoch, cfg)?;
+    if super::nested_migration::migration_present(root)? {
+        return super::nested_migration::resume_drained_migration(root, dir);
+    }
+    if epoch.v != super::SYNC_STATE_VERSION {
+        return Err("migration requires a drained V1 epoch".into());
+    }
+    let agent = bounded_agent();
+    let verified = fetch(&epoch, |path, limit| bounded_get(&agent, cfg, path, limit))?;
+    let head = verified.checkpoint.head();
+    if head.snapshot_version != 1
+        || head.through_server_seq != epoch.server_cursor
+        || !verified.accept_nested_folders
+    {
+        return Err("migration requires an enabled, fully caught-up flat server head".into());
+    }
+    let head = super::nested_migration::VerifiedFlatHead {
+        library_id: epoch.library_id,
+        server_base_url: epoch.server_base_url.clone().ok_or("missing bound endpoint")?,
+        server_id: epoch.server_id,
+        genesis_sha256: head.genesis_sha256.clone(),
+        snapshot_sha256: head.snapshot_sha256.clone(),
+        through_server_seq: head.through_server_seq,
+        accept_nested_folders: true,
+    };
+    drop(verified);
+    super::nested_migration::migrate_drained_epoch(root, dir, &head)
+}
+
 pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<VersionedCatchUp, String> {
     let mut journal = open_migrated(root, dir)?;
     if read_apply(dir)?.is_some_and(|record| !record.finished) {

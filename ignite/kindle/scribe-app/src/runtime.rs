@@ -4546,6 +4546,14 @@ pub fn run_page_session(
         return 1;
     }
 
+    if let Err(e) = crate::sync_outbound::nested_migration::refuse_legacy_runtime(
+        &cfg.data_dir,
+        cfg.sync_dir.as_deref(),
+    ) {
+        eprintln!("REFUSE LIBRARY OPEN: {e}");
+        return 1;
+    }
+
     let info = match LinuxFramebuffer::open_info_only_path(&cfg.fb_path) {
         Ok(fb) => fb,
         Err(e) => {
@@ -4704,6 +4712,16 @@ pub fn run_page_session(
                 return abort_after_loading(e);
             }
         }
+    }
+
+    if let Err(e) = crate::sync_outbound::nested_migration::refuse_legacy_runtime(
+        &cfg.data_dir,
+        cfg.sync_dir.as_deref(),
+    ) {
+        let e = format!("REFUSE LIBRARY OPEN: {e}");
+        eprintln!("{e}");
+        drop(src);
+        return abort_after_loading(e);
     }
 
     crate::launch_clock::mark("library_open_start");

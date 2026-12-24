@@ -109,6 +109,7 @@ pub mod sync_adopt;
 pub mod sync_local;
 pub mod sync_materialize;
 pub mod sync_outbound;
+pub mod sync_nested_maintenance;
 mod sync_recovery_attest;
 mod sync_recovery_bind;
 mod sync_recovery_compare;
