@@ -48,7 +48,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 /// Exclusive phases, in startup order (the order fields are printed in).
-const PHASES: &[&str] = &[
+pub(crate) const PHASES: &[&str] = &[
     "pre",
     "replica",
     "defer_preflight",

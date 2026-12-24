@@ -48,32 +48,40 @@ fn assert_coherent(line: &str) {
     // Structural, not a speed assertion: only the instants between `begin` and the first phase
     // and after the last are unattributed.
     assert!(residual <= (total * 0.05).max(1.0), "{line}");
-    let phase_sum: f64 = line
-        .split(' ')
-        .filter_map(|kv| kv.split_once('='))
-        .filter(|(k, _)| k.ends_with("_ms"))
-        .filter(|(k, _)| {
-            !matches!(
-                *k,
-                "total_ms"
-                    | "attributed_ms"
-                    | "residual_ms"
-                    | "ckpt_other_ms"
-                    | "emit_format_ms"
-                    | "instr_overhead_est_ms"
-            ) && !k.starts_with("ckpt_")
-                && !k.starts_with("replay_")
-                && !k.starts_with("validate_census")
-                && !k.starts_with("stamp_census")
-                && !k.starts_with("instr_")
-        })
-        .filter_map(|(_, v)| v.parse::<f64>().ok())
-        .sum();
-    // Printed values are rounded to 0.1 ms each.
+    let mut phase_sum = 0.0;
+    let mut measured = 0;
+    for phase in diag::PHASES {
+        let key = format!("{phase}_ms");
+        let value = field(line, &key).unwrap_or_else(|| panic!("no {key} in {line}"));
+        if value != "-" {
+            phase_sum += num(line, &key);
+            measured += 1;
+        }
+    }
+    let rounding_bound = 0.05 * (measured as f64 + 1.0) + 1e-9;
     assert!(
-        (phase_sum - attributed).abs() <= 0.1 * 40.0,
+        (phase_sum - attributed).abs() <= rounding_bound,
         "{phase_sum} vs {line}"
     );
+}
+
+#[test]
+fn coherence_counts_checkpoint_gc_without_counting_inclusive_timers() {
+    let mut line =
+        "sync_startup_breakdown total_ms=62.0 attributed_ms=62.0 residual_ms=0.0".to_owned();
+    for phase in diag::PHASES {
+        let value = match *phase {
+            "checkpoint" => "1.0",
+            "ckpt_gc" => "60.6",
+            "cursor" => "0.4",
+            _ => "-",
+        };
+        line.push_str(&format!(" {phase}_ms={value}"));
+    }
+    line.push_str(" ckpt_read_ms=0.8 ckpt_other_ms=0.2 replay_other_ms=0.0");
+    assert_coherent(&line);
+    let incorrect = line.replace("ckpt_gc_ms=60.6", "ckpt_gc_ms=0.0");
+    assert!(std::panic::catch_unwind(|| assert_coherent(&incorrect)).is_err());
 }
 
 /// (relative path → bytes) of every file under `root`.
