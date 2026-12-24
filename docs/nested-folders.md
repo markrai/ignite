@@ -492,6 +492,27 @@ access. The existing migration hold remains active; this full-library apply
 path is not appropriate for the interactive per-stroke hot path. Runtime
 capture and safe release remain separate.
 
+### NF.2b.2c.2b.3b.3b.2c.2a page-scoped capture
+
+A held page capture session owns the existing versioned journal lock and a
+native page store. Opening it verifies and materializes the baseline once,
+then saves a capture intent bound to the checkpoint, journal prefix, page
+identity and original stroke count. Completed AddStroke operations append
+their exact V2 envelopes before writing the ordinary local stroke journal.
+No network call, full library snapshot or replay is performed per stroke.
+Only this narrow write is permitted under the still-active migration hold.
+
+Closing or recovering a session checks that the journal suffix consists
+only of strokes on that page, and the local state is an exact prefix of that
+suffix over the original verified baseline. Unrelated local changes refuse
+rather than being overwritten. Recovery finishes missing strokes, verifies
+the complete target and updates the apply marker before clearing the intent.
+Catch-up cannot replace the checkpoint while capture is unfinished.
+
+This is a page-scoped integration primitive, not yet the interactive
+runtime dispatch. Structural changes, erase/undo, background and other edits
+must remain fenced until their runtime capture paths are integrated.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -521,7 +542,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2b.2c.2b.3b.3b.2a: held Kindle synchronization and folder authoring boundary (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2b: runtime admission and explicit held maintenance (this checkpoint).
 - NF.2b.2c.2b.3b.3b.2c.1: offline ordinary-operation authoring (this checkpoint).
-- NF.2b.2c.2b.3b.3b.2c.2: ordinary Kindle capture dispatch and safe hold release.
+- NF.2b.2c.2b.3b.3b.2c.2a: page-scoped stroke capture (this checkpoint).
+- NF.2b.2c.2b.3b.3b.2c.2b: interactive dispatch, remaining mutations and safe hold release.
 - NF.2c.1: versioned local folder storage and explicit migration primitive (this checkpoint).
 - NF.2c.2a: versioned snapshot export and local materialization (this checkpoint).
 - NF.2c.2b.1: versioned portable backup contract and re-keying (this checkpoint).

@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use notebook_core::Stroke;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -10,9 +13,10 @@ use sync_engine::{
     PendingProjection, ProjectionState, VerifiedCheckpoint,
 };
 use sync_protocol::{
-    sha256_hex, BackgroundRef, LibraryId, OperationId, ReplicaId, ReplicaStateV1, Sha256Hex,
-    SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
-    SyncSnapshotV2, REPLICA_STATE_FILE,
+    sha256_hex, BackgroundRef, LibraryId, NotebookId, OperationId, PageId, ReplicaId,
+    ReplicaStateV1, Sha256Hex, SnapshotPage, StrokeId, StrokeStyle, SyncEnvelopeV1,
+    SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncPoint, SyncSnapshotV1,
+    SyncSnapshotV2, SyncStroke, REPLICA_STATE_FILE,
 };
 
 use super::versioned_journal::{VersionedJournal, VersionedOp};
@@ -22,6 +26,8 @@ use super::{
     MAX_BATCH_OPS, OUTBOX_FILE,
 };
 
+use crate::pressure_curve::{STYLE_LEGACY_FIXED_V1, STYLE_PRESSURE_WIDTH_V1};
+use crate::store::{load_existing_page, FsPageStore, PageStore};
 use crate::sync_materialize::{
     no_hook, profile_for, DeviceGeometry, Hook, LocalMaterializer, MaterializeReport,
 };
@@ -482,7 +488,7 @@ pub fn migrate_verified(
 
 pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<VersionedCatchUp, String> {
     let mut journal = open_migrated(root, dir)?;
-    if read_apply(dir)?.is_some_and(|record| !record.finished) {
+    if read_apply(dir)?.is_some_and(|record| !record.finished) || read_capture(dir)?.is_some() {
         return Err("resume versioned materialization before fetching another head".into());
     }
     check_link(journal.epoch(), cfg)?;
@@ -496,7 +502,7 @@ pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<Versioned
 pub const VERSIONED_APPLY_FILE: &str = "versioned-apply-v1.json";
 const MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplyRecord {
     v: u32,
@@ -684,6 +690,7 @@ fn apply_with_hook(
     hook: Hook<'_>,
 ) -> Result<MaterializeReport, String> {
     let journal = open_migrated(root, dir)?;
+    recover_capture(root, dir, device, &journal)?;
     apply_locked(root, dir, device, cfg, hook, &journal)
 }
 
@@ -884,6 +891,7 @@ fn resume_apply(
     cfg: Option<&SyncConfigV1>,
     journal: &VersionedJournal,
 ) -> Result<(), String> {
+    recover_capture(root, dir, device, journal)?;
     if read_apply(dir)?.is_some_and(|record| !record.finished) {
         apply_locked(root, dir, device, cfg, &no_hook, journal)?;
     }
@@ -1162,6 +1170,331 @@ pub fn author_offline(
     operation: SyncOperationV2,
 ) -> Result<OfflineAuthorResult, String> {
     author_offline_with_hook(root, dir, device, operation_id, operation, &no_hook)
+}
+
+const CAPTURE_FILE: &str = "versioned-page-capture-v1.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureIntent {
+    v: u32,
+    baseline: ApplyRecord,
+    journal_len: u64,
+    notebook_id: NotebookId,
+    page_id: PageId,
+    notebook_local: String,
+    page_local: String,
+    stroke_count: usize,
+}
+
+fn read_capture(dir: &Path) -> Result<Option<CaptureIntent>, String> {
+    let path = dir.join(CAPTURE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_json(&path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn snapshot_hash(snapshot: &SyncSnapshotV2) -> Result<Sha256Hex, String> {
+    snapshot
+        .to_canonical_bytes()
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|e| e.to_string())
+}
+
+fn capture_page<'a>(
+    snapshot: &'a mut SyncSnapshotV2,
+    intent: &CaptureIntent,
+) -> Result<&'a mut SnapshotPage, String> {
+    snapshot
+        .notebooks
+        .iter_mut()
+        .find(|n| n.notebook_id == intent.notebook_id)
+        .and_then(|n| n.pages.iter_mut().find(|p| p.page_id == intent.page_id))
+        .ok_or_else(|| "capture page not present in verified snapshot".into())
+}
+
+fn capture_prefix_hash(dir: &Path, len: u64) -> Result<String, String> {
+    let file = fs::File::open(dir.join(OUTBOX_FILE)).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() < len {
+        return Err("capture journal prefix is missing".into());
+    }
+    let mut reader = file.take(len);
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    if reader.limit() != 0 {
+        return Err("capture journal prefix is truncated".into());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn recover_capture(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    journal: &VersionedJournal,
+) -> Result<(), String> {
+    let Some(intent) = read_capture(dir)? else {
+        return Ok(());
+    };
+    let base = &intent.baseline;
+    let epoch = journal.epoch();
+    if intent.v != 1
+        || base.v != 1
+        || !base.finished
+        || base.library_id != epoch.library_id
+        || base.replica_id != epoch.replica_id
+        || base.geometry != [device.width, device.height, device.line_length]
+        || journal.acked_client_seq() != base.acked_client_seq
+        || capture_prefix_hash(dir, intent.journal_len)? != base.journal_sha256
+    {
+        return Err("page capture baseline or journal prefix changed".into());
+    }
+    let start = base.next_client_seq.ok_or("capture sequence exhausted")?;
+    let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
+    if sha256_hex(&raw) != base.checkpoint_sha256 {
+        return Err("page capture checkpoint changed".into());
+    }
+    let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if record.through != base.through {
+        return Err("page capture cursor changed".into());
+    }
+    let mut suffix = Vec::new();
+    for op in journal.pending().iter().filter(|op| op.envelope.client_seq >= start) {
+        let SyncOperationV2::Legacy {
+            operation: SyncOperationV1::AddStroke { notebook_id, page_id, stroke },
+        } = &op.envelope.operation
+        else {
+            return Err("unexpected operation during page capture".into());
+        };
+        if *notebook_id != intent.notebook_id || *page_id != intent.page_id {
+            return Err("page capture operation targets another page".into());
+        }
+        suffix.push(stroke);
+    }
+    let mut target = projected_target(journal, &record)?;
+    let target_hash = snapshot_hash(&target)?;
+    let page = capture_page(&mut target, &intent)?;
+    if page.strokes.len().checked_sub(intent.stroke_count) != Some(suffix.len())
+        || !page.strokes[intent.stroke_count..].iter().eq(suffix.iter().copied())
+    {
+        return Err("page capture target does not match journal suffix".into());
+    }
+    page.strokes.truncate(intent.stroke_count);
+    if snapshot_hash(&target)? != base.target_sha256 {
+        return Err("page capture projection does not match original baseline".into());
+    }
+    let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
+    if identity.notebook_id(&intent.notebook_local) != Some(intent.notebook_id)
+        || identity.page_id(&intent.notebook_local, &intent.page_local) != Some(intent.page_id)
+    {
+        return Err("page capture identity binding changed".into());
+    }
+    let mut actual = crate::sync_local::build_snapshot_v2_read_only(root, &identity)?;
+    let page = capture_page(&mut actual, &intent)?;
+    let count = page.strokes.len().checked_sub(intent.stroke_count)
+        .ok_or("page capture local stroke prefix is missing")?;
+    if count > suffix.len()
+        || !page.strokes[intent.stroke_count..].iter().eq(suffix[..count].iter().copied())
+    {
+        return Err("page capture local strokes are not an exact journal prefix".into());
+    }
+    page.strokes.truncate(intent.stroke_count);
+    if snapshot_hash(&actual)? != base.target_sha256 {
+        return Err("page capture contains unrelated local changes".into());
+    }
+    let mut next = base.clone();
+    next.target_sha256 = target_hash;
+    next.journal_sha256 = journal_hash(dir)?;
+    next.next_client_seq = journal.next_client_seq();
+    next.finished = false;
+    let prior = read_apply(dir)?.ok_or("missing page capture apply baseline")?;
+    let mut completed = next.clone();
+    completed.finished = true;
+    if prior != *base && prior != next && prior != completed {
+        return Err("page capture apply marker changed".into());
+    }
+    let nb_dir = root.join("notebooks").join(&intent.notebook_local);
+    crate::sync_verified::permit_sync_mutations(|| {
+        load_existing_page(&nb_dir, &intent.page_local).map(|_| ())
+    })?;
+    write_json(dir, VERSIONED_APPLY_FILE, &next)?;
+    sync_directory(dir)?;
+    apply_locked(root, dir, device, None, &no_hook, journal)?;
+    fs::remove_file(dir.join(CAPTURE_FILE)).map_err(|e| e.to_string())?;
+    sync_directory(dir)
+}
+
+pub struct VersionedPageCapture {
+    root: PathBuf,
+    dir: PathBuf,
+    device: DeviceGeometry,
+    journal: VersionedJournal,
+    store: FsPageStore,
+    notebook_id: NotebookId,
+    page_id: PageId,
+    used: BTreeSet<StrokeId>,
+    pressure_supported: bool,
+    faulted: bool,
+}
+
+impl VersionedPageCapture {
+    pub fn open(
+        root: &Path,
+        dir: &Path,
+        device: DeviceGeometry,
+        notebook_local: &str,
+        page_local: &str,
+    ) -> Result<Self, String> {
+        let journal = open_migrated(root, dir)?;
+        resume_apply(root, dir, device, None, &journal)?;
+        apply_locked(root, dir, device, None, &no_hook, &journal)?;
+        let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
+        let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if record.snapshot_version != 2 {
+            return Err("page capture requires confirmed V2 activation".into());
+        }
+        let cached: CachedAuthoring = read_json(&dir.join(AUTHORING_FILE))?;
+        if cached.v != 1 || cached.checkpoint_sha256 != sha256_hex(&raw)
+            || !cached.accept_nested_folders
+        {
+            return Err("page capture requires matching enabled capabilities".into());
+        }
+        let confirmed = confirmed_from_checkpoint(&journal, &record)?;
+        let ProjectionState::V2(projected) = journal.project(&confirmed, record.through)?.state else {
+            return Err("page capture requires V2 projection".into());
+        };
+        let mut used = projected.history().known_roots.clone();
+        used.extend(projected.history().deleted_strokes.iter().copied());
+        let snapshot = projected.snapshot().map_err(|e| e.to_string())?;
+        used.extend(snapshot.notebooks.iter().flat_map(|n| &n.pages)
+            .flat_map(|p| &p.strokes).map(|s| s.stroke_id));
+        let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
+        let notebook_id = identity.notebook_id(notebook_local).ok_or("unbound capture notebook")?;
+        let page_id = identity.page_id(notebook_local, page_local).ok_or("unbound capture page")?;
+        let page = snapshot.notebooks.iter().find(|n| n.notebook_id == notebook_id)
+            .and_then(|n| n.pages.iter().find(|p| p.page_id == page_id))
+            .ok_or("capture page missing from verified projection")?;
+        let stroke_count = page.strokes.len();
+        let pressure_supported = page.render.pressure.is_some();
+        let baseline = read_apply(dir)?.ok_or("missing completed capture baseline")?;
+        if !baseline.finished || baseline.next_client_seq.is_none() {
+            return Err("page capture baseline is incomplete or exhausted".into());
+        }
+        let nb_dir = root.join("notebooks").join(notebook_local);
+        let (store, _) = crate::sync_verified::permit_sync_mutations(|| {
+            load_existing_page(&nb_dir, page_local)
+        })?;
+        for local in store.ids_ever_used() {
+            used.insert(crate::sync_local::kindle_global_stroke_id(page_id, local)?);
+        }
+        let intent = CaptureIntent {
+            v: 1,
+            baseline,
+            journal_len: fs::metadata(dir.join(OUTBOX_FILE)).map_err(|e| e.to_string())?.len(),
+            notebook_id,
+            page_id,
+            notebook_local: notebook_local.to_owned(),
+            page_local: page_local.to_owned(),
+            stroke_count,
+        };
+        write_json(dir, CAPTURE_FILE, &intent)?;
+        sync_directory(dir)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            dir: dir.to_path_buf(),
+            device,
+            journal,
+            store,
+            notebook_id,
+            page_id,
+            used,
+            pressure_supported,
+            faulted: false,
+        })
+    }
+
+    pub fn append_stroke(
+        &mut self,
+        operation_id: OperationId,
+        stroke: &Stroke,
+    ) -> Result<(), String> {
+        self.append_with_hook(operation_id, stroke, &no_hook)
+    }
+
+    fn append_with_hook(
+        &mut self,
+        operation_id: OperationId,
+        stroke: &Stroke,
+        hook: Hook<'_>,
+    ) -> Result<(), String> {
+        if self.faulted {
+            return Err("page capture must be reopened for recovery".into());
+        }
+        if !stroke.finished {
+            return Err("cannot capture an unfinished stroke".into());
+        }
+        let id = crate::sync_local::kindle_global_stroke_id(self.page_id, stroke.id.as_str())?;
+        if self.used.contains(&id) {
+            return Err("capture stroke identity already used".into());
+        }
+        let style = match stroke.brush.as_deref() {
+            None | Some(STYLE_LEGACY_FIXED_V1) => StrokeStyle::LegacyFixedV1,
+            Some(STYLE_PRESSURE_WIDTH_V1) if self.pressure_supported => StrokeStyle::PressureWidthV1,
+            _ => return Err("unsupported capture stroke style".into()),
+        };
+        let epoch = self.journal.epoch();
+        let envelope = SyncEnvelopeV2 {
+            v: 2,
+            operation_id,
+            library_id: epoch.library_id,
+            replica_id: epoch.replica_id,
+            client_seq: self.journal.next_client_seq().ok_or("capture sequence exhausted")?,
+            operation: SyncOperationV2::Legacy {
+                operation: SyncOperationV1::AddStroke {
+                    notebook_id: self.notebook_id,
+                    page_id: self.page_id,
+                    stroke: SyncStroke {
+                        stroke_id: id,
+                        root_id: id,
+                        style,
+                        points: stroke.points.iter().map(|p| SyncPoint::new(p.x, p.y, p.pressure)).collect(),
+                    },
+                },
+            },
+        };
+        let bytes = envelope.to_canonical_bytes().map_err(|e| e.to_string())?;
+        if bytes.len() + 16 > MAX_BATCH_BYTES {
+            return Err("captured stroke exceeds upload byte limit".into());
+        }
+        self.faulted = true;
+        self.journal.append_operation(&bytes, false)?;
+        hook("after_capture_journal")?;
+        crate::sync_verified::permit_sync_mutations(|| {
+            self.store.append_committed_stroke(stroke)
+        })?;
+        hook("after_capture_local")?;
+        self.used.insert(id);
+        self.faulted = false;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        let Self { root, dir, device, journal, store, faulted, .. } = self;
+        drop(store);
+        if faulted {
+            return Err("page capture requires reopening for recovery".into());
+        }
+        recover_capture(&root, &dir, device, &journal)
+    }
 }
 
 #[cfg(test)]
