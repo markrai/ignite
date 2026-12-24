@@ -286,11 +286,13 @@ Usage:
              [--fb /dev/fb0] [--input /dev/input/stylus]
 
 Options:
-  --nested-sync-maintenance migrate|sync|apply|author --data-dir PATH --sync-dir PATH
-                        Developer-only offline maintenance; requires stopped ordinary runtime.
-                        sync/apply/author require --width N --height N --stride N.
-                        author also requires --operation-file PATH (JSON).
+  --nested-sync-maintenance migrate|sync|apply|author|author-offline
+                             --data-dir PATH --sync-dir PATH
+                        Developer-only maintenance; requires stopped ordinary runtime.
+                        Except migrate, requires --width N --height N --stride N.
+                        Both author actions require --operation-file PATH (JSON).
                         migrate/sync/author use the existing bound sync config.json.
+                        author-offline requires an already verified active V2 head.
                         Never releases the migration hold.
   --storage-capabilities
                         Emit the compiled canonical storage declaration and exit without

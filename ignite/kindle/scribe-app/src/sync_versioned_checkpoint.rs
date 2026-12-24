@@ -42,10 +42,8 @@ struct Head {
     snapshot_version: u32,
     nested_folders_active: bool,
     accept_nested_folders: bool,
-    #[serde(rename = "accept_set_page_background")]
-    _accept_set_page_background: bool,
-    #[serde(rename = "accept_replace_stroke_lineages")]
-    _accept_replace_stroke_lineages: bool,
+    accept_set_page_background: bool,
+    accept_replace_stroke_lineages: bool,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +101,20 @@ struct Verified {
     checkpoint: VerifiedCheckpoint,
     receipts: Vec<Receipt>,
     accept_nested_folders: bool,
+    accept_set_page_background: bool,
+    accept_replace_stroke_lineages: bool,
+}
+
+const AUTHORING_FILE: &str = "versioned-authoring-v1.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedAuthoring {
+    v: u32,
+    checkpoint_sha256: Sha256Hex,
+    accept_nested_folders: bool,
+    accept_set_page_background: bool,
+    accept_replace_stroke_lineages: bool,
 }
 
 pub struct VersionedCatchUp {
@@ -209,6 +221,8 @@ fn fetch(
         checkpoint: replay.finish().map_err(|e| e.to_string())?,
         receipts,
         accept_nested_folders: head.accept_nested_folders,
+        accept_set_page_background: head.accept_set_page_background,
+        accept_replace_stroke_lineages: head.accept_replace_stroke_lineages,
     })
 }
 
@@ -315,6 +329,11 @@ fn publish(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
+    match fs::remove_file(dir.join(AUTHORING_FILE)) {
+        Ok(()) => sync_directory(dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     for (client, op, server) in recovered {
         journal.acknowledge(client, op, server)?;
     }
@@ -324,6 +343,15 @@ fn publish(
     fs::File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
+    let cached = CachedAuthoring {
+        v: 1,
+        checkpoint_sha256: sha256_hex(&fs::read(&path).map_err(|e| e.to_string())?),
+        accept_nested_folders: verified.accept_nested_folders,
+        accept_set_page_background: verified.accept_set_page_background,
+        accept_replace_stroke_lineages: verified.accept_replace_stroke_lineages,
+    };
+    write_json(dir, AUTHORING_FILE, &cached)?;
+    sync_directory(dir)?;
     Ok(VersionedCatchUp {
         through: record.through,
         accept_nested_folders: verified.accept_nested_folders,
@@ -517,10 +545,10 @@ fn journal_hash(dir: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn projected_target(
+fn confirmed_from_checkpoint(
     journal: &VersionedJournal,
     record: &DurableCheckpoint,
-) -> Result<SyncSnapshotV2, String> {
+) -> Result<ProjectionState, String> {
     let epoch = journal.epoch();
     if record.v != 1
         || record.library_id != epoch.library_id
@@ -567,12 +595,24 @@ fn projected_target(
     {
         return Err("checkpoint requires verified ACK recovery before materialization".into());
     }
-    match journal.project(&state, record.through)?.state {
+    Ok(state)
+}
+
+fn projection_snapshot(state: ProjectionState) -> Result<SyncSnapshotV2, String> {
+    match state {
         ProjectionState::V1(state) => {
             SyncSnapshotV2::from_v1(state.snapshot).map_err(|e| e.to_string())
         }
         ProjectionState::V2(state) => state.snapshot().map_err(|e| e.to_string()),
     }
+}
+
+fn projected_target(
+    journal: &VersionedJournal,
+    record: &DurableCheckpoint,
+) -> Result<SyncSnapshotV2, String> {
+    let confirmed = confirmed_from_checkpoint(journal, record)?;
+    projection_snapshot(journal.project(&confirmed, record.through)?.state)
 }
 
 fn actual_hash(root: &Path) -> Result<Sha256Hex, String> {
@@ -993,6 +1033,142 @@ pub fn author_folder(
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfflineAuthorResult {
+    Materialized,
+    AlreadyJournaled,
+    JournaledNeedsRecovery(String),
+}
+
+fn cached_authoring(
+    dir: &Path,
+    checkpoint_bytes: &[u8],
+    operation: &SyncOperationV2,
+) -> Result<CachedAuthoring, String> {
+    let cached: CachedAuthoring = read_json(&dir.join(AUTHORING_FILE))?;
+    if cached.v != 1
+        || cached.checkpoint_sha256 != sha256_hex(checkpoint_bytes)
+        || !cached.accept_nested_folders
+    {
+        return Err("offline authoring requires a matching enabled verified head".into());
+    }
+    if let SyncOperationV2::Legacy { operation } = operation {
+        match operation {
+            SyncOperationV1::SetPageBackground { .. } if !cached.accept_set_page_background => {
+                return Err("verified head does not accept page background operations".into());
+            }
+            SyncOperationV1::ReplaceStrokeLineages { .. }
+                if !cached.accept_replace_stroke_lineages =>
+            {
+                return Err("verified head does not accept stroke lineage replacement".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(cached)
+}
+
+fn known_operation(
+    journal: &VersionedJournal,
+    id: OperationId,
+    operation: &SyncOperationV2,
+) -> Result<bool, String> {
+    let known = journal
+        .accepted()
+        .iter()
+        .map(|accepted| &accepted.op)
+        .chain(journal.pending().iter())
+        .find(|op| op.envelope.operation_id == id);
+    let Some(known) = known else {
+        return Ok(false);
+    };
+    let mut candidate = known.envelope.clone();
+    candidate.operation = operation.clone();
+    if candidate.to_canonical_bytes().map_err(|e| e.to_string())? != known.bytes {
+        return Err("operation ID already journaled with different canonical bytes".into());
+    }
+    Ok(true)
+}
+
+fn author_offline_with_hook(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    operation_id: OperationId,
+    operation: SyncOperationV2,
+    hook: Hook<'_>,
+) -> Result<OfflineAuthorResult, String> {
+    let mut journal = open_migrated(root, dir)?;
+    resume_apply(root, dir, device, None, &journal)?;
+    apply_locked(root, dir, device, None, &no_hook, &journal)?;
+    if known_operation(&journal, operation_id, &operation)? {
+        return Ok(OfflineAuthorResult::AlreadyJournaled);
+    }
+    let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
+    let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if record.snapshot_version != 2 {
+        return Err("offline authoring requires confirmed V2 activation".into());
+    }
+    cached_authoring(dir, &raw, &operation)?;
+    let confirmed = confirmed_from_checkpoint(&journal, &record)?;
+    let head = AuthoringHead {
+        protocol_version: 2,
+        snapshot_version: 2,
+        nested_folders_active: true,
+        accept_nested_folders: true,
+    };
+    let bytes = journal.prepare_operation(
+        &confirmed,
+        record.through,
+        head,
+        operation_id,
+        operation,
+    )?;
+    if bytes.len() + 16 > MAX_BATCH_BYTES {
+        return Err("offline operation exceeds upload byte limit".into());
+    }
+    let ProjectionState::V2(projected) = journal.project(&confirmed, record.through)?.state else {
+        return Err("offline authoring projection is not V2".into());
+    };
+    let envelope = SyncEnvelopeV2::parse(&bytes).map_err(|e| e.to_string())?;
+    let target = projected
+        .apply(&envelope)
+        .map_err(|e| e.to_string())?
+        .0
+        .snapshot()
+        .map_err(|e| e.to_string())?;
+    let blobs = dir.join(BLOB_DIR);
+    let materializer = LocalMaterializer {
+        library_root: root,
+        device,
+        blob_dir: &blobs,
+        hook: &no_hook,
+        scope: None,
+    };
+    preflight_backgrounds(&materializer, &target, None)?;
+    drop(target);
+    drop(record);
+    drop(raw);
+    drop(confirmed);
+    journal.append_operation(&bytes, false)?;
+    let result = hook("after_offline_author_journal")
+        .and_then(|()| apply_locked(root, dir, device, None, hook, &journal));
+    match result {
+        Ok(_) => Ok(OfflineAuthorResult::Materialized),
+        Err(error) => Ok(OfflineAuthorResult::JournaledNeedsRecovery(error)),
+    }
+}
+
+pub fn author_offline(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    operation_id: OperationId,
+    operation: SyncOperationV2,
+) -> Result<OfflineAuthorResult, String> {
+    author_offline_with_hook(root, dir, device, operation_id, operation, &no_hook)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1285,6 +1461,8 @@ mod tests {
                     checkpoint,
                     receipts: Vec::new(),
                     accept_nested_folders: true,
+                    accept_set_page_background: false,
+                    accept_replace_stroke_lineages: false,
                 },
             )
             .unwrap();
@@ -1448,6 +1626,8 @@ mod tests {
             checkpoint: replay.finish().unwrap(),
             receipts,
             accept_nested_folders: enabled,
+            accept_set_page_background: false,
+            accept_replace_stroke_lineages: false,
         }
     }
 
