@@ -1,4 +1,6 @@
-import { VersionedSyncSession } from "../src/replica/coordinator";
+import { VersionedSyncSession, versionedAutoSyncDelay, versionedTransient } from "../src/replica/coordinator";
+import { ApiError } from "../src/api/readOnlyApi";
+import { displayProjection, legacyOperation } from "../src/model/nestedFolders";
 import type { FetchLike } from "../src/api/readOnlyApi";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
@@ -428,6 +430,102 @@ describe("explicit negotiated versioned session", () => {
     await session.retryAfterConflict();
     expect((await session.synchronize()).pending).toBe(0);
     expect(server.posts[1]).toBe(server.posts[0]);
+    await session.close();
+    store.close();
+  });
+});
+
+describe("automatic V2 runtime synchronization", () => {
+  it("does not schedule network work in active editor modes or on definitive refusal", () => {
+    const idle = { mode: "read" as const, busy: false, fault: false, transient: false, pending: 0, accepted: 0, gate: true };
+    expect(versionedAutoSyncDelay(idle)).toBe(15_000);
+    expect(versionedAutoSyncDelay({ ...idle, pending: 1 })).toBe(1_200);
+    expect(versionedAutoSyncDelay({ ...idle, accepted: 1 })).toBe(1_200);
+    expect(versionedAutoSyncDelay({ ...idle, pending: 1, gate: false })).toBe(15_000);
+    expect(versionedAutoSyncDelay({ ...idle, mode: "ink", pending: 1 })).toBeNull();
+    expect(versionedAutoSyncDelay({ ...idle, mode: "type", pending: 1 })).toBeNull();
+    expect(versionedAutoSyncDelay({ ...idle, busy: true })).toBeNull();
+    expect(versionedAutoSyncDelay({ ...idle, fault: true })).toBeNull();
+    expect(versionedAutoSyncDelay({ ...idle, fault: true, transient: true, pending: 1 })).toBe(15_000);
+    expect(versionedTransient(new ApiError(0, "The sync server is unreachable."))).toBe(true);
+    expect(versionedTransient(new ApiError(0, "Malformed negotiated library capabilities"))).toBe(false);
+  });
+
+  it("probes an unchanged verified head without replay and observes a disabled gate", async () => {
+    const { b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const requests: string[] = [];
+    const session = new VersionedSyncSession({
+      store, bridge: b, libraryId: LIB, token: null, requestActivation: true,
+      fetchFn: async (path, init) => {
+        requests.push(path);
+        return server.fetchFn(path, init);
+      },
+    });
+    await session.synchronize();
+    const row = await session.commit(nested);
+    server.expected.push(row);
+    const uploaded = await session.synchronize(false);
+    expect(uploaded.pending).toBe(0);
+    expect(uploaded.projection.snapshot_version).toBe(2);
+    requests.length = 0;
+    const idle = await session.synchronize(false);
+    expect(idle.projection.snapshot).toBe(uploaded.projection.snapshot);
+    expect(requests).toEqual([`/v1/libraries/${LIB}?protocol=2`]);
+    server.gate(false);
+    requests.length = 0;
+    expect((await session.synchronize(false)).head.accept_nested_folders).toBe(false);
+    expect(requests).toEqual([`/v1/libraries/${LIB}?protocol=2`]);
+    await expect(session.commit(nested)).rejects.toMatchObject({ code: "checkpoint_required" });
+    expect(server.posts).toHaveLength(1);
+    await session.close();
+    store.close();
+  });
+
+  it("durably projects V2 text and paper operations and replays their exact bytes", async () => {
+    const { b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const session = new VersionedSyncSession({
+      store, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    await session.synchronize();
+    const activation = await session.commit(nested);
+    server.expected.push(activation);
+    const initial = displayProjection((await session.synchronize()).projection);
+    const notebook = initial.notebooks.find((n) => n.pages.some((p) => p.background.kind === "blob"))!;
+    const page = notebook.pages.find((p) => p.background.kind === "blob")!;
+    const target = { notebook_id: notebook.notebook_id, page_id: page.page_id };
+    const text = {
+      text_id: b.mintId("text"), x: 1000, y: 2000, width: 5000, font_size: 340,
+      face: "default-sans-v1", content: "A note",
+    };
+    const queue = async (operation: Record<string, unknown>) => {
+      const row = await session.commit({ operation_id: b.mintId("operation"), operation: legacyOperation({ ...target, ...operation }) });
+      server.expected.push(row);
+      return row;
+    };
+    const view = async () => displayProjection((await session.currentView()).projection).notebooks
+      .find((n) => n.notebook_id === target.notebook_id)!.pages.find((p) => p.page_id === target.page_id)!;
+    await queue({ type: "add_text", text });
+    expect((await view()).texts).toEqual([text]);
+    const edited = { ...text, content: "Revised note" };
+    await queue({ type: "update_text", text: edited });
+    await queue({ type: "set_page_background", background: { kind: "blank" } });
+    const paper = await view();
+    expect(paper.background).toEqual({ kind: "blank" });
+    expect(paper.texts).toEqual([edited]);
+    expect(paper.render).toEqual(page.render);
+    expect(paper.strokes).toEqual(page.strokes);
+    expect(paper.links).toEqual(page.links);
+    await queue({ type: "delete_text", text_id: text.text_id });
+    expect((await view()).texts).toEqual([]);
+    const queued = (await store.versionedRows(LIB)).outbox;
+    expect(queued).toHaveLength(4);
+    const final = await session.synchronize(false);
+    expect(final.pending).toBe(0);
+    expect(server.posts.at(-1)).toBe(`{"envelopes":[${queued.map((r) => r.envelope).join(",")}]}`);
+    expect((await view()).background).toEqual({ kind: "blank" });
+    expect((await view()).texts).toEqual([]);
     await session.close();
     store.close();
   });

@@ -447,7 +447,8 @@ export function versionedConflict(error: unknown): boolean {
 
 export function versionedTransient(error: unknown): boolean {
   return error instanceof TransientError ||
-    (error instanceof ApiError && (error.status === 0 || error.status >= 500));
+    (error instanceof ApiError && (error.status >= 500 ||
+      (error.status === 0 && /unreachable|interrupted/i.test(error.message))));
 }
 
 export function versionedAutoSyncDelay(state: {

@@ -161,8 +161,20 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
     return !editor || (await editor.finalizeActive()) === "success";
   };
 
+  const finalizeTransition = async (): Promise<boolean> => {
+    if (!(await finalizeText())) return false;
+    if (uiMode === "type") {
+      setTextFontSize(DEFAULT_TEXT_SESSION_FONT_SIZE);
+      setUiMode("read");
+    }
+    return true;
+  };
+
   const sync = async (retry = false, automatic = false) => {
-    if (!(await finalizeText())) return;
+    const recoveringEditor = !automatic && fault !== null && uiMode === "type";
+    if (recoveringEditor) {
+      if (busyRef.current || drawing.current) return;
+    } else if (!(await finalizeTransition())) return;
     if (!active.current && !automatic) {
       busyRef.current = true;
       setBusy(true);
@@ -202,10 +214,11 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
       timer = setTimeout(tick, autoDelay);
     };
     timer = setTimeout(tick, autoDelay);
-    window.addEventListener("online", autoSync);
+    const online = () => autoSync();
+    window.addEventListener("online", online);
     return () => {
       clearTimeout(timer);
-      window.removeEventListener("online", autoSync);
+      window.removeEventListener("online", online);
     };
   }, [autoDelay, projectionVersion]);
 
@@ -228,19 +241,19 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
     run(async (current) => { await commitOne(current, operation, operationId); }, allowDrawing);
 
   const commitTransition = async (operation: VersionedOperation): Promise<boolean> => {
-    if (!(await finalizeText())) return false;
+    if (!(await finalizeTransition())) return false;
     return commit(operation);
   };
 
   const select = async (selection: Selection) => {
-    if (!(await finalizeText())) return;
+    if (!(await finalizeTransition())) return;
     setShown((prev) => prev ? { ...prev, selection } : null);
     setDrawer(false);
     recordNotebookAccess(selection.notebookId);
   };
 
   const leave = async (action: () => void) => {
-    if (!(await finalizeText())) return;
+    if (!(await finalizeTransition())) return;
     if ((shown?.state.pending ?? 0) > 0 && !window.confirm("Unsynced operations are saved on this browser. Leave this library?")) return;
     action();
   };
@@ -254,27 +267,27 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const mode = zoom && zoom.pageId === page?.page_id ? zoom.mode : FIT;
 
   const createNotebook = async (title: string, folderId: string | null, template: PageTemplate) => {
-    if (!(await finalizeText())) return false;
+    if (!(await finalizeTransition())) return false;
     return run(async (session) => {
-    const { background } = await publishTemplateBackground(template, blobApi);
-    if (active.current !== session) return;
-    const id = session.bridge.mintId("notebook");
-    const pageId = session.bridge.mintId("page");
-    const after = shown?.snapshot.notebooks.at(-1)?.notebook_id;
-    await commitOne(session, legacyOperation({
-      type: "create_notebook", notebook_id: id, title,
-      ...(after ? { after_notebook_id: after } : {}),
-      first_page: { page_id: pageId, background, render: session.bridge.createNotebookRender() },
-    }));
-    if (folderId) {
-      try {
-        await commitOne(session, legacyOperation({ type: "set_notebook_folder", notebook_id: id, folder_id: folderId }));
-      } catch (e) {
-        if (active.current === session) setNotice("Notebook created in Home, but filing failed: " + describe(e));
+      const { background } = await publishTemplateBackground(template, blobApi);
+      if (active.current !== session) return;
+      const id = session.bridge.mintId("notebook");
+      const pageId = session.bridge.mintId("page");
+      const after = shown?.snapshot.notebooks.at(-1)?.notebook_id;
+      await commitOne(session, legacyOperation({
+        type: "create_notebook", notebook_id: id, title,
+        ...(after ? { after_notebook_id: after } : {}),
+        first_page: { page_id: pageId, background, render: session.bridge.createNotebookRender() },
+      }));
+      if (folderId) {
+        try {
+          await commitOne(session, legacyOperation({ type: "set_notebook_folder", notebook_id: id, folder_id: folderId }));
+        } catch (e) {
+          if (active.current === session) setNotice("Notebook created in Home, but filing failed: " + describe(e));
+        }
       }
-    }
-    if (active.current !== session) return;
-    setShown((prev) => prev ? { ...prev, selection: { notebookId: id, pageId } } : null);
+      if (active.current !== session) return;
+      setShown((prev) => prev ? { ...prev, selection: { notebookId: id, pageId } } : null);
     });
   };
 
@@ -302,7 +315,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
     onProgress?: (done: number, total: number) => void;
     isCancelled?: () => boolean;
   }): Promise<boolean> => {
-    if (!writable || !(await finalizeText())) return false;
+    if (!writable || !(await finalizeTransition())) return false;
     let ok = false;
     const completed = await run(async (session) => {
       const result = await publishThenChangePaper({
@@ -373,7 +386,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   };
 
   const insert = async () => {
-    if (!notebook || !page || !writable || !(await finalizeText())) return;
+    if (!notebook || !page || !writable || !(await finalizeTransition())) return;
     void run(async (session) => {
       const id = session.bridge.mintId("page");
       await commitOne(session, legacyOperation({
