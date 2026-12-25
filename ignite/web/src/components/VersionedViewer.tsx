@@ -1,24 +1,27 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { UnauthorizedError } from "../api/readOnlyApi";
 import type { BlobApi } from "../api/blobApi";
 import { libraryPrefs, recordNotebookAccess } from "../app/libraryPrefs";
 import type { FinishedStroke } from "../authoring/capture";
+import { DEFAULT_TEXT_SESSION_FONT_SIZE, stepTextFontSize } from "../authoring/textSession";
 import { ERASER_RADIUS } from "../model/generated/protocolConstants";
 import { displayProjection, legacyOperation } from "../model/nestedFolders";
 import { linkJumpLabel, preserveSelection, resolve, resolveLinkTarget, type Selection } from "../model/selection";
-import type { SnapshotNotebook, SyncSnapshotV1, SyncStroke } from "../model/types";
+import type { SnapshotNotebook, SyncSnapshotV1, SyncStroke, SyncText } from "../model/types";
 import { publishTemplateBackground } from "../paper/publishTemplateBackground";
+import { publishThenChangePaper, type PaperChangeScope } from "../paper/changePaperPublish";
 import type { PageTemplate } from "../paper/paperTemplates";
 import type { BlobCache } from "../rendering/background";
 import { zoomIn, zoomOut, type ZoomMode } from "../rendering/viewport";
-import { VersionedSyncSession, versionedUnauthorized, versionedConflict, type VersionedSessionState } from "../replica/coordinator";
+import { VersionedSyncSession, versionedUnauthorized, versionedConflict, versionedTransient, versionedAutoSyncDelay, type VersionedSessionState } from "../replica/coordinator";
 import { ReplicaStore } from "../replica/store";
 import { setReplicaTeardown, waitReplicaTeardown } from "../replica/teardown";
 import { loadBridge, type ProtocolBridge, type VersionedOperation } from "../wasm/bridge";
 import igniteLogo from "../assets/ignite.png";
 import { AppVersion } from "./AppVersion";
 import { NotebookSidebar } from "./NotebookSidebar";
-import { PageView, type EraseGesture } from "./PageView";
+import { PageView, type EraseGesture, type TypeSession } from "./PageView";
 import { ThemeToggle } from "./ThemeToggle";
 
 interface Props {
@@ -58,10 +61,14 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const [busy, setBusy] = useState(true);
   const [fault, setFault] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
+  const [transient, setTransient] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [shown, setShown] = useState<Shown | null>(null);
   const [drawer, setDrawer] = useState(false);
-  const [writing, setWriting] = useState(false);
+  const [uiMode, setUiMode] = useState<"read" | "ink" | "type">("read");
+  const [textFontSize, setTextFontSize] = useState(DEFAULT_TEXT_SESSION_FONT_SIZE);
+  const typeSession = useRef<TypeSession | null>(null);
   const [tool, setTool] = useState<"pen" | "eraser">("pen");
   const [zoom, setZoom] = useState<{ pageId: string; mode: ZoomMode } | null>(null);
   const prefs = libraryPrefs();
@@ -83,6 +90,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
     else {
       setFault(describe(error));
       setConflict(versionedConflict(error));
+      setTransient(versionedTransient(error));
     }
   }, [onUnauthorized]);
 
@@ -121,7 +129,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
         store?.close();
       }).catch(() => store?.close()));
     };
-  }, [libraryId, token, report, show]);
+  }, [libraryId, token, report, show, attempt]);
 
   const run = async (work: (current: ActiveSession) => Promise<void>, allowDrawing = false, fatal = false): Promise<boolean> => {
     const current = active.current;
@@ -146,25 +154,85 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
     }
   };
 
-  const sync = async (retry = false) => {
+  const finalizeText = async (): Promise<boolean> => {
+    if (busyRef.current || drawing.current) return false;
+    if (uiMode !== "type") return true;
+    const editor = typeSession.current;
+    return !editor || (await editor.finalizeActive()) === "success";
+  };
+
+  const finalizeTransition = async (): Promise<boolean> => {
+    if (!(await finalizeText())) return false;
+    if (uiMode === "type") {
+      setTextFontSize(DEFAULT_TEXT_SESSION_FONT_SIZE);
+      setUiMode("read");
+    }
+    return true;
+  };
+
+  const sync = async (retry = false, automatic = false) => {
+    const recoveringEditor = !automatic && fault !== null && uiMode === "type";
+    if (recoveringEditor) {
+      if (busyRef.current || drawing.current) return;
+    } else if (!(await finalizeTransition())) return;
+    if (!active.current && !automatic) {
+      busyRef.current = true;
+      setBusy(true);
+      setFault(null);
+      setConflict(false);
+      setTransient(false);
+      setAttempt((n) => n + 1);
+      return;
+    }
     await run(async ({ session }) => {
       if (retry) await session.retryAfterConflict();
-      const state = await session.synchronize();
+      const state = await session.synchronize(!automatic);
       if (active.current?.session !== session) return;
       show(state);
       setFault(null);
       setConflict(false);
+      setTransient(false);
     }, false, true);
   };
+
+  const autoSync = useEffectEvent(() => {
+    if (uiMode === "read" && !busyRef.current && !drawing.current && navigator.onLine !== false) {
+      void sync(false, true);
+    }
+  });
+  const autoDelay = versionedAutoSyncDelay({
+    mode: uiMode, busy, fault: fault !== null, transient,
+    pending: shown?.state.pending ?? 0, accepted: shown?.state.accepted ?? 0,
+    gate: shown?.state.head.accept_nested_folders ?? false,
+  });
+  const projectionVersion = shown?.version ?? 0;
+  useEffect(() => {
+    if (autoDelay === null) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      autoSync();
+      timer = setTimeout(tick, autoDelay);
+    };
+    timer = setTimeout(tick, autoDelay);
+    const online = () => autoSync();
+    window.addEventListener("online", online);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", online);
+    };
+  }, [autoDelay, projectionVersion]);
 
   const commitOne = async (current: ActiveSession, operation: VersionedOperation, operationId?: string) => {
     const row = await current.session.commit({ operation_id: operationId ?? current.bridge.mintId("operation"), operation });
     if (active.current !== current) return row;
     try {
-      show(await current.session.currentView());
+      const state = await current.session.currentView();
+      if (active.current === current) show(state);
     } catch (e) {
-      report(e);
-      setNotice("The operation was saved locally. Refresh before editing further.");
+      if (active.current === current) {
+        report(e);
+        setNotice("The operation was saved locally. Refresh before editing further.");
+      }
     }
     return row;
   };
@@ -172,15 +240,20 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const commit = (operation: VersionedOperation, operationId?: string, allowDrawing = false): Promise<boolean> =>
     run(async (current) => { await commitOne(current, operation, operationId); }, allowDrawing);
 
-  const select = (selection: Selection) => {
-    if (drawing.current || busyRef.current) return;
+  const commitTransition = async (operation: VersionedOperation): Promise<boolean> => {
+    if (!(await finalizeTransition())) return false;
+    return commit(operation);
+  };
+
+  const select = async (selection: Selection) => {
+    if (!(await finalizeTransition())) return;
     setShown((prev) => prev ? { ...prev, selection } : null);
     setDrawer(false);
     recordNotebookAccess(selection.notebookId);
   };
 
-  const leave = (action: () => void) => {
-    if (drawing.current || busyRef.current) return;
+  const leave = async (action: () => void) => {
+    if (!(await finalizeTransition())) return;
     if ((shown?.state.pending ?? 0) > 0 && !window.confirm("Unsynced operations are saved on this browser. Leave this library?")) return;
     action();
   };
@@ -193,27 +266,90 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const selection = shown?.selection;
   const mode = zoom && zoom.pageId === page?.page_id ? zoom.mode : FIT;
 
-  const createNotebook = (title: string, folderId: string | null, template: PageTemplate) => run(async (session) => {
-    const { background } = await publishTemplateBackground(template, blobApi);
-    if (active.current !== session) return;
-    const id = session.bridge.mintId("notebook");
-    const pageId = session.bridge.mintId("page");
-    const after = shown?.snapshot.notebooks.at(-1)?.notebook_id;
-    await commitOne(session, legacyOperation({
-      type: "create_notebook", notebook_id: id, title,
-      ...(after ? { after_notebook_id: after } : {}),
-      first_page: { page_id: pageId, background, render: session.bridge.createNotebookRender() },
-    }));
-    if (folderId) {
-      try {
-        await commitOne(session, legacyOperation({ type: "set_notebook_folder", notebook_id: id, folder_id: folderId }));
-      } catch (e) {
-        if (active.current === session) setNotice("Notebook created in Home, but filing failed: " + describe(e));
+  const createNotebook = async (title: string, folderId: string | null, template: PageTemplate) => {
+    if (!(await finalizeTransition())) return false;
+    return run(async (session) => {
+      const { background } = await publishTemplateBackground(template, blobApi);
+      if (active.current !== session) return;
+      const id = session.bridge.mintId("notebook");
+      const pageId = session.bridge.mintId("page");
+      const after = shown?.snapshot.notebooks.at(-1)?.notebook_id;
+      await commitOne(session, legacyOperation({
+        type: "create_notebook", notebook_id: id, title,
+        ...(after ? { after_notebook_id: after } : {}),
+        first_page: { page_id: pageId, background, render: session.bridge.createNotebookRender() },
+      }));
+      if (folderId) {
+        try {
+          await commitOne(session, legacyOperation({ type: "set_notebook_folder", notebook_id: id, folder_id: folderId }));
+        } catch (e) {
+          if (active.current === session) setNotice("Notebook created in Home, but filing failed: " + describe(e));
+        }
       }
-    }
-    if (active.current !== session) return;
-    setShown((prev) => prev ? { ...prev, selection: { notebookId: id, pageId } } : null);
-  });
+      if (active.current !== session) return;
+      setShown((prev) => prev ? { ...prev, selection: { notebookId: id, pageId } } : null);
+    });
+  };
+
+  const onTextCommit = (intent:
+    | { kind: "add" | "update"; text: SyncText; notebook_id: string; page_id: string }
+    | { kind: "delete"; text_id: string; notebook_id: string; page_id: string }
+  ): Promise<boolean> => {
+    if (!writable) return Promise.resolve(false);
+    const { notebook_id, page_id } = intent;
+    return commit(legacyOperation(intent.kind === "delete"
+      ? { type: "delete_text", notebook_id, page_id, text_id: intent.text_id }
+      : { type: intent.kind === "add" ? "add_text" : "update_text", notebook_id, page_id, text: intent.text }));
+  };
+
+  const switchMode = async (next: "read" | "ink" | "type") => {
+    if (!(await finalizeText())) return;
+    if (uiMode === "type" && next !== "type") setTextFontSize(DEFAULT_TEXT_SESSION_FONT_SIZE);
+    setUiMode(next);
+  };
+
+  const changePaper = async (args: {
+    notebook: SnapshotNotebook;
+    template: PageTemplate;
+    scope: PaperChangeScope;
+    onProgress?: (done: number, total: number) => void;
+    isCancelled?: () => boolean;
+  }): Promise<boolean> => {
+    if (!writable || !(await finalizeTransition())) return false;
+    let ok = false;
+    const completed = await run(async (session) => {
+      const result = await publishThenChangePaper({
+        ...args,
+        currentPageId: notebook?.notebook_id === args.notebook.notebook_id ? page?.page_id ?? null : args.notebook.pages[0]?.page_id ?? null,
+        blobApi,
+        stillValid: () => active.current === session,
+        setPageBackgroundAccepted: async () => {
+          try {
+            const state = await session.session.synchronize(false);
+            if (active.current !== session) return false;
+            show(state);
+            return state.head.accept_nested_folders && state.head.accept_set_page_background === true;
+          } catch (e) {
+            if (active.current === session) report(e);
+            return false;
+          }
+        },
+        commit: async (intent) => {
+          if (active.current !== session) return false;
+          try {
+            await commitOne(session, legacyOperation(intent));
+            return true;
+          } catch (e) {
+            if (active.current === session) report(e);
+            return false;
+          }
+        },
+      });
+      ok = result.ok;
+      if (active.current === session) setNotice(result.notice);
+    });
+    return completed && ok;
+  };
 
   const stroke = async (s: FinishedStroke): Promise<string | null> => {
     if (!writable || !notebook || !page) return null;
@@ -244,13 +380,13 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
 
   const undo = () => {
     const root = page?.strokes.at(-1)?.root_id;
-    if (writable && notebook && page && root) void commit(legacyOperation({
+    if (writable && notebook && page && root) void commitTransition(legacyOperation({
       type: "delete_stroke_lineage", notebook_id: notebook.notebook_id, page_id: page.page_id, root_id: root,
     }));
   };
 
-  const insert = () => {
-    if (!notebook || !page || !writable) return;
+  const insert = async () => {
+    if (!notebook || !page || !writable || !(await finalizeTransition())) return;
     void run(async (session) => {
       const id = session.bridge.mintId("page");
       await commitOne(session, legacyOperation({
@@ -264,11 +400,11 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const go = (delta: number) => {
     if (!current || !notebook) return;
     const target = notebook.pages[current.pageIndex + delta];
-    if (target) select({ notebookId: notebook.notebook_id, pageId: target.page_id });
+    if (target) void select({ notebookId: notebook.notebook_id, pageId: target.page_id });
   };
 
   const selectNotebook = (n: SnapshotNotebook) => {
-    if (n.pages[0]) select({ notebookId: n.notebook_id, pageId: n.pages[0].page_id });
+    if (n.pages[0]) void select({ notebookId: n.notebook_id, pageId: n.pages[0].page_id });
   };
 
   return (
@@ -297,14 +433,14 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
             onSelect={selectNotebook}
             readOnlyReason={busy ? "Working…" : reason}
             mintFolderId={() => active.current!.bridge.mintId("folder")}
-            commit={(intent) => commit(legacyOperation(intent))}
-            commitNested={(intent) => commit(intent)}
+            commit={(intent) => commitTransition(legacyOperation(intent))}
+            commitNested={commitTransition}
             createNotebook={createNotebook}
-            renameNotebook={(id, title) => commit(legacyOperation({ type: "rename_notebook", notebook_id: id, title }))}
-            deleteNotebook={(id) => commit(legacyOperation({ type: "delete_notebook", notebook_id: id }))}
+            renameNotebook={(id, title) => commitTransition(legacyOperation({ type: "rename_notebook", notebook_id: id, title }))}
+            deleteNotebook={(id) => commitTransition(legacyOperation({ type: "delete_notebook", notebook_id: id }))}
             canDeleteNotebook={shown.snapshot.notebooks.length > 1}
-            canChangePaper={false}
-            changePaper={async () => false}
+            canChangePaper={shown.state.head.accept_set_page_background === true}
+            changePaper={changePaper}
             sortMode={prefsState.sortMode}
             access={prefsState.access}
             onCycleSort={() => { prefs.cycleSortMode(); }}
@@ -317,11 +453,25 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
             blobs={blobs} mode={mode} version={shown.version}
             pendingCount={shown.state.pending} pendingOpIds={new Set(shown.state.pendingOperationIds)}
             onZoom={(m) => setZoom({ pageId: page.page_id, mode: m })}
-            writing={writing && writable && !busy} drawWithTouch tool={tool}
+            writing={uiMode === "ink" && writable && !busy} drawWithTouch tool={tool}
+            typing={uiMode === "type"}
+            textFontSize={textFontSize}
+            onTextFontSizeChange={setTextFontSize}
+            mintTextId={() => active.current!.bridge.mintId("text")}
+            onTextCommit={onTextCommit}
+            onTypeSession={(session) => { typeSession.current = session; }}
+            onActivateText={(text) => {
+              if (!writable || busyRef.current || drawing.current) return;
+              void (async () => {
+                flushSync(() => setUiMode("type"));
+                const opened = await typeSession.current?.edit(text);
+                if (opened === false) setUiMode("read");
+              })();
+            }}
             mintOperationId={() => active.current!.bridge.mintId("operation")}
             onStroke={stroke} onErase={erase} previewErase={previewErase}
             onDrawingChange={(v) => { drawing.current = v; }} onRefused={setNotice}
-            onLinkClick={(link) => { const target = resolveLinkTarget(shown.snapshot, link); if (target) select(target); }}
+            onLinkClick={(link) => { const target = resolveLinkTarget(shown.snapshot, link); if (target) void select(target); }}
             linkLabel={(link) => linkJumpLabel(shown.snapshot, link)}
           /> : <div className="center-screen">{busy ? "Verifying library…" : "No verified page available."}</div>}
         </main>
@@ -331,12 +481,22 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
           <button className="btn" disabled={busy || !current || current.pageIndex === 0} onClick={() => go(-1)} aria-label="Previous page">‹</button>
           <span className="page-label">{current ? `${current.pageIndex + 1} of ${current.notebook.pages.length}` : "—"}</span>
           <button className="btn" disabled={busy || !current || current.pageIndex + 1 >= current.notebook.pages.length} onClick={() => go(1)} aria-label="Next page">›</button>
-          <button className="btn" disabled={busy || !writable} aria-pressed={writing} onClick={() => { if (!drawing.current) setWriting((v) => !v); }}>Write</button>
-          {writing && <button className="btn" disabled={busy} onClick={() => { if (!drawing.current) setTool((t) => t === "pen" ? "eraser" : "pen"); }}>{tool === "pen" ? "Pen" : "Eraser"}</button>}
+          <button className="btn" disabled={busy || (!writable && uiMode !== "ink")} aria-pressed={uiMode === "ink"} onClick={() => void switchMode(uiMode === "ink" ? "read" : "ink")}>Write</button>
+          <button className="btn" disabled={busy || (!writable && uiMode !== "type")} aria-pressed={uiMode === "type"} onClick={() => void switchMode(uiMode === "type" ? "read" : "type")}>Type</button>
+          {uiMode === "ink" && <button className="btn" disabled={busy} onClick={() => { if (!drawing.current) setTool((t) => t === "pen" ? "eraser" : "pen"); }}>{tool === "pen" ? "Pen" : "Eraser"}</button>}
+          {uiMode === "type" && <><button className="btn" disabled={busy} aria-label="Smaller text" onClick={() => {
+            const next = stepTextFontSize(textFontSize, -1);
+            setTextFontSize(next);
+            typeSession.current?.setFontSize(next);
+          }}>A−</button><button className="btn" disabled={busy} aria-label="Larger text" onClick={() => {
+            const next = stepTextFontSize(textFontSize, 1);
+            setTextFontSize(next);
+            typeSession.current?.setFontSize(next);
+          }}>A+</button></>}
           <button className="btn" disabled={busy || !writable || !page?.strokes.length} onClick={undo}>Undo</button>
           <button className="btn" disabled={busy || !writable || !page} onClick={insert}>Insert page</button>
           <button className="btn" disabled={busy || !writable || !notebook || notebook.pages.length < 2} onClick={() => {
-            if (!drawing.current && notebook && page && window.confirm("Delete this page?")) void commit(legacyOperation({ type: "delete_page", notebook_id: notebook.notebook_id, page_id: page.page_id }));
+            if (!drawing.current && notebook && page && window.confirm("Delete this page?")) void commitTransition(legacyOperation({ type: "delete_page", notebook_id: notebook.notebook_id, page_id: page.page_id }));
           }}>Delete page</button>
         </div>
         <div className="zoom-group">
