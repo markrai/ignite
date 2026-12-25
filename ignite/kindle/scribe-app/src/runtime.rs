@@ -3813,7 +3813,8 @@ fn bootstrap_identity(
 
 fn link_authoring_identity(x: &UiExec<'_>) -> Result<sync_protocol::IdentityFileV1, String> {
     if x.ui.nested_folders {
-        crate::sync_local::read_identity(x.library.root())?.ok_or_else(|| "missing library identity".into())
+        crate::sync_local::read_identity(x.library.root())?
+            .ok_or_else(|| "missing library identity".into())
     } else {
         bootstrap_identity(x.library)
     }
@@ -3954,7 +3955,11 @@ fn confirm_page_link(
         return present_ui(x, ctrl, None);
     }
     if x.ui.nested_folders {
-        if !crate::link_picker::selected_target_is_live(x.library, target_nb_local, target_page_local) {
+        if !crate::link_picker::selected_target_is_live(
+            x.library,
+            target_nb_local,
+            target_page_local,
+        ) {
             x.ui.show_error("That page is no longer available.");
             return present_ui(x, ctrl, None);
         }
@@ -4135,12 +4140,20 @@ fn remove_page_link(
     let notebook_local = x.manifest.notebook_id.clone();
     if x.ui.nested_folders {
         let identity = link_authoring_identity(x)?;
-        let notebook_id = identity.notebook_id(&notebook_local).ok_or("missing notebook binding")?;
-        let page_id = identity.page_id(&notebook_local, &page_local).ok_or("missing page binding")?;
+        let notebook_id = identity
+            .notebook_id(&notebook_local)
+            .ok_or("missing notebook binding")?;
+        let page_id = identity
+            .page_id(&notebook_local, &page_local)
+            .ok_or("missing page binding")?;
         nested_edit_page(
             x,
             ctrl,
-            sync_protocol::SyncOperationV1::DeletePageLink { notebook_id, page_id, link_id },
+            sync_protocol::SyncOperationV1::DeletePageLink {
+                notebook_id,
+                page_id,
+                link_id,
+            },
         )?;
         return present_ui(x, ctrl, None);
     }
@@ -4297,13 +4310,22 @@ fn nested_apply_paper(
 ) -> Result<(), String> {
     let (root, dir, device) = nested_context(x)?;
     let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
-    let notebook_id = identity.notebook_id(&x.manifest.notebook_id).ok_or("missing notebook binding")?;
-    let page_id = identity.page_id(&x.manifest.notebook_id, page_local).ok_or("missing page binding")?;
-    let background = crate::sync_outbound::versioned_checkpoint::cache_local_background(&dir, pixels, device)?;
+    let notebook_id = identity
+        .notebook_id(&x.manifest.notebook_id)
+        .ok_or("missing notebook binding")?;
+    let page_id = identity
+        .page_id(&x.manifest.notebook_id, page_local)
+        .ok_or("missing page binding")?;
+    let background =
+        crate::sync_outbound::versioned_checkpoint::cache_local_background(&dir, pixels, device)?;
     nested_edit_page(
         x,
         ctrl,
-        sync_protocol::SyncOperationV1::SetPageBackground { notebook_id, page_id, background },
+        sync_protocol::SyncOperationV1::SetPageBackground {
+            notebook_id,
+            page_id,
+            background,
+        },
     )
 }
 
@@ -4335,14 +4357,23 @@ fn nested_sync_home(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), Str
     nested_reload(x)?;
     match result {
         Ok(report) => {
-            println!("nested_sync_complete through={} uploaded={} pending={} gate={}",
-                report.through, report.uploaded, report.pending, report.accept_nested_folders);
+            println!(
+                "nested_sync_complete through={} uploaded={} pending={} gate={}",
+                report.through, report.uploaded, report.pending, report.accept_nested_folders
+            );
             x.ui.show_modal(Modal::Notice {
-                heading: if report.accept_nested_folders { "Synchronization complete" } else { "Synchronization paused" }.into(),
+                heading: if report.accept_nested_folders {
+                    "Synchronization complete"
+                } else {
+                    "Synchronization paused"
+                }
+                .into(),
                 body: vec![format!("{} uploaded, {} pending.", report.uploaded, report.pending)],
             });
         }
-        Err(_) => x.ui.show_error("Sync could not finish. Saved changes are retained; try Sync again."),
+        Err(_) => {
+            x.ui.show_error("Sync could not finish. Saved changes are retained; try Sync again.")
+        }
     }
     present_ui(x, ctrl, None)
 }
