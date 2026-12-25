@@ -626,6 +626,28 @@ without legacy writes. Settings permit choosing the side-button action,
 but import, restore, software install and other unsupported actions remain
 fenced. Production activation is unchanged.
 
+### NF.5C.1 Kindle Home synchronization scheduling
+
+The held runtime schedules periodic Home checks, beginning after a
+15-second interval and only at an input-idle safe point. A read-only background head probe compares the published apply
+marker, checkpoint and capability binding. It does not acquire the
+capture lock or authorize any operation. Matching heads with no eligible
+queued work need no full replay or panel refresh. A changed head or enabled
+pending queue schedules the existing verified sync pass. Pending batches
+are checked again after 1.2 seconds; failures back off for 60 seconds.
+
+A full pass runs on a worker with a non-dismissible progress dialog and
+Home input fenced until the repository has been reloaded. No full pass
+starts with a bound capture, pen/finger contact, pending command, search
+editor or hidden display. A read-only probe already in flight may finish
+after leaving Home, but cannot materialize or author. Shutdown joins the
+workers before releasing the process singleton. On exit, cancellation is
+checked before replay GETs and uploads; a request already in progress
+or local materialization must finish safely. Long full passes may still
+delay opening a notebook or shutdown. Device responsiveness and memory
+have not yet been measured. The production migration hold stays
+in place.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a
@@ -666,6 +688,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2c.2b.2c: coordinated drained Kindle local metadata and replica epoch migration (this checkpoint).
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
-- NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
+- NF.5C.1: held automatic Home synchronization and qualification plan (this checkpoint).
+- NF.5C.2: execute [the qualification matrix](qa/nested-folders-qualification.md), resolve measured regressions and review production admission.
+- NF.5D: explicitly approved activation and release; no automatic migration.
 
 No production feature enablement or release version change is included in this checkpoint.

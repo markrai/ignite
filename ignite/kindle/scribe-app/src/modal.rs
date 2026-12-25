@@ -141,6 +141,7 @@ pub enum Modal {
         heading: String,
         body: Vec<String>,
     },
+    NestedSyncProgress,
     /// Jump / remove an explicit page link. Outside tap dismisses (no ink).
     LinkJump {
         link_id: sync_protocol::LinkId,
@@ -503,6 +504,12 @@ pub fn dialog_spec(modal: &Modal) -> Option<DialogSpec> {
                 },
             ],
             vertical: false,
+        },
+        Modal::NestedSyncProgress => DialogSpec {
+            heading: "Synchronizing".into(),
+            body: vec!["Checking the server and saving changes…".into()],
+            buttons: Vec::new(),
+            vertical: true,
         },
         Modal::Notice { heading, body } => DialogSpec {
             heading: heading.clone(),

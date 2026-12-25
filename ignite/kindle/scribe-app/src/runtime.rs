@@ -2649,6 +2649,7 @@ struct UiExec<'a> {
     /// Change Paper activation GET; completes off the UI thread (60s production deadline).
     paper_gate_job: &'a mut Option<PaperGateJob>,
     paper_gate_generation: &'a mut u64,
+    nested_sync: &'a mut NestedHomeSync,
     /// Software Update discovery job (Preferences); completes off the UI thread.
     update_check: &'a mut Option<UpdateCheckJob>,
     /// Software Update download+stage job; completes off the UI thread.
@@ -4330,8 +4331,58 @@ fn nested_apply_paper(
     )
 }
 
-fn nested_sync_home(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), String> {
+type NestedSyncResult =
+    Result<Result<crate::sync_outbound::versioned_checkpoint::VersionedSyncReport, String>, String>;
+
+struct NestedHomeSync {
+    next_probe: Instant,
+    probe: Option<thread::JoinHandle<Result<bool, String>>>,
+    probe_stale: bool,
+    worker: Option<(bool, thread::JoinHandle<NestedSyncResult>)>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn nested_sync_delay(pending: usize, enabled: bool, failed: bool) -> Duration {
+    if failed {
+        Duration::from_secs(60)
+    } else if pending > 0 && enabled {
+        Duration::from_millis(1200)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+impl NestedHomeSync {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_probe: now + nested_sync_delay(0, true, false),
+            probe: None,
+            probe_stale: false,
+            worker: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn shutdown(&mut self) -> bool {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(probe) = self.probe.take() {
+            let _ = probe.join();
+        }
+        self.worker
+            .take()
+            .is_none_or(|(_, worker)| matches!(worker.join(), Ok(Ok(_))))
+    }
+}
+
+fn start_nested_sync(
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+    manual: bool,
+) -> Result<(), String> {
     use crate::sync_outbound::{read_config, versioned_checkpoint};
+    if x.nested_sync.worker.is_some() {
+        return Ok(());
+    }
     if x.ui.view != AppView::Home || ctrl.store().is_bound() || !ctrl.is_idle() || ctrl.is_armed() {
         return Err("nested synchronization requires Home with capture closed".into());
     }
@@ -4339,47 +4390,143 @@ fn nested_sync_home(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), Str
     let cfg = match read_config(&dir) {
         Ok(cfg) => cfg,
         Err(_) => {
-            x.ui.show_error("The nested library has no valid sync configuration.");
-            return present_ui(x, ctrl, None);
+            x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, false, true);
+            if manual {
+                x.ui.show_error("The nested library has no valid sync configuration.");
+                return present_ui(x, ctrl, None);
+            }
+            return Ok(());
         }
     };
-    x.ui.show_modal(Modal::Notice {
-        heading: "Synchronizing".into(),
-        body: vec!["Checking the server and saving changes…".into()],
-    });
+    x.ui.show_modal(Modal::NestedSyncProgress);
     present_ui(x, ctrl, None)?;
-    let result = versioned_checkpoint::synchronize_once(&root, &dir, device, &cfg);
-    // A failed upload can follow a successful verified materialization, so never
-    // resume using the old in-memory repository. Recover the durable checkpoint.
-    if result.is_err() {
-        versioned_checkpoint::apply_checkpoint(&root, &dir, device, Some(&cfg))
-            .map_err(|e| format!("FATAL: nested sync recovery required: {e}"))?;
+    let cancel = Arc::clone(&x.nested_sync.cancel);
+    let spawned = thread::Builder::new()
+        .name("ignite-nested-sync".into())
+        .spawn(move || {
+            let result =
+                versioned_checkpoint::synchronize_cancellable(&root, &dir, device, &cfg, || {
+                    cancel.load(Ordering::SeqCst)
+                });
+            if result.is_err() && !cancel.load(Ordering::SeqCst) {
+                versioned_checkpoint::apply_checkpoint(&root, &dir, device, Some(&cfg))
+                    .map_err(|e| format!("FATAL: nested sync recovery required: {e}"))?;
+            }
+            Ok(result)
+        });
+    match spawned {
+        Ok(worker) => {
+            x.nested_sync.probe_stale = x.nested_sync.probe.is_some();
+            x.nested_sync.worker = Some((manual, worker));
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("nested_sync_spawn_failed detail={e}");
+            x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, false, true);
+            x.ui.modal = None;
+            if manual {
+                x.ui.show_error("Could not start synchronization.");
+            }
+            present_ui(x, ctrl, None)
+        }
     }
-    nested_reload(x)?;
-    match result {
-        Ok(report) => {
-            println!(
-                "nested_sync_complete through={} uploaded={} pending={} gate={}",
-                report.through, report.uploaded, report.pending, report.accept_nested_folders
-            );
-            x.ui.show_modal(Modal::Notice {
-                heading: if report.accept_nested_folders {
-                    "Synchronization complete"
-                } else {
-                    "Synchronization paused"
+}
+
+fn poll_nested_sync(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<bool, String> {
+    use crate::sync_outbound::{read_config, versioned_checkpoint};
+
+    if let Some((_, worker)) = &x.nested_sync.worker {
+        if !worker.is_finished() {
+            return Ok(false);
+        }
+        let (manual, worker) = x.nested_sync.worker.take().expect("finished sync worker");
+        let result = worker.join().map_err(|_| "nested sync worker panicked")??;
+        nested_reload(x)?;
+        x.ui.modal = None;
+        match result {
+            Ok(report) => {
+                println!(
+                    "nested_sync_complete through={} uploaded={} pending={} gate={}",
+                    report.through, report.uploaded, report.pending, report.accept_nested_folders
+                );
+                x.nested_sync.next_probe = Instant::now()
+                    + nested_sync_delay(report.pending, report.accept_nested_folders, false);
+                if manual {
+                    x.ui.show_modal(Modal::Notice {
+                        heading: if report.accept_nested_folders {
+                            "Synchronization complete"
+                        } else {
+                            "Synchronization paused"
+                        }
+                        .into(),
+                        body: vec![format!(
+                            "{} uploaded, {} pending.",
+                            report.uploaded, report.pending
+                        )],
+                    });
                 }
-                .into(),
-                body: vec![format!(
-                    "{} uploaded, {} pending.",
-                    report.uploaded, report.pending
-                )],
-            });
+            }
+            Err(_) => {
+                x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, false, true);
+                println!("nested_sync_incomplete saved_changes_retained=true");
+                if manual {
+                    x.ui.show_error(
+                        "Sync could not finish. Saved changes are retained; try Sync again.",
+                    );
+                }
+            }
         }
-        Err(_) => {
-            x.ui.show_error("Sync could not finish. Saved changes are retained; try Sync again.")
+        present_ui(x, ctrl, None)?;
+        return Ok(true);
+    }
+
+    if x.ui.view != AppView::Home
+        || x.ui.modal_open()
+        || x.ui.search_editor.is_some()
+        || ctrl.store().is_bound()
+    {
+        return Ok(false);
+    }
+
+    if x.nested_sync
+        .probe
+        .as_ref()
+        .is_some_and(|job| job.is_finished())
+    {
+        let job = x.nested_sync.probe.take().expect("finished head probe");
+        let stale = std::mem::take(&mut x.nested_sync.probe_stale);
+        let result = job.join();
+        if stale {
+            return Ok(false);
+        }
+        match result {
+            Ok(Ok(true)) => {
+                start_nested_sync(x, ctrl, false)?;
+                return Ok(x.nested_sync.worker.is_some());
+            }
+            Ok(Ok(false)) => {
+                x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, true, false);
+            }
+            _ => {
+                x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, false, true);
+            }
         }
     }
-    present_ui(x, ctrl, None)
+
+    if x.nested_sync.probe.is_none() && Instant::now() >= x.nested_sync.next_probe {
+        let (_, dir, _) = nested_context(x)?;
+        if let Ok(cfg) = read_config(&dir) {
+            match thread::Builder::new()
+                .name("ignite-nested-head".into())
+                .spawn(move || versioned_checkpoint::probe_home_sync(&dir, &cfg))
+            {
+                Ok(job) => x.nested_sync.probe = Some(job),
+                Err(e) => eprintln!("nested_head_probe_spawn_failed detail={e}"),
+            }
+        }
+        x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, false, true);
+    }
+    Ok(false)
 }
 
 fn nested_folder_command(
@@ -4564,6 +4711,12 @@ fn execute_ui_command(
     ctrl: &mut KindleCtrl,
 ) -> Result<(), String> {
     if x.ui.nested_folders {
+        if x.nested_sync.worker.is_some() {
+            return match cmd {
+                UiCommand::Redraw(_) => present_ui(x, ctrl, None),
+                _ => Ok(()),
+            };
+        }
         match cmd {
             UiCommand::GoHome => {
                 ctrl.store_mut_idle()
@@ -4577,7 +4730,7 @@ fn execute_ui_command(
                 );
                 return present_ui(x, ctrl, None);
             }
-            UiCommand::OpenSync => return nested_sync_home(x, ctrl),
+            UiCommand::OpenSync => return start_nested_sync(x, ctrl, true),
             UiCommand::OpenNotebook(id) => return nested_open_notebook(x, ctrl, &id),
             UiCommand::PrepareChangePaper { template, scope } => {
                 if !nested_paper_supported(ctrl) {
@@ -5684,6 +5837,7 @@ pub fn run_page_session(
     let mut paper_change_run: Option<PaperChangeRun> = None;
     let mut paper_gate_job: Option<PaperGateJob> = None;
     let mut paper_gate_generation: u64 = 0;
+    let mut nested_sync = NestedHomeSync::new(Instant::now());
     let mut update_check: Option<UpdateCheckJob> = None;
     let mut download_job: Option<UpdateDownloadJob> = None;
     // FT.4D.2b: experimental Ignite TV casting, application-scoped so a session outlives each
@@ -6059,6 +6213,7 @@ pub fn run_page_session(
                     paper_change_run: &mut paper_change_run,
                     paper_gate_job: &mut paper_gate_job,
                     paper_gate_generation: &mut paper_gate_generation,
+                    nested_sync: &mut nested_sync,
                     update_check: &mut update_check,
                     download_job: &mut download_job,
                     prefs_path: &prefs_path,
@@ -6359,6 +6514,38 @@ pub fn run_page_session(
             RESTART_REQUESTED.store(true, Ordering::SeqCst);
             stop.store(true, Ordering::SeqCst);
             continue;
+        }
+
+        if cfg.nested_capture
+            && structure_eligible
+            && pending_ui.is_none()
+            && !finger_down
+            && !orient.presents_blocked()
+            && touch.as_ref().is_none_or(|(pump, _)| pump.backlog() == 0)
+            && crate::input_lag::inbound_may_run(
+                src.tool_in_proximity(),
+                ctrl.transport().now_us().saturating_sub(last_stylus_us),
+                src.backlog(),
+            )
+        {
+            match poll_nested_sync(&mut ui_exec!(), &mut ctrl) {
+                Ok(true) => {
+                    touch_arb.cancel();
+                    stale_input.arm(
+                        src.backlog(),
+                        touch.as_ref().map_or(0, |(pump, _)| pump.backlog()),
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("error: nested sync completion: {e}");
+                    let (_c, safe, disarm_fail) = finish_shutdown(&mut ctrl, false);
+                    shutdown_safe = safe;
+                    stylus_mode_disarm_failed = disarm_fail;
+                    break 1;
+                }
+            }
         }
 
         if structure_eligible && pending_ui.is_none() && paper_gate_job.is_some() {
@@ -7591,6 +7778,8 @@ pub fn run_page_session(
     let final_active = ctrl.session.page_id().to_string();
     let pump_max_backlog = src.max_backlog() as u64;
     drop(src);
+    drop(touch);
+    let nested_sync_shutdown_failed = !nested_sync.shutdown();
     crate::launch_diag::live().emit_stats_at_shutdown();
     println!("eviocgrab=released");
 
@@ -7789,6 +7978,7 @@ pub fn run_page_session(
         false
     };
     if capture_failed
+        || nested_sync_shutdown_failed
         || orient.fenced()
         || !shutdown_safe
         || stylus_mode_disarm_failed
@@ -7823,6 +8013,9 @@ fn resolve_ui_input(
     page_id: &str,
     now_ms: u64,
 ) -> UiCommand {
+    if matches!(ui.modal, Some(Modal::NestedSyncProgress)) {
+        return UiCommand::None;
+    }
     let cards = home_cards(library);
     refresh_folder_view(ui, folders, library);
     let notebook_ctx = if ui.view == AppView::Notebook {
@@ -7999,6 +8192,24 @@ mod dev_trigger_tests {
         args.push("--display-events-stdin".into());
         assert!(default_config(8000, false, &args).is_err());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn nested_sync_schedule_and_progress_modal_are_bounded() {
+        assert_eq!(nested_sync_delay(0, true, false), Duration::from_secs(15));
+        assert_eq!(
+            nested_sync_delay(3, true, false),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(nested_sync_delay(3, false, false), Duration::from_secs(15));
+        assert_eq!(nested_sync_delay(3, true, true), Duration::from_secs(60));
+        let now = Instant::now();
+        let mut jobs = NestedHomeSync::new(now);
+        assert_eq!(jobs.next_probe, now + Duration::from_secs(15));
+        assert!(jobs.shutdown());
+        assert!(jobs.cancel.load(Ordering::SeqCst));
+        let spec = crate::modal::dialog_spec(&Modal::NestedSyncProgress).unwrap();
+        assert!(spec.buttons.is_empty());
     }
 
     #[test]
