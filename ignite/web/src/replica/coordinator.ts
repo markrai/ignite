@@ -576,6 +576,13 @@ export class VersionedSyncSession {
     });
   }
 
+  currentView(): Promise<VersionedSessionState> {
+    return this.serial(async () => {
+      if (!this.head) throw new StoreError("checkpoint_required", "Refresh the verified session first.");
+      return this.view(this.head);
+    });
+  }
+
   async retryAfterConflict(): Promise<void> {
     await this.serial(async () => {
       this.head = null;

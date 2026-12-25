@@ -13,6 +13,7 @@ import { ProtocolViolation, validateTitle } from "../model/validate";
 import { changePaperTargets, PaperChangeRun, targetsIncludeCustomPaper, type PaperChangeScope } from "../paper/changePaperPublish";
 import { PAGE_TEMPLATE_CHOICES, pageTemplateLabel, type PageTemplate } from "../paper/paperTemplates";
 import type { FolderIntent } from "../replica/store";
+import { folderLabel, folderPath, moveTargets, MAX_FOLDER_DEPTH, type NestedFolderIntent } from "../model/nestedFolders";
 import { FolderIcon, ListSortDescendingIcon, NotebookIcon } from "./Icons";
 
 interface Props {
@@ -28,6 +29,8 @@ interface Props {
   mintFolderId: () => string;
   /** Queue one folder operation; resolves false when nothing was queued. */
   commit: (intent: FolderIntent) => Promise<boolean>;
+  commitNested?: (intent: NestedFolderIntent) => Promise<boolean>;
+  canChangePaper?: boolean;
   createNotebook: (title: string, folderId: string | null, template: PageTemplate) => Promise<boolean>;
   changePaper: (args: {
     notebook: SnapshotNotebook;
@@ -46,7 +49,8 @@ interface Props {
 }
 
 type Dialog =
-  | { kind: "name"; heading: string; submit: string; initial: string; folderId: string | null }
+  | { kind: "name"; heading: string; submit: string; initial: string; folderId: string | null; parentId?: string }
+  | { kind: "move-folder"; folder: SnapshotFolder }
   | { kind: "folder-menu"; folder: SnapshotFolder }
   | { kind: "notebook-menu"; notebook: SnapshotNotebook; folderId: string | null }
   | { kind: "pick"; notebook: SnapshotNotebook; exclude: string | null }
@@ -73,6 +77,8 @@ export function NotebookSidebar({
   readOnlyReason,
   mintFolderId,
   commit,
+  commitNested,
+  canChangePaper = true,
   createNotebook,
   changePaper,
   renameNotebook,
@@ -127,7 +133,8 @@ export function NotebookSidebar({
   );
 
   const selectedFolder = membership.get(selectedId);
-  const isOpen = (id: string) => expandedBy.get(id) ?? id === selectedFolder;
+  const selectedPath = selectedFolder ? folderPath(folders, selectedFolder).map((f) => f.folder_id) : [];
+  const isOpen = (id: string) => expandedBy.get(id) ?? selectedPath.includes(id);
   const toggle = (id: string) => setExpandedBy((m) => new Map(m).set(id, !isOpen(id)));
 
   const run = async (intent: FolderIntent) => {
@@ -167,6 +174,39 @@ export function NotebookSidebar({
         </button>
       </li>
     );
+  };
+
+  const childrenOf = (parent?: string) => members.folders.filter((f) => f.parent_folder_id === parent);
+  const runNested = async (intent: NestedFolderIntent) => {
+    setDialog(null);
+    await commitNested?.(intent);
+  };
+
+  const folderRow = (f: SnapshotFolder): React.ReactNode => {
+          const list = members.byFolder.get(f.folder_id) ?? [];
+          const children = childrenOf(f.folder_id);
+          const expanded = isOpen(f.folder_id);
+          return (
+            <li key={f.folder_id} className="folder" data-testid="folder-item" data-folder-id={f.folder_id}>
+              <div className="folder-row">
+                <button className="folder-toggle" aria-expanded={expanded} data-testid="folder-toggle" onClick={() => toggle(f.folder_id)}>
+                  <span className="folder-title"><span className="row-icon" aria-hidden><FolderIcon /></span> {f.title}</span>
+                  <span className="notebook-pages">{children.length ? `${children.length} F / ${list.length} N` : list.length}</span>
+                </button>
+                <button className="btn subtle row-menu" aria-label={`${f.title} folder options`} data-testid="folder-menu" disabled={!editable} title={readOnlyReason ?? undefined} onClick={() => setDialog({ kind: "folder-menu", folder: f })}>⋯</button>
+              </div>
+              {expanded && (
+                <ul className="folder-notebooks">
+                  {children.map(folderRow)}
+                  {list.length === 0 && children.length === 0 ? (
+                    <li className="folder-empty">
+                      {editable ? <button className="btn subtle" data-testid="folder-new-notebook" onClick={() => setDialog({ kind: "select-paper", folderId: f.folder_id, titleDefault: `Notebook ${notebooks.length + 1}` })}>+ Notebook</button> : "Empty"}
+                    </li>
+                  ) : list.map((n) => notebookRow(n, f.folder_id))}
+                </ul>
+              )}
+            </li>
+          );
   };
 
   return (
@@ -213,73 +253,16 @@ export function NotebookSidebar({
         )}
       </div>
       <ul>
-        {members.folders.map((f) => {
-          const list = members.byFolder.get(f.folder_id) ?? [];
-          const expanded = isOpen(f.folder_id);
-          return (
-            <li key={f.folder_id} className="folder" data-testid="folder-item" data-folder-id={f.folder_id}>
-              <div className="folder-row">
-                <button
-                  className="folder-toggle"
-                  aria-expanded={expanded}
-                  data-testid="folder-toggle"
-                  onClick={() => toggle(f.folder_id)}
-                >
-                  <span className="folder-title">
-                    <span className="row-icon" aria-hidden>
-                      <FolderIcon />
-                    </span>{" "}
-                    {f.title}
-                  </span>
-                  <span className="notebook-pages">{list.length}</span>
-                </button>
-                <button
-                  className="btn subtle row-menu"
-                  aria-label={`${f.title} folder options`}
-                  data-testid="folder-menu"
-                  disabled={!editable}
-                  title={readOnlyReason ?? undefined}
-                  onClick={() => setDialog({ kind: "folder-menu", folder: f })}
-                >
-                  ⋯
-                </button>
-              </div>
-              {expanded && (
-                <ul className="folder-notebooks">
-                  {list.length === 0 ? (
-                    <li className="folder-empty">
-                      {editable ? (
-                        <button
-                          className="btn subtle"
-                          data-testid="folder-new-notebook"
-                          onClick={() =>
-                            setDialog({
-                              kind: "select-paper",
-                              folderId: f.folder_id,
-                              titleDefault: `Notebook ${notebooks.length + 1}`,
-                            })
-                          }
-                        >
-                          + Notebook
-                        </button>
-                      ) : (
-                        "Empty"
-                      )}
-                    </li>
-                  ) : (
-                    list.map((n) => notebookRow(n, f.folder_id))
-                  )}
-                </ul>
-              )}
-            </li>
-          );
-        })}
+        {childrenOf().map(folderRow)}
         {members.top.map((n) => notebookRow(n, null))}
       </ul>
       {dialog && (
         <SidebarDialog
           dialog={dialog}
           folders={folders}
+          nested={commitNested !== undefined}
+          canChangePaper={canChangePaper}
+          runNested={runNested}
           onClose={() => {
             if (dialog.kind === "change-paper-progress") {
               paperRun.current.cancel();
@@ -293,7 +276,7 @@ export function NotebookSidebar({
           onCancelPaperChange={() => {
             paperRun.current.cancel();
           }}
-          onSubmitName={async (title, folderId) => {
+          onSubmitName={async (title, folderId, parentId) => {
             if (folderId !== null) return run({ type: "rename_folder", folder_id: folderId, title });
             let id: string;
             try {
@@ -301,6 +284,9 @@ export function NotebookSidebar({
             } catch {
               setDialog(null);
               return;
+            }
+            if (commitNested) {
+              return runNested({ type: "create_nested_folder", folder_id: id, title, ...(parentId ? { parent_folder_id: parentId } : {}) });
             }
             return run({ type: "create_folder", folder_id: id, title });
           }}
@@ -327,6 +313,9 @@ export function NotebookSidebar({
 function SidebarDialog({
   dialog,
   folders,
+  nested,
+  canChangePaper,
+  runNested,
   onClose,
   onOpen,
   onSubmitName,
@@ -340,9 +329,12 @@ function SidebarDialog({
 }: {
   dialog: Dialog;
   folders: readonly SnapshotFolder[];
+  nested: boolean;
+  canChangePaper: boolean;
+  runNested: (intent: NestedFolderIntent) => Promise<void>;
   onClose: () => void;
   onOpen: (d: Dialog) => void;
-  onSubmitName: (title: string, folderId: string | null) => Promise<void>;
+  onSubmitName: (title: string, folderId: string | null, parentId?: string) => Promise<void>;
   onSubmitNotebook: (title: string, notebookId: string | null, folderId: string | null, template?: PageTemplate) => Promise<void>;
   onDeleteNotebook: (notebookId: string) => Promise<void>;
   canDeleteNotebook: boolean;
@@ -364,10 +356,10 @@ function SidebarDialog({
   switch (dialog.kind) {
     case "name":
       heading = dialog.heading;
-      body = <NameForm initial={dialog.initial} submit={dialog.submit} onCancel={onClose} onSubmit={(t) => void onSubmitName(t, dialog.folderId)} />;
+      body = <NameForm initial={dialog.initial} submit={dialog.submit} onCancel={onClose} onSubmit={(t) => void onSubmitName(t, dialog.folderId, dialog.parentId)} />;
       break;
     case "folder-menu":
-      heading = dialog.folder.title;
+      heading = nested ? folderLabel(folders, dialog.folder.folder_id) : dialog.folder.title;
       body = (
         <div className="dialog-actions vertical">
           <button
@@ -383,6 +375,10 @@ function SidebarDialog({
           >
             New notebook
           </button>
+          {nested && folderPath(folders, dialog.folder.folder_id).length < MAX_FOLDER_DEPTH && (
+            <button className="btn" data-testid="action-new-subfolder" onClick={() => onOpen({ kind: "name", heading: "New subfolder", submit: "Create", initial: "Folder", folderId: null, parentId: dialog.folder.folder_id })}>New subfolder</button>
+          )}
+          {nested && <button className="btn" data-testid="action-move-folder" onClick={() => onOpen({ kind: "move-folder", folder: dialog.folder })}>Move folder</button>}
           <button
             className="btn"
             data-testid="action-rename"
@@ -399,6 +395,20 @@ function SidebarDialog({
         </div>
       );
       break;
+    case "move-folder":
+      heading = `Move “${dialog.folder.title}” to`;
+      body = (
+        <div className="dialog-actions vertical">
+          <button className="btn" data-testid="move-folder-home" onClick={() => void runNested({ type: "move_folder", folder_id: dialog.folder.folder_id })}>Home</button>
+          <div className="picker">
+            {moveTargets(folders, dialog.folder.folder_id).map((f) => (
+              <button key={f.folder_id} className="btn" data-testid="move-folder-target" data-folder-id={f.folder_id} onClick={() => void runNested({ type: "move_folder", folder_id: dialog.folder.folder_id, parent_folder_id: f.folder_id })}>{folderLabel(folders, f.folder_id)}</button>
+            ))}
+          </div>
+          <button className="btn subtle" onClick={onClose}>Cancel</button>
+        </div>
+      );
+      break;
     case "notebook-menu": {
       const { notebook, folderId } = dialog;
       body = (
@@ -412,7 +422,7 @@ function SidebarDialog({
           >
             Rename
           </button>
-          <button className="btn" data-testid="action-change-paper" onClick={() => onOpen({ kind: "change-paper-select", notebook })}>
+          <button className="btn" data-testid="action-change-paper" disabled={!canChangePaper} onClick={() => onOpen({ kind: "change-paper-select", notebook })}>
             Change paper
           </button>
           <button
@@ -467,7 +477,7 @@ function SidebarDialog({
                   data-folder-id={f.folder_id}
                   onClick={() => void run({ type: "set_notebook_folder", notebook_id: dialog.notebook.notebook_id, folder_id: f.folder_id })}
                 >
-                  {f.title}
+                  {nested ? folderLabel(folders, f.folder_id) : f.title}
                 </button>
               ))}
             </div>
@@ -483,7 +493,7 @@ function SidebarDialog({
       heading = `Delete folder “${dialog.folder.title}”?`;
       body = (
         <>
-          <p className="dialog-text">Its notebooks move back to the main list. No notebook is deleted.</p>
+          <p className="dialog-text">{nested ? "Its notebooks and subfolders move up one level. No notebook is deleted." : "Its notebooks move back to the main list. No notebook is deleted."}</p>
           <div className="dialog-actions">
             <button className="btn subtle" onClick={onClose}>
               Cancel

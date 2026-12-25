@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createBlobApi, type BlobApi } from "../api/blobApi";
 import { createControlApi, type ControlApi, type ServerStatusPublic } from "../api/controlApi";
-import { createReadOnlyApi, UnauthorizedError, type ReadOnlyApi } from "../api/readOnlyApi";
+import { ApiError, createReadOnlyApi, negotiatedLibraries, UnauthorizedError, type ReadOnlyApi } from "../api/readOnlyApi";
 import { createReplicaApi, type ReplicaApi } from "../api/replicaApi";
 import { clearToken, loadToken, saveToken } from "../api/tokenStore";
 import { AppVersion } from "../components/AppVersion";
@@ -10,6 +10,7 @@ import { LibraryChooser } from "../components/LibraryChooser";
 import { RequestAccessScreen, SetupScreen } from "../components/ProductScreens";
 import { ServerSettings } from "../components/ServerSettings";
 import { Viewer, type ReplicaHandle } from "../components/Viewer";
+import { VersionedViewer } from "../components/VersionedViewer";
 import type { LibrarySummary } from "../model/types";
 import { BlobCache, decodeToCanvas } from "../rendering/background";
 import { SyncCoordinator } from "../replica/coordinator";
@@ -24,6 +25,7 @@ import { recordNotebookAccess } from "./libraryPrefs";
 let replicaTeardown: Promise<void> = Promise.resolve();
 
 interface Connection {
+  token: string | null;
   api: ReadOnlyApi;
   /** POST-only replica API; handed to the sync coordinator and nothing else. */
   replicaApi: ReplicaApi;
@@ -55,12 +57,15 @@ function describe(e: unknown): string {
 async function attempt(token: string | null, remember: boolean, product: ServerStatusPublic | null = null): Promise<Phase> {
   const api = createReadOnlyApi(token);
   try {
-    const libraries = await api.listLibraries();
+    const libraries = await api.listLibraries().catch((e: unknown) => {
+      if (e instanceof ApiError && e.status === 409) return negotiatedLibraries(token);
+      throw e;
+    });
     if (token && remember) saveToken(token);
     const blobs = new BlobCache((sha) => api.blob(sha), decodeToCanvas);
     return {
       kind: "connected",
-      conn: { api, replicaApi: createReplicaApi(token), blobApi: createBlobApi(token), blobs, libraries, product },
+      conn: { token, api, replicaApi: createReplicaApi(token), blobApi: createBlobApi(token), blobs, libraries, product },
       libraryId: libraries.length === 1 ? libraries[0]!.library_id : null,
     };
   } catch (e) {
@@ -155,12 +160,13 @@ export function App() {
 
   const conn = phase.kind === "connected" ? phase.conn : null;
   const libraryId = phase.kind === "connected" ? phase.libraryId : null;
+  const nested = conn?.libraries.find((l) => l.library_id === libraryId)?.snapshot_version === 2;
   const session = useMemo(
     () =>
-      conn && libraryId
+      conn && libraryId && !nested
         ? new LibrarySession(conn.api, libraryId, conn.blobs, () => lock("Token rejected by the server."), browserClock, recordNotebookAccess)
         : null,
-    [conn, libraryId, lock],
+    [conn, libraryId, lock, nested],
   );
   useEffect(() => {
     if (!session) return;
@@ -200,6 +206,12 @@ export function App() {
   const isAdmin = product?.session?.role === "admin";
   if (settings && isAdmin) return <ServerSettings api={control} onClose={() => openSettings(false)} />;
   const disconnect = product ? signOut : () => lock(null);
+  if (nested && libraryId) {
+    return <VersionedViewer key={libraryId} libraryId={libraryId} token={phase.conn.token} blobs={phase.conn.blobs} blobApi={phase.conn.blobApi}
+      onDisconnect={disconnect} disconnectLabel={product ? "Sign out" : "Disconnect"} onUnauthorized={() => lock("Token rejected by the server.")}
+      onSettings={isAdmin ? () => openSettings(true) : undefined}
+      onChooseLibrary={phase.conn.libraries.length > 1 ? () => setPhase({ ...phase, libraryId: null }) : undefined} />;
+  }
   if (!session) {
     return (
       <LibraryChooser
