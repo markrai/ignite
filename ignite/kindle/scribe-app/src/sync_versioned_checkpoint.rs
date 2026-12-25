@@ -1834,6 +1834,33 @@ impl PageStore for VersionedPageCapture {
     }
 }
 
+pub fn author_bound_page_edit(
+    store: &mut crate::store::RuntimeStore,
+    operation: SyncOperationV1,
+) -> Result<OfflineAuthorResult, String> {
+    let crate::store::RuntimeStore::Versioned(capture) = &*store else {
+        return Err("page edit requires a bound versioned capture".into());
+    };
+    match &operation {
+        SyncOperationV1::SetPageBackground { notebook_id, .. }
+            if *notebook_id == capture.notebook_id && capture.accepts_background() => {}
+        SyncOperationV1::AddPageLink { notebook_id, page_id, .. }
+        | SyncOperationV1::DeletePageLink { notebook_id, page_id, .. }
+            if *notebook_id == capture.notebook_id && *page_id == capture.page_id => {}
+        _ => return Err("page edit is not admitted by this capture".into()),
+    }
+    let (root, dir, device) = capture.context();
+    let id = OperationId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+    store.finish_versioned()?;
+    author_offline(
+        &root,
+        &dir,
+        device,
+        id,
+        SyncOperationV2::Legacy { operation },
+    )
+}
+
 pub enum VersionedPageAction {
     Existing(String),
     Insert(String),
@@ -3151,4 +3178,124 @@ mod tests {
         assert!(view[0].notebook_ids.is_empty());
         assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
     }
+
+    #[test]
+    fn bound_page_edits_preserve_capture_gate_and_page_content() {
+        use crate::store::RuntimeStore;
+        use sync_protocol::{LinkId, SyncPageLink};
+
+        let f = ApplyFixture::new();
+        f.stage();
+        let nb_dir = f.root.join("notebooks").join("notebook-1");
+        let mut manifest = crate::library::read_notebook_manifest_read_only(&nb_dir).unwrap();
+        let reopen = || {
+            RuntimeStore::Versioned(Box::new(
+                VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                    .unwrap(),
+            ))
+        };
+        let mut store = reopen();
+        let original = f.actual();
+        let nb = &original.notebooks[0];
+        let page = &nb.pages[0];
+        let background_op = SyncOperationV1::SetPageBackground {
+            notebook_id: nb.notebook_id,
+            page_id: page.page_id,
+            background: BackgroundRef::Blank,
+        };
+        let journal_before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        assert!(author_bound_page_edit(&mut store, background_op).is_err());
+        assert!(store.is_versioned());
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
+        store.finish_versioned().unwrap();
+
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let mut verified = verified_with_local(&f, None, true);
+        verified.accept_set_page_background = true;
+        publish(&f.dir, &mut journal, verified).unwrap();
+        drop(journal);
+
+        store = reopen();
+        store.append_committed_stroke(&captured_stroke(1000.0)).unwrap();
+        let before = f.actual();
+        let mut pixels = vec![255; (f.device().width * f.device().height) as usize];
+        pixels[0] = 128;
+        let background = cache_local_background(&f.dir, &pixels, f.device()).unwrap();
+        assert_eq!(
+            author_bound_page_edit(
+                &mut store,
+                SyncOperationV1::SetPageBackground {
+                    notebook_id: nb.notebook_id,
+                    page_id: page.page_id,
+                    background: background.clone(),
+                },
+            )
+            .unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        let after = f.actual();
+        let changed = &after.notebooks[0].pages[0];
+        assert_eq!(changed.background, background);
+        assert_eq!(changed.strokes, before.notebooks[0].pages[0].strokes);
+        assert_eq!(changed.render, page.render);
+        assert_eq!(changed.texts, page.texts);
+
+        store = reopen();
+        let inserted = transition_page(
+            &mut store,
+            &mut manifest,
+            "page-1",
+            VersionedPageAction::Insert("page-1".into()),
+        )
+        .unwrap()
+        .unwrap();
+        let identity = crate::sync_local::read_identity(&f.root).unwrap().unwrap();
+        let target = identity.page_id("notebook-1", &inserted.page_local).unwrap();
+        store = reopen();
+        let link = SyncPageLink {
+            link_id: LinkId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
+            source_notebook_id: nb.notebook_id,
+            source_page_id: page.page_id,
+            source_x: 1000.0,
+            source_y: 2000.0,
+            target_notebook_id: nb.notebook_id,
+            target_page_id: target,
+        };
+        let add = SyncOperationV1::AddPageLink {
+            notebook_id: nb.notebook_id,
+            page_id: page.page_id,
+            link: link.clone(),
+        };
+        assert_eq!(
+            author_bound_page_edit(&mut store, add).unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        assert_eq!(f.actual().notebooks[0].pages[0].links, vec![link.clone()]);
+        store = reopen();
+        let wrong = SyncOperationV1::DeletePageLink {
+            notebook_id: nb.notebook_id,
+            page_id: target,
+            link_id: link.link_id,
+        };
+        assert!(author_bound_page_edit(&mut store, wrong).is_err());
+        assert!(store.is_versioned());
+        assert_eq!(
+            author_bound_page_edit(
+                &mut store,
+                SyncOperationV1::DeletePageLink {
+                    notebook_id: nb.notebook_id,
+                    page_id: page.page_id,
+                    link_id: link.link_id,
+                },
+            )
+            .unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        let final_state = f.actual();
+        assert!(final_state.notebooks[0].pages[0].links.is_empty());
+        assert_eq!(final_state.notebooks[0].pages[0].background, background);
+        assert_eq!(final_state.notebooks[0].pages[0].strokes, changed.strokes);
+        assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+    }
+
 }

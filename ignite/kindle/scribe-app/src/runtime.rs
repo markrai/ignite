@@ -4262,10 +4262,22 @@ fn nested_edit_page(
     }
     let (root, dir, _) = nested_context(x)?;
     let current = ctrl.session.page_id().to_owned();
-    ctrl.store_mut_idle().map_err(|e| e.to_string())?.finish_versioned()?;
-    nested_author(x, sync_protocol::SyncOperationV2::Legacy { operation })?;
+    use crate::sync_outbound::versioned_checkpoint::{author_bound_page_edit, OfflineAuthorResult};
+    let result = author_bound_page_edit(
+        ctrl.store_mut_idle().map_err(|e| e.to_string())?,
+        operation,
+    )?;
+    if let OfflineAuthorResult::JournaledNeedsRecovery(e) = result {
+        return Err(format!("FATAL: journaled page edit needs recovery: {e}"));
+    }
     *x.notebook_profile = bind_versioned_page(
-        &root, &dir, x.notebook_dir, x.manifest, &current, ctrl, x.current_bg,
+        &root,
+        &dir,
+        x.notebook_dir,
+        x.manifest,
+        &current,
+        ctrl,
+        x.current_bg,
     )?;
     Ok(())
 }
