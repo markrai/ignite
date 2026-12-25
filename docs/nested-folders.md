@@ -570,6 +570,25 @@ operations (create, then file); a crash between them can leave the new
 notebook in Home. Background/link editing and production hold release remain
 gated. Device qualification is still required.
 
+### NF.4 Web nested folders
+
+Active V2 libraries are discovered using the negotiated library list if the
+legacy list returns an upgrade conflict. Flat libraries retain their V1
+session. The V2 viewer obtains a verified checkpoint, projects durable local
+operations through WASM, and reuses the existing sidebar and page renderer.
+Nested folder rows expand recursively, selected descendants expose their
+ancestors, and folder creation/move choices enforce the three-level limit.
+Notebook filing choices display full paths. Deletion promotes immediate
+children and notebooks.
+
+V2 operations are saved in the existing versioned outbox before display and
+are uploaded with the explicit Sync action. Retry preserves exact bytes.
+No client requests activation of a flat library. Browser text editing and
+paper replacement are not yet wired into the V2 viewer; existing text and
+links can be viewed. A fresh connection needs a verified checkpoint and
+drained legacy outbox before editing. No production server activation is
+changed by this work.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a

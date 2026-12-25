@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { UnauthorizedError } from "../api/readOnlyApi";
 import type { BlobApi } from "../api/blobApi";
-import { ReplicaUnauthorizedError } from "../api/replicaApi";
 import { libraryPrefs, recordNotebookAccess } from "../app/libraryPrefs";
 import type { FinishedStroke } from "../authoring/capture";
 import { ERASER_RADIUS } from "../model/generated/protocolConstants";
@@ -12,7 +11,7 @@ import { publishTemplateBackground } from "../paper/publishTemplateBackground";
 import type { PageTemplate } from "../paper/paperTemplates";
 import type { BlobCache } from "../rendering/background";
 import { zoomIn, zoomOut, type ZoomMode } from "../rendering/viewport";
-import { VersionedSyncSession, type VersionedSessionState } from "../replica/coordinator";
+import { VersionedSyncSession, versionedUnauthorized, versionedConflict, type VersionedSessionState } from "../replica/coordinator";
 import { ReplicaStore } from "../replica/store";
 import { setReplicaTeardown, waitReplicaTeardown } from "../replica/teardown";
 import { loadBridge, type ProtocolBridge, type VersionedOperation } from "../wasm/bridge";
@@ -58,6 +57,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const drawing = useRef(false);
   const [busy, setBusy] = useState(true);
   const [fault, setFault] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [shown, setShown] = useState<Shown | null>(null);
   const [drawer, setDrawer] = useState(false);
@@ -79,8 +79,11 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   }, [libraryId]);
 
   const report = useCallback((error: unknown) => {
-    if (error instanceof UnauthorizedError || error instanceof ReplicaUnauthorizedError) onUnauthorized();
-    else setFault(describe(error));
+    if (error instanceof UnauthorizedError || versionedUnauthorized(error)) onUnauthorized();
+    else {
+      setFault(describe(error));
+      setConflict(versionedConflict(error));
+    }
   }, [onUnauthorized]);
 
   useEffect(() => {
@@ -131,7 +134,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
       return true;
     } catch (e) {
       if (active.current === current) {
-        if (fatal || e instanceof UnauthorizedError || e instanceof ReplicaUnauthorizedError) report(e);
+        if (fatal || e instanceof UnauthorizedError || versionedUnauthorized(e) || versionedConflict(e)) report(e);
         else setNotice(describe(e));
       }
       return false;
@@ -144,13 +147,14 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   };
 
   const sync = async (retry = false) => {
-    if (await run(async ({ session }) => {
+    await run(async ({ session }) => {
       if (retry) await session.retryAfterConflict();
       const state = await session.synchronize();
       if (active.current?.session !== session) return;
       show(state);
       setFault(null);
-    }, false, true)) return;
+      setConflict(false);
+    }, false, true);
   };
 
   const commitOne = async (current: ActiveSession, operation: VersionedOperation, operationId?: string) => {
@@ -184,10 +188,10 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
   const current = shown ? resolve(shown.snapshot, shown.selection) : null;
   const notebook = current?.notebook;
   const page = current?.page;
-  const writable = Boolean(shown?.state.head.accept_nested_folders && !fault && active.current);
+  const writable = Boolean(shown?.state.head.accept_nested_folders && !fault);
   const reason = fault ?? (shown?.state.head.accept_nested_folders ? null : "Server has paused nested-folder editing.");
   const selection = shown?.selection;
-  const mode = zoom?.pageId === page?.page_id ? zoom.mode : FIT;
+  const mode = zoom && zoom.pageId === page?.page_id ? zoom.mode : FIT;
 
   const createNotebook = (title: string, folderId: string | null, template: PageTemplate) => run(async (session) => {
     const { background } = await publishTemplateBackground(template, blobApi);
@@ -280,7 +284,7 @@ export function VersionedViewer({ libraryId, token, blobs, blobApi, onUnauthoriz
         <ThemeToggle />
         <button className="btn subtle" disabled={busy} onClick={() => leave(onDisconnect)}>{disconnectLabel}</button>
       </header>
-      {fault && <div className="banner conflict" role="alert"><span>{fault}</span><button className="btn subtle" disabled={busy} onClick={() => void sync(fault.includes("conflict"))}>Retry</button></div>}
+      {fault && <div className="banner conflict" role="alert"><span>{fault}</span><button className="btn subtle" disabled={busy} onClick={() => void sync(conflict)}>Retry</button></div>}
       {notice && <div className="banner warn" role="status">{notice}<button className="btn subtle" onClick={() => setNotice(null)} aria-label="Dismiss">×</button></div>}
       <div className="main">
         {shown && <nav className={`sidebar ${drawer ? "open" : ""}`} aria-label="Notebooks" data-testid="notebooks">

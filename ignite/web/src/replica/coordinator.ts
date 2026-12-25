@@ -436,6 +436,15 @@ export class SyncCoordinator {
   }
 }
 
+export function versionedUnauthorized(error: unknown): boolean {
+  return error instanceof ReplicaUnauthorizedError;
+}
+
+export function versionedConflict(error: unknown): boolean {
+  return (error instanceof StoreError && error.code === "conflict") ||
+    (error instanceof RefusedError && error.status !== 200);
+}
+
 export interface VersionedSessionDeps {
   store: ReplicaStore;
   bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;

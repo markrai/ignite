@@ -368,6 +368,11 @@ describe("explicit negotiated versioned session", () => {
     await expect(first.commit(nested)).rejects.toMatchObject({ code: "checkpoint_required" });
     await first.synchronize();
     const row = await first.commit(nested);
+    const local = await first.currentView();
+    expect(local.pending).toBe(1);
+    expect(local.pendingOperationIds).toEqual([row.operation_id]);
+    expect(local.projection.snapshot_version).toBe(2);
+    expect(server.posts).toHaveLength(0);
     server.expected.push(row);
     server.fail("lost");
     await expect(first.synchronize()).rejects.toThrow("unreachable");

@@ -40,7 +40,11 @@ export function displayProjection(projection: ReplicaProjection): SyncSnapshotV1
   if (projection.snapshot_version === 1) return validateSnapshot(raw);
   const folders = (raw.folders ?? []) as SnapshotFolder[];
   if (!Array.isArray(folders)) throw new Error("Invalid projected folders.");
-  const display = validateSnapshot({ ...raw, v: 1, folders: folders.map(({ parent_folder_id: _parent, ...f }) => f) });
+  const display = validateSnapshot({ ...raw, v: 1, folders: folders.map((folder) => {
+    const flat = { ...folder };
+    delete flat.parent_folder_id;
+    return flat;
+  }) });
   const parents = new Map(folders.map((f) => [f.folder_id, f.parent_folder_id]));
   const nested = display.folders.map((f) => {
     const parent = parents.get(f.folder_id);
