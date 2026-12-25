@@ -2102,7 +2102,10 @@ fn paper_change_step(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), St
         x.ui.show_error(paper_change_incomplete_notice(done, total, true));
         return present_ui(x, ctrl, None);
     }
-    let run = x.paper_change_run.as_mut().ok_or("missing paper change run")?;
+    let run = x
+        .paper_change_run
+        .as_mut()
+        .ok_or("missing paper change run")?;
     run.done += 1;
     let done = run.done;
     let total = run.total;
@@ -4276,10 +4279,8 @@ fn nested_edit_page(
     let (root, dir, _) = nested_context(x)?;
     let current = ctrl.session.page_id().to_owned();
     use crate::sync_outbound::versioned_checkpoint::{author_bound_page_edit, OfflineAuthorResult};
-    let result = author_bound_page_edit(
-        ctrl.store_mut_idle().map_err(|e| e.to_string())?,
-        operation,
-    )?;
+    let result =
+        author_bound_page_edit(ctrl.store_mut_idle().map_err(|e| e.to_string())?, operation)?;
     if let OfflineAuthorResult::JournaledNeedsRecovery(e) = result {
         return Err(format!("FATAL: journaled page edit needs recovery: {e}"));
     }
@@ -4368,7 +4369,10 @@ fn nested_sync_home(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), Str
                     "Synchronization paused"
                 }
                 .into(),
-                body: vec![format!("{} uploaded, {} pending.", report.uploaded, report.pending)],
+                body: vec![format!(
+                    "{} uploaded, {} pending.",
+                    report.uploaded, report.pending
+                )],
             });
         }
         Err(_) => {

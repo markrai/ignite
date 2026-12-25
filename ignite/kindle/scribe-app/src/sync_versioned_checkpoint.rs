@@ -1844,9 +1844,16 @@ pub fn author_bound_page_edit(
     match &operation {
         SyncOperationV1::SetPageBackground { notebook_id, .. }
             if *notebook_id == capture.notebook_id && capture.accepts_background() => {}
-        SyncOperationV1::AddPageLink { notebook_id, page_id, .. }
-        | SyncOperationV1::DeletePageLink { notebook_id, page_id, .. }
-            if *notebook_id == capture.notebook_id && *page_id == capture.page_id => {}
+        SyncOperationV1::AddPageLink {
+            notebook_id,
+            page_id,
+            ..
+        }
+        | SyncOperationV1::DeletePageLink {
+            notebook_id,
+            page_id,
+            ..
+        } if *notebook_id == capture.notebook_id && *page_id == capture.page_id => {}
         _ => return Err("page edit is not admitted by this capture".into()),
     }
     let (root, dir, device) = capture.context();
@@ -3216,7 +3223,9 @@ mod tests {
         drop(journal);
 
         store = reopen();
-        store.append_committed_stroke(&captured_stroke(1000.0)).unwrap();
+        store
+            .append_committed_stroke(&captured_stroke(1000.0))
+            .unwrap();
         let before = f.actual();
         let mut pixels = vec![255; (f.device().width * f.device().height) as usize];
         pixels[0] = 128;
@@ -3250,7 +3259,9 @@ mod tests {
         .unwrap()
         .unwrap();
         let identity = crate::sync_local::read_identity(&f.root).unwrap().unwrap();
-        let target = identity.page_id("notebook-1", &inserted.page_local).unwrap();
+        let target = identity
+            .page_id("notebook-1", &inserted.page_local)
+            .unwrap();
         store = reopen();
         let link = SyncPageLink {
             link_id: LinkId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
@@ -3297,5 +3308,4 @@ mod tests {
         assert_eq!(final_state.notebooks[0].pages[0].strokes, changed.strokes);
         assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
     }
-
 }
