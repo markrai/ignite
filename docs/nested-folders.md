@@ -626,6 +626,26 @@ without legacy writes. Settings permit choosing the side-button action,
 but import, restore, software install and other unsupported actions remain
 fenced. Production activation is unchanged.
 
+### NF.5C.1 Kindle Home synchronization scheduling
+
+The held runtime checks for changes on Home after 15 seconds of idle
+time. A read-only background head probe compares the published apply
+marker, checkpoint and capability binding. It does not acquire the
+capture lock or authorize any operation. Matching heads with no eligible
+queued work need no full replay or panel refresh. A changed head or enabled
+pending queue schedules the existing verified sync pass. Pending batches
+are checked again after 1.2 seconds; failures back off for 60 seconds.
+
+A full pass runs on a worker with a non-dismissible progress dialog and
+Home input fenced until the repository has been reloaded. No full pass
+starts with a bound capture, pen/finger contact, pending command, search
+editor or hidden display. A read-only probe already in flight may finish
+after leaving Home, but cannot materialize or author. Shutdown joins the
+workers before releasing the process singleton. Long full passes may
+still delay opening a notebook or shutdown; device responsiveness and
+memory have not yet been measured. The production migration hold stays
+in place.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a

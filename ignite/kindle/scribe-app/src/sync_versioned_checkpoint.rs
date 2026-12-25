@@ -132,6 +132,20 @@ pub struct VersionedCatchUp {
     pub projection: PendingProjection,
 }
 
+fn validate_head(epoch: &SyncStateV1, head: &Head) -> Result<(), String> {
+    if head.protocol_version != 2
+        || head.library_id != epoch.library_id
+        || head.genesis_sha256 != epoch.genesis_sha256
+        || head.head_server_seq < epoch.server_cursor
+        || head.head_server_seq > MAX_REPLAY_OPERATIONS
+        || !matches!(head.snapshot_version, 1 | 2)
+        || head.nested_folders_active != (head.snapshot_version == 2)
+    {
+        return Err("negotiated head does not match versioned epoch or replay limits".into());
+    }
+    Ok(())
+}
+
 fn fetch(
     epoch: &SyncStateV1,
     mut get: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
@@ -147,16 +161,7 @@ fn fetch(
     };
     let head: Head =
         serde_json::from_slice(&read(&format!("{root}?protocol=2"))?).map_err(|e| e.to_string())?;
-    if head.protocol_version != 2
-        || head.library_id != epoch.library_id
-        || head.genesis_sha256 != epoch.genesis_sha256
-        || head.head_server_seq < epoch.server_cursor
-        || head.head_server_seq > MAX_REPLAY_OPERATIONS
-        || !matches!(head.snapshot_version, 1 | 2)
-        || head.nested_folders_active != (head.snapshot_version == 2)
-    {
-        return Err("negotiated head does not match versioned epoch or replay limits".into());
-    }
+    validate_head(epoch, &head)?;
     let raw = read(&format!("{root}/genesis?protocol=2"))?;
     let genesis: Genesis<'_> = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     if genesis.library_id != epoch.library_id || genesis.genesis_sha256 != epoch.genesis_sha256 {
@@ -938,6 +943,59 @@ fn synchronize_locked(
         pending: journal.pending().len(),
         accept_nested_folders: enabled,
     })
+}
+
+fn head_needs_sync(
+    dir: &Path,
+    epoch: &SyncStateV1,
+    head: &Head,
+) -> Result<bool, String> {
+    validate_head(epoch, head)?;
+    let Some(applied) = read_apply(dir)? else {
+        return Ok(true);
+    };
+    if !applied.finished || read_capture(dir)?.is_some() {
+        return Ok(true);
+    }
+    let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
+    let checkpoint: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let cached = match read_json::<CachedAuthoring>(&dir.join(AUTHORING_FILE)) {
+        Ok(cached) => cached,
+        Err(_) => return Ok(true),
+    };
+    let digest = sha256_hex(&raw);
+    if applied.v != 1
+        || checkpoint.v != 1
+        || cached.v != 1
+        || applied.library_id != epoch.library_id
+        || applied.replica_id != epoch.replica_id
+        || checkpoint.library_id != epoch.library_id
+        || checkpoint.replica_id != epoch.replica_id
+        || checkpoint.genesis_sha256 != epoch.genesis_sha256
+        || applied.checkpoint_sha256 != digest
+        || cached.checkpoint_sha256 != digest
+        || applied.through != checkpoint.through
+        || head.head_server_seq != checkpoint.through
+        || head.snapshot_version != checkpoint.snapshot_version
+        || head.snapshot_sha256 != checkpoint.snapshot_sha256
+        || cached.accept_nested_folders != head.accept_nested_folders
+        || cached.accept_set_page_background != head.accept_set_page_background
+        || cached.accept_replace_stroke_lineages != head.accept_replace_stroke_lineages
+    {
+        return Ok(true);
+    }
+    Ok(head.accept_nested_folders
+        && applied.next_client_seq != applied.acked_client_seq.checked_add(1))
+}
+
+pub fn probe_home_sync(dir: &Path, cfg: &SyncConfigV1) -> Result<bool, String> {
+    let epoch: SyncStateV1 = read_json(&dir.join(super::STATE_FILE))?;
+    check_link(&epoch, cfg)?;
+    let agent = bounded_agent();
+    let path = format!("/v1/libraries/{}?protocol=2", epoch.library_id);
+    let raw = bounded_get(&agent, cfg, &path, 64 * 1024)?;
+    let head: Head = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    head_needs_sync(dir, &epoch, &head)
 }
 
 pub fn synchronize_once(
