@@ -123,6 +123,10 @@ pub enum UiCommand {
     ToolsImportAll,
     /// Kindle-local folders (never synced).
     CreateFolder(String),
+    MoveFolder {
+        folder_id: String,
+        parent: Option<String>,
+    },
     RenameFolder {
         folder_id: String,
         title: String,
@@ -215,6 +219,8 @@ pub struct UiState {
     /// Kindle-local folders (live members, library order), refreshed by the runtime before each
     /// Home paint and tap. Empty = the plain F11 notebook list.
     pub folders: Vec<FolderInfo>,
+    pub nested_folders: bool,
+    pub folder_back_stack: Vec<Option<String>>,
     /// Default title offered for a new folder.
     pub next_folder_title: String,
     /// Home shows this folder's notebooks (transient; never durable).
@@ -248,6 +254,8 @@ impl UiState {
             software_update: SoftwareUpdateState::default(),
             link_picker: None,
             folders: Vec::new(),
+            nested_folders: false,
+            folder_back_stack: Vec::new(),
             next_folder_title: crate::folders::default_folder_title(1),
             home_folder: None,
             home_search: None,
@@ -380,7 +388,11 @@ impl UiState {
     /// Drop a vanished open folder and fit the Home viewport to the current rows.
     pub fn settle_home(&mut self, geo: &FbGeometry, cards: &[HomeCard]) {
         if self.home_folder.is_some() && self.open_folder().is_none() {
-            self.home_folder = None;
+            self.home_folder = self
+                .folder_back_stack
+                .pop()
+                .flatten()
+                .filter(|id| self.folders.iter().any(|f| &f.id == id));
             self.home.reveal = true;
             self.restore_parked_home_search();
         }
@@ -418,7 +430,12 @@ impl UiState {
             .folders
             .iter()
             .filter(|f| Some(f.id.as_str()) != exclude)
-            .map(|f| (f.id.clone(), f.title.clone()))
+            .map(|f| {
+                (
+                    f.id.clone(),
+                    crate::home::folder_breadcrumb(&self.folders, &f.id),
+                )
+            })
             .collect();
         if options.is_empty() {
             return if exclude.is_some() {
@@ -824,8 +841,18 @@ impl UiState {
             Some(HomeHit::Back) => {
                 // Back to the main list, showing the folder just left. Prefer the parked
                 // global query over any live in-folder filter so results match drill-in.
-                self.home_folder = None;
-                self.restore_parked_home_search();
+                self.home_folder = if self.nested_folders {
+                    let parent = self.open_folder().and_then(|f| f.parent_id.clone());
+                    self.folder_back_stack.pop().unwrap_or(parent)
+                } else {
+                    None
+                };
+                if self.nested_folders {
+                    self.home_search = None;
+                }
+                if self.home_folder.is_none() {
+                    self.restore_parked_home_search();
+                }
                 let vp = self.home_viewport(geo);
                 let main = self.home_rows(cards);
                 if let Some(fi) = open
@@ -848,8 +875,13 @@ impl UiState {
                 }
                 // Park global search so the folder opens with full membership; Back restores it.
                 // An in-folder search can still set `home_search` while the folder is open.
+                if self.nested_folders {
+                    self.folder_back_stack.push(open.clone());
+                }
                 if let Some(q) = self.home_search.take() {
-                    self.home_search_parked = Some(q);
+                    if open.is_none() || !self.nested_folders {
+                        self.home_search_parked = Some(q);
+                    }
                 }
                 self.home_folder = Some(self.folders[fi].id.clone());
                 self.home.page = 0;
@@ -860,9 +892,12 @@ impl UiState {
                 if composing {
                     self.finish_home_search(true);
                 }
-                self.modal = Some(Modal::FolderMenu {
-                    folder_id: self.folders[fi].id.clone(),
-                    title: self.folders[fi].title.clone(),
+                let folder_id = self.folders[fi].id.clone();
+                let title = self.folders[fi].title.clone();
+                self.modal = Some(if self.nested_folders {
+                    Modal::NestedFolderMenu { folder_id, title }
+                } else {
+                    Modal::FolderMenu { folder_id, title }
                 });
                 UiCommand::Redraw(Redraw::Full)
             }
@@ -872,6 +907,16 @@ impl UiState {
                 }
                 self.modal = Some(match open {
                     // Inside a folder: pick paper, then title; notebook is filed in that folder.
+                    Some(ref folder_id)
+                        if self.nested_folders
+                            && crate::home::folder_path(&self.folders, folder_id).len()
+                                < sync_protocol::MAX_FOLDER_DEPTH as usize =>
+                    {
+                        Modal::NewChooser {
+                            notebook_title: next_default_title.to_string(),
+                            folder_title: self.next_folder_title.clone(),
+                        }
+                    }
                     Some(folder_id) => Modal::PaperChooser {
                         notebook_title: next_default_title.to_string(),
                         folder_id: Some(folder_id),
@@ -1176,7 +1221,11 @@ impl UiState {
             (Modal::NewChooser { notebook_title, .. }, ButtonId::NewNotebook) => {
                 self.modal = Some(Modal::PaperChooser {
                     notebook_title,
-                    folder_id: None,
+                    folder_id: if self.nested_folders {
+                        self.home_folder.clone()
+                    } else {
+                        None
+                    },
                     change_page: None,
                 });
                 UiCommand::Redraw(Redraw::Full)
@@ -1224,7 +1273,11 @@ impl UiState {
                 });
                 UiCommand::Redraw(Redraw::Full)
             }
-            (Modal::FolderMenu { folder_id, title }, ButtonId::Rename) => {
+            (
+                Modal::FolderMenu { folder_id, title }
+                | Modal::NestedFolderMenu { folder_id, title },
+                ButtonId::Rename,
+            ) => {
                 self.modal = Some(Modal::TitleEntry {
                     editor: TitleEditor::new(&title),
                     purpose: TitlePurpose::RenameFolder {
@@ -1238,9 +1291,80 @@ impl UiState {
                 self.modal = Some(Modal::ConfirmDeleteFolder { folder_id, title });
                 UiCommand::Redraw(Redraw::Full)
             }
-            (Modal::ConfirmDeleteFolder { folder_id, .. }, ButtonId::ConfirmDelete) => {
-                UiCommand::DeleteFolder(folder_id)
+            (Modal::NestedFolderMenu { folder_id, title }, ButtonId::DeleteFolder) => {
+                self.modal = Some(Modal::ConfirmDeleteNestedFolder { folder_id, title });
+                UiCommand::Redraw(Redraw::Full)
             }
+            (Modal::NestedFolderMenu { folder_id, title }, ButtonId::MoveFolder) => {
+                let mut options = vec![(String::new(), "Home".to_owned())];
+                let depth = crate::home::folder_path(&self.folders, &folder_id).len();
+                let height = self
+                    .folders
+                    .iter()
+                    .map(|f| crate::home::folder_path(&self.folders, &f.id))
+                    .filter(|p| p.iter().any(|f| f.id == folder_id))
+                    .map(|p| p.len().saturating_sub(depth) + 1)
+                    .max()
+                    .unwrap_or(1);
+                for f in &self.folders {
+                    let path = crate::home::folder_path(&self.folders, &f.id);
+                    if !path.iter().any(|f| f.id == folder_id)
+                        && path.len() + height <= sync_protocol::MAX_FOLDER_DEPTH as usize
+                    {
+                        options.push((
+                            f.id.clone(),
+                            crate::home::folder_breadcrumb(&self.folders, &f.id),
+                        ));
+                    }
+                }
+                self.modal = Some(Modal::FolderMovePicker {
+                    folder_id,
+                    title,
+                    options,
+                    page: 0,
+                });
+                UiCommand::Redraw(Redraw::Full)
+            }
+            (
+                Modal::FolderMovePicker {
+                    folder_id, options, ..
+                },
+                ButtonId::PickFolder(k),
+            ) if k < options.len() => {
+                let parent = &options[k].0;
+                UiCommand::MoveFolder {
+                    folder_id,
+                    parent: (!parent.is_empty()).then(|| parent.clone()),
+                }
+            }
+            (
+                Modal::FolderMovePicker {
+                    folder_id,
+                    title,
+                    options,
+                    page,
+                },
+                ButtonId::PickerPrevious | ButtonId::PickerNext,
+            ) => {
+                let pages = options.len().div_ceil(PICKER_PAGE).max(1);
+                let page = if button == ButtonId::PickerNext {
+                    (page + 1).min(pages - 1)
+                } else {
+                    page.saturating_sub(1)
+                };
+                self.modal = Some(Modal::FolderMovePicker {
+                    folder_id,
+                    title,
+                    options,
+                    page,
+                });
+                UiCommand::Redraw(Redraw::Full)
+            }
+            (
+                Modal::ConfirmDeleteFolder { folder_id, .. }
+                | Modal::ConfirmDeleteNestedFolder { folder_id, .. },
+                ButtonId::ConfirmDelete,
+            ) => UiCommand::DeleteFolder(folder_id),
             (
                 Modal::PageMenu {
                     page_number,

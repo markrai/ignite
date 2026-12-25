@@ -257,6 +257,7 @@ mod tests {
         let c = cards(3);
         let mut ui = UiState::launch_home(0, 3);
         ui.folders = vec![FolderInfo {
+            parent_id: None,
             id: "folder-1".into(),
             title: "Projects".into(),
             notebook_ids: vec!["notebook-2".into()],

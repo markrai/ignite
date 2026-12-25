@@ -25,6 +25,7 @@ mod tests {
 
     fn folder(n: usize, members: &[usize]) -> FolderInfo {
         FolderInfo {
+            parent_id: None,
             id: format!("folder-{n}"),
             title: format!("Folder {n}"),
             notebook_ids: members.iter().map(|i| format!("notebook-{i}")).collect(),
@@ -434,5 +435,86 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn nested_home_shows_direct_children_and_three_level_creation_limit() {
+        let g = panel_geo();
+        let c = cards(4);
+        let mut child = folder(2, &[2]);
+        child.parent_id = Some("folder-1".into());
+        let mut leaf = folder(3, &[3]);
+        leaf.parent_id = Some("folder-2".into());
+        let mut ui = ui_with(vec![folder(1, &[1]), child, leaf], 4);
+        ui.nested_folders = true;
+        assert_eq!(
+            ui.home_rows(&c),
+            vec![HomeRow::Folders(vec![0]), HomeRow::Notebook(3)]
+        );
+        for level in 1..=3 {
+            let l = layout(&g, &ui, &c);
+            assert_eq!(l.folders.len(), 1);
+            assert_eq!(
+                ui.on_tap(&g, center(l.folders[0].1), &c, "Notebook 5", None),
+                UiCommand::Redraw(Redraw::Full)
+            );
+            assert_eq!(ui.home_folder, Some(format!("folder-{level}")));
+            let l = layout(&g, &ui, &c);
+            ui.on_tap(&g, center(l.new_button), &c, "Notebook 5", None);
+            if level < 3 {
+                assert!(matches!(ui.modal, Some(Modal::NewChooser { .. })));
+            } else {
+                assert!(matches!(ui.modal, Some(Modal::PaperChooser { .. })));
+            }
+            ui.modal = None;
+        }
+        assert_eq!(
+            crate::home::folder_breadcrumb(&ui.folders, "folder-3"),
+            "Folder 1 / Folder 2 / Folder 3"
+        );
+        for level in (0..3).rev() {
+            let l = layout(&g, &ui, &c);
+            ui.on_tap(&g, center(l.exit_hit), &c, "Notebook 5", None);
+            assert_eq!(
+                ui.home_folder,
+                (level != 0).then(|| format!("folder-{level}"))
+            );
+        }
+    }
+
+    #[test]
+    fn nested_move_picker_excludes_descendants_and_subtree_overflow() {
+        let g = panel_geo();
+        let c = cards(2);
+        let mut child = folder(2, &[]);
+        child.parent_id = Some("folder-1".into());
+        let mut deep = folder(4, &[]);
+        deep.parent_id = Some("folder-3".into());
+        let mut ui = ui_with(vec![folder(1, &[]), child, folder(3, &[]), deep], 2);
+        ui.nested_folders = true;
+        let menu = Modal::NestedFolderMenu {
+            folder_id: "folder-1".into(),
+            title: "Folder 1".into(),
+        };
+        ui.modal = Some(menu.clone());
+        ui.on_tap(&g, button(&g, &menu, "MOVE"), &c, "Notebook 3", None);
+        let picker = ui.modal.clone().unwrap();
+        let Modal::FolderMovePicker { options, .. } = &picker else {
+            panic!("expected move picker");
+        };
+        assert_eq!(
+            options
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["", "folder-3"]
+        );
+        assert_eq!(
+            ui.on_tap(&g, button(&g, &picker, "Folder 3"), &c, "Notebook 3", None),
+            UiCommand::MoveFolder {
+                folder_id: "folder-1".into(),
+                parent: Some("folder-3".into()),
+            }
+        );
     }
 }

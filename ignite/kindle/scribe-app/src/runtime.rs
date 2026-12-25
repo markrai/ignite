@@ -4108,6 +4108,259 @@ fn remove_page_link(
     present_ui(x, ctrl, None)
 }
 
+fn nested_context(
+    x: &UiExec<'_>,
+) -> Result<(PathBuf, PathBuf, crate::sync_outbound::DeviceGeometry), String> {
+    Ok((
+        x.library.root().to_path_buf(),
+        x.sync_dir
+            .ok_or("missing nested sync directory")?
+            .to_path_buf(),
+        crate::sync_outbound::DeviceGeometry {
+            width: x.geo.xres,
+            height: x.geo.yres,
+            line_length: x.geo.line_length,
+        },
+    ))
+}
+
+fn nested_reload(x: &mut UiExec<'_>) -> Result<(), String> {
+    let root = x.library.root().to_path_buf();
+    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
+    *x.library = crate::library::open_library_read_only(&root)?;
+    *x.folders = FolderStore::open_versioned(&root, identity.library_id)?;
+    refresh_folder_view(x.ui, x.folders, x.library);
+    Ok(())
+}
+
+fn nested_open_notebook(
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+    local: &str,
+) -> Result<(), String> {
+    if !x
+        .library
+        .manifest()
+        .notebook_ids
+        .iter()
+        .any(|id| id == local)
+    {
+        return Err("unknown notebook".into());
+    }
+    ctrl.store_mut_idle()
+        .map_err(|e| e.to_string())?
+        .finish_versioned()?;
+    let (root, dir, _) = nested_context(x)?;
+    let notebook_dir = x.library.notebook_dir(local);
+    let manifest = crate::library::read_notebook_manifest_read_only(&notebook_dir)?;
+    let page = manifest.active_page_id.clone();
+    let title = x.library.title(local)?.to_owned();
+    crate::chrome::clear_erase_mode();
+    x.ui.enter_notebook();
+    ctrl.transport_mut()
+        .set_chrome_visible(x.ui.chrome_overlay_visible());
+    ctrl.transport_mut().set_chrome_title(&title);
+    *x.notebook_profile = bind_versioned_page(
+        &root,
+        &dir,
+        &notebook_dir,
+        &manifest,
+        &page,
+        ctrl,
+        x.current_bg,
+    )?;
+    *x.notebook_dir = notebook_dir;
+    *x.manifest = manifest;
+    Ok(())
+}
+
+fn nested_author(x: &UiExec<'_>, operation: sync_protocol::SyncOperationV2) -> Result<(), String> {
+    use crate::sync_outbound::versioned_checkpoint::{author_offline, OfflineAuthorResult};
+    let (root, dir, device) = nested_context(x)?;
+    let id =
+        sync_protocol::OperationId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+    match author_offline(&root, &dir, device, id, operation)? {
+        OfflineAuthorResult::Materialized | OfflineAuthorResult::AlreadyJournaled => Ok(()),
+        OfflineAuthorResult::JournaledNeedsRecovery(e) => {
+            Err(format!("FATAL: journaled operation needs recovery: {e}"))
+        }
+    }
+}
+
+fn nested_folder_command(
+    cmd: UiCommand,
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+) -> Result<(), String> {
+    use sync_protocol::{FolderId, SyncOperationV1 as V1, SyncOperationV2 as V2};
+    if x.ui.view != AppView::Home || ctrl.store().is_bound() {
+        return Err("nested folder commands require Home with capture closed".into());
+    }
+    let identity =
+        crate::sync_local::read_identity(x.library.root())?.ok_or("missing library identity")?;
+    let library = identity.library_id;
+    let folder = |id: &str| {
+        x.folders
+            .sync_id(id, library)
+            .ok_or_else(|| format!("unknown folder {id}"))
+    };
+    let nb = |id: &str| {
+        identity
+            .notebook_id(id)
+            .ok_or_else(|| format!("unknown notebook {id}"))
+    };
+    let live = &x.library.manifest().notebook_ids;
+    let mut candidate = x
+        .folders
+        .versioned()
+        .ok_or("missing versioned folders")?
+        .clone();
+    let operation = match cmd {
+        UiCommand::CreateFolder(title) => {
+            let id = FolderId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+            let parent = x.ui.home_folder.as_deref();
+            candidate.create(library, &title, parent, id)?;
+            V2::CreateNestedFolder {
+                folder_id: id,
+                title,
+                parent_folder_id: parent.map(folder).transpose()?,
+            }
+        }
+        UiCommand::MoveFolder { folder_id, parent } => {
+            candidate.move_folder(library, &folder_id, parent.as_deref())?;
+            V2::MoveFolder {
+                folder_id: folder(&folder_id)?,
+                parent_folder_id: parent.as_deref().map(folder).transpose()?,
+            }
+        }
+        UiCommand::RenameFolder { folder_id, title } => {
+            candidate.rename(library, &folder_id, &title)?;
+            V2::Legacy {
+                operation: V1::RenameFolder {
+                    folder_id: folder(&folder_id)?,
+                    title,
+                },
+            }
+        }
+        UiCommand::DeleteFolder(folder_id) => {
+            candidate.delete(library, &folder_id)?;
+            V2::Legacy {
+                operation: V1::DeleteFolder {
+                    folder_id: folder(&folder_id)?,
+                },
+            }
+        }
+        UiCommand::SetNotebookFolder {
+            notebook_id,
+            folder: target,
+        } => {
+            candidate.set_folder(library, &notebook_id, target.as_deref(), live)?;
+            V2::Legacy {
+                operation: V1::SetNotebookFolder {
+                    notebook_id: nb(&notebook_id)?,
+                    folder_id: target.as_deref().map(folder).transpose()?,
+                },
+            }
+        }
+        UiCommand::RenameNotebook { notebook_id, title } => V2::Legacy {
+            operation: V1::RenameNotebook {
+                notebook_id: nb(&notebook_id)?,
+                title,
+            },
+        },
+        UiCommand::DeleteNotebook(notebook_id) => {
+            if live.len() < 2 {
+                x.ui.show_modal(Modal::sole_notebook_notice());
+                return present_ui(x, ctrl, None);
+            }
+            V2::Legacy {
+                operation: V1::DeleteNotebook {
+                    notebook_id: nb(&notebook_id)?,
+                },
+            }
+        }
+        _ => return Err("unexpected nested folder command".into()),
+    };
+    nested_author(x, operation)?;
+    nested_reload(x)?;
+    present_ui(x, ctrl, None)
+}
+
+fn nested_create_notebook(
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+    title: String,
+    template: PageTemplate,
+    target: Option<String>,
+) -> Result<(), String> {
+    use sync_protocol::{
+        NotebookId, PageId, PageSpec, SyncOperationV1 as V1, SyncOperationV2 as V2,
+    };
+    if x.ui.view != AppView::Home || ctrl.store().is_bound() {
+        return Err("nested notebook creation requires Home with capture closed".into());
+    }
+    let (root, dir, device) = nested_context(x)?;
+    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
+    let folder = target
+        .as_deref()
+        .map(|id| {
+            x.folders
+                .sync_id(id, identity.library_id)
+                .ok_or("unknown target folder")
+        })
+        .transpose()?;
+    let after = x
+        .library
+        .manifest()
+        .notebook_ids
+        .last()
+        .map(|id| identity.notebook_id(id).ok_or("missing notebook identity"))
+        .transpose()?;
+    let notebook_id = NotebookId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+    let page_id = PageId::from_uuid(uuid::Uuid::now_v7()).map_err(|e| e.to_string())?;
+    let profile = RenderProfile::sealed_v2_pressure(crate::ink::ink_for_new_page(x.ink_request))?;
+    let pixels = template_background_bytes(template, &x.geo)?;
+    let background =
+        crate::sync_outbound::versioned_checkpoint::cache_local_background(&dir, &pixels, device)?;
+    nested_author(
+        x,
+        V2::Legacy {
+            operation: V1::CreateNotebook {
+                notebook_id,
+                title,
+                after_notebook_id: after,
+                first_page: PageSpec {
+                    page_id,
+                    background,
+                    render: crate::sync_local::render_ref_for(&profile),
+                },
+            },
+        },
+    )?;
+    if let Some(folder_id) = folder {
+        nested_author(
+            x,
+            V2::Legacy {
+                operation: V1::SetNotebookFolder {
+                    notebook_id,
+                    folder_id: Some(folder_id),
+                },
+            },
+        )?;
+    }
+    nested_reload(x)?;
+    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing updated identity")?;
+    let local = x
+        .library
+        .manifest()
+        .notebook_ids
+        .iter()
+        .find(|id| identity.notebook_id(id) == Some(notebook_id))
+        .cloned()
+        .ok_or("new notebook missing from materialized library")?;
+    nested_open_notebook(x, ctrl, &local)
+}
+
 /// Execute one UI command. `Err` is fatal (fail closed); recoverable failures become an
 /// on-screen error dialog with details only in the log.
 fn execute_ui_command(
@@ -4115,26 +4368,55 @@ fn execute_ui_command(
     x: &mut UiExec<'_>,
     ctrl: &mut KindleCtrl,
 ) -> Result<(), String> {
-    if ctrl.store().is_versioned()
-        && !matches!(
-            &cmd,
-            UiCommand::None
-                | UiCommand::Redraw(_)
-                | UiCommand::GoHome
-                | UiCommand::ExitApp
-                | UiCommand::Undo
-                | UiCommand::ToggleEraser
-                | UiCommand::PreviousPage
-                | UiCommand::NextPage
-                | UiCommand::InsertPageAfter
-                | UiCommand::MovePageLeft
-                | UiCommand::MovePageRight
-                | UiCommand::DeletePage
-        )
-    {
-        x.ui.enter_notebook();
-        x.ui.show_error("This action is not available in nested capture qualification.");
-        return present_ui(x, ctrl, None);
+    if x.ui.nested_folders {
+        match cmd {
+            UiCommand::GoHome => {
+                ctrl.store_mut_idle()
+                    .map_err(|e| e.to_string())?
+                    .finish_versioned()?;
+                crate::chrome::clear_erase_mode();
+                nested_reload(x)?;
+                x.ui.enter_home(
+                    active_notebook_index(x.library),
+                    x.library.manifest().notebook_ids.len(),
+                );
+                return present_ui(x, ctrl, None);
+            }
+            UiCommand::OpenNotebook(id) => return nested_open_notebook(x, ctrl, &id),
+            UiCommand::CreateNotebook { title, template } => {
+                return nested_create_notebook(x, ctrl, title, template, None);
+            }
+            UiCommand::CreateNotebookInFolder {
+                title,
+                template,
+                folder_id,
+            } => {
+                return nested_create_notebook(x, ctrl, title, template, Some(folder_id));
+            }
+            cmd @ (UiCommand::CreateFolder(_)
+            | UiCommand::MoveFolder { .. }
+            | UiCommand::RenameFolder { .. }
+            | UiCommand::DeleteFolder(_)
+            | UiCommand::SetNotebookFolder { .. }
+            | UiCommand::RenameNotebook { .. }
+            | UiCommand::DeleteNotebook(_)) => {
+                return nested_folder_command(cmd, x, ctrl);
+            }
+            UiCommand::None | UiCommand::Redraw(_) | UiCommand::ExitApp => {}
+            UiCommand::Undo
+            | UiCommand::ToggleEraser
+            | UiCommand::PreviousPage
+            | UiCommand::NextPage
+            | UiCommand::InsertPageAfter
+            | UiCommand::MovePageLeft
+            | UiCommand::MovePageRight
+            | UiCommand::DeletePage
+                if ctrl.store().is_versioned() => {}
+            _ => {
+                x.ui.show_error("This action is not available in nested capture qualification.");
+                return present_ui(x, ctrl, None);
+            }
+        }
     }
     match cmd {
         UiCommand::None => Ok(()),
@@ -4311,6 +4593,7 @@ fn execute_ui_command(
         }
         UiCommand::ExitApp => request_app_exit(x, ctrl),
         UiCommand::OpenNotebook(id) => open_notebook_from_ui(x, ctrl, &id),
+        UiCommand::MoveFolder { .. } => Err("nested folder move requires V2".into()),
         UiCommand::CreateFolder(title) => folder_mutation(
             x,
             ctrl,
@@ -4963,7 +5246,7 @@ pub fn run_page_session(
                 return abort_after_loading(e);
             }
         };
-    let mut initial_active_page = String::new();
+    let initial_active_page = String::new();
     let mut current_bg: Vec<u8> = Vec::new();
 
     // S2B: outbound replication only with an explicit `--sync-dir` (off by default). Sync
@@ -5088,25 +5371,33 @@ pub fn run_page_session(
     if product_sync {
         ui.enable_sync();
     }
-    let mut folders = FolderStore::open(library.root());
-    if !cfg.nested_capture {
-        if let Some(e) = folders.unreadable() {
-            eprintln!("folders_unreadable detail={e} (folders are read-only this session)");
+    let mut folders = if cfg.nested_capture {
+        let opened = crate::sync_local::read_identity(library.root())
+            .and_then(|id| id.ok_or_else(|| "missing library identity".into()))
+            .and_then(|id| FolderStore::open_versioned(library.root(), id.library_id));
+        match opened {
+            Ok(store) => store,
+            Err(e) => {
+                drop(src);
+                return abort_after_loading(e);
+            }
         }
-        refresh_folder_view(&mut ui, &folders, &library);
-        ui.settle_home(&g, &launch_cards);
+    } else {
+        FolderStore::open(library.root())
+    };
+    ui.nested_folders = cfg.nested_capture;
+    if let Some(e) = folders.unreadable() {
+        eprintln!("folders_unreadable detail={e} (folders are read-only this session)");
     }
+    refresh_folder_view(&mut ui, &folders, &library);
+    ui.settle_home(&g, &launch_cards);
     crate::launch_clock::mark("home_paint_submit");
-    if !cfg.nested_capture {
-        if let Err(e) =
-            transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None)
-        {
-            eprintln!("error: render Home at launch: {e}");
-            drop(src);
-            return abort_after_loading(e);
-        }
-        crate::launch_clock::mark("home_gc16_done");
+    if let Err(e) = transport.render_home(&launch_cards, &ui.folders, None, None, &ui.home, None) {
+        eprintln!("error: render Home at launch: {e}");
+        drop(src);
+        return abort_after_loading(e);
     }
+    crate::launch_clock::mark("home_gc16_done");
     if !cfg.nested_capture {
         println!(
             "app_view=home launch=true selected_notebook={} active_notebook={}",
@@ -5123,31 +5414,6 @@ pub fn run_page_session(
         input_clock,
         RuntimeStore::Unbound,
     );
-    if cfg.nested_capture {
-        let result = (|| -> Result<(), String> {
-            notebook_dir = library.active_notebook_dir();
-            manifest = crate::library::read_notebook_manifest_read_only(&notebook_dir)?;
-            initial_active_page = manifest.active_page_id.clone();
-            ui.enter_notebook();
-            ctrl.transport_mut()
-                .set_chrome_visible(ui.chrome_overlay_visible());
-            notebook_profile = bind_versioned_page(
-                &cfg.data_dir,
-                cfg.sync_dir.as_deref().expect("validated sync directory"),
-                &notebook_dir,
-                &manifest,
-                &initial_active_page,
-                &mut ctrl,
-                &mut current_bg,
-            )?;
-            println!("nested_capture_ready page={initial_active_page}");
-            Ok(())
-        })();
-        if let Err(e) = result {
-            drop(src);
-            return abort_after_loading(e);
-        }
-    }
 
     let mut cal = portrait_wacom_calibration();
     // Proven rotate=3 → Portrait0; reported rotate=1 → Portrait180 (same 180° policy as touch).

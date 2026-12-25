@@ -38,6 +38,7 @@ mod tests {
 
     fn folders() -> Vec<FolderInfo> {
         vec![FolderInfo {
+            parent_id: None,
             id: "folder-1".into(),
             title: "Projects".into(),
             notebook_ids: vec!["notebook-3".into()],
@@ -48,6 +49,7 @@ mod tests {
     /// Title length stays near `"Projects"` so search-tile compact layout thresholds hold.
     fn folders_title_alpha() -> Vec<FolderInfo> {
         vec![FolderInfo {
+            parent_id: None,
             id: "folder-1".into(),
             title: "Alphaes".into(),
             notebook_ids: vec!["notebook-3".into()],
@@ -856,6 +858,7 @@ mod tests {
             page_count: Some(7),
         });
         let folders = vec![FolderInfo {
+            parent_id: None,
             id: "folder-1".into(),
             title: "Match Folder".into(),
             notebook_ids: vec!["notebook-7".into(), "notebook-1".into()],
@@ -921,6 +924,7 @@ mod tests {
             page_count: Some(1),
         });
         let folders = vec![FolderInfo {
+            parent_id: None,
             id: "folder-1".into(),
             title: "Match Folder".into(),
             notebook_ids: vec!["notebook-7".into()],
@@ -991,11 +995,13 @@ mod tests {
         ];
         let folders = vec![
             FolderInfo {
+                parent_id: None,
                 id: "folder-journals".into(),
                 title: "Journals".into(),
                 notebook_ids: vec!["notebook-1".into()],
             },
             FolderInfo {
+                parent_id: None,
                 id: "folder-personal-projects".into(),
                 title: "Personal Projects".into(),
                 notebook_ids: vec![],
