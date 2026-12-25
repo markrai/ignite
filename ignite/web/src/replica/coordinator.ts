@@ -451,6 +451,7 @@ export interface VersionedSessionState {
   projection: ReplicaProjection;
   pending: number;
   accepted: number;
+  pendingOperationIds: string[];
 }
 
 export class VersionedSyncSession {
@@ -507,7 +508,10 @@ export class VersionedSyncSession {
         ...outbox.map((row) => ({ envelope: row.envelope })),
       ],
     });
-    return { head, projection, pending: outbox.length, accepted: accepted.length };
+    return {
+      head, projection, pending: outbox.length, accepted: accepted.length,
+      pendingOperationIds: [...accepted, ...outbox].map((row) => row.operation_id),
+    };
   }
 
   synchronize(): Promise<VersionedSessionState> {

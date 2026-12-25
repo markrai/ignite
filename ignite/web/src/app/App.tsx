@@ -21,8 +21,7 @@ import { LibrarySession, browserClock } from "../state/librarySession";
 import { loadBridge } from "../wasm/bridge";
 import { recordNotebookAccess } from "./libraryPrefs";
 
-/** One tab-wide teardown so a StrictMode remount (and Safari) never opens IDB while the previous connection is closing. */
-let replicaTeardown: Promise<void> = Promise.resolve();
+import { waitReplicaTeardown, setReplicaTeardown } from "../replica/teardown";
 
 interface Connection {
   token: string | null;
@@ -175,6 +174,7 @@ export function App() {
   }, [session]);
 
   const replica = useReplica(conn, session, lock);
+  const onUnauthorized = useCallback(() => lock("Token rejected by the server."), [lock]);
 
   if (phase.kind === "probing") {
     return (
@@ -208,7 +208,7 @@ export function App() {
   const disconnect = product ? signOut : () => lock(null);
   if (nested && libraryId) {
     return <VersionedViewer key={libraryId} libraryId={libraryId} token={phase.conn.token} blobs={phase.conn.blobs} blobApi={phase.conn.blobApi}
-      onDisconnect={disconnect} disconnectLabel={product ? "Sign out" : "Disconnect"} onUnauthorized={() => lock("Token rejected by the server.")}
+      onDisconnect={disconnect} disconnectLabel={product ? "Sign out" : "Disconnect"} onUnauthorized={onUnauthorized}
       onSettings={isAdmin ? () => openSettings(true) : undefined}
       onChooseLibrary={phase.conn.libraries.length > 1 ? () => setPhase({ ...phase, libraryId: null }) : undefined} />;
   }
@@ -250,7 +250,7 @@ function useReplica(conn: Connection | null, session: LibrarySession | null, loc
     let coordinator: SyncCoordinator | null = null;
     let store: ReplicaStore | null = null;
     const onOnline = () => coordinator?.online();
-    const started = replicaTeardown.then(async () => {
+    const started = waitReplicaTeardown().then(async () => {
       if (!live) return;
       try {
         const parts = await startWritableReplica({
@@ -315,7 +315,7 @@ function useReplica(conn: Connection | null, session: LibrarySession | null, loc
       live = false;
       window.removeEventListener("online", onOnline);
       session.setSyncHooks(null, null);
-      replicaTeardown = started
+      setReplicaTeardown(started
         .then(async () => {
           coordinator?.stop();
           if (coordinator) await coordinator.idle();
@@ -323,7 +323,7 @@ function useReplica(conn: Connection | null, session: LibrarySession | null, loc
         })
         .catch(() => {
           store?.close();
-        });
+        }));
     };
   }, [conn, session, lock]);
   return slot && slot.session === session ? slot.handle : { kind: "loading" };
