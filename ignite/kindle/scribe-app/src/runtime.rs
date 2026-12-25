@@ -4404,13 +4404,10 @@ fn start_nested_sync(
     let spawned = thread::Builder::new()
         .name("ignite-nested-sync".into())
         .spawn(move || {
-            let result = versioned_checkpoint::synchronize_cancellable(
-                &root,
-                &dir,
-                device,
-                &cfg,
-                || cancel.load(Ordering::SeqCst),
-            );
+            let result =
+                versioned_checkpoint::synchronize_cancellable(&root, &dir, device, &cfg, || {
+                    cancel.load(Ordering::SeqCst)
+                });
             if result.is_err() && !cancel.load(Ordering::SeqCst) {
                 versioned_checkpoint::apply_checkpoint(&root, &dir, device, Some(&cfg))
                     .map_err(|e| format!("FATAL: nested sync recovery required: {e}"))?;
@@ -4473,7 +4470,9 @@ fn poll_nested_sync(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<bool, S
                 x.nested_sync.next_probe = Instant::now() + nested_sync_delay(0, false, true);
                 println!("nested_sync_incomplete saved_changes_retained=true");
                 if manual {
-                    x.ui.show_error("Sync could not finish. Saved changes are retained; try Sync again.");
+                    x.ui.show_error(
+                        "Sync could not finish. Saved changes are retained; try Sync again.",
+                    );
                 }
             }
         }
@@ -8198,7 +8197,10 @@ mod dev_trigger_tests {
     #[test]
     fn nested_sync_schedule_and_progress_modal_are_bounded() {
         assert_eq!(nested_sync_delay(0, true, false), Duration::from_secs(15));
-        assert_eq!(nested_sync_delay(3, true, false), Duration::from_millis(1200));
+        assert_eq!(
+            nested_sync_delay(3, true, false),
+            Duration::from_millis(1200)
+        );
         assert_eq!(nested_sync_delay(3, false, false), Duration::from_secs(15));
         assert_eq!(nested_sync_delay(3, true, true), Duration::from_secs(60));
         let now = Instant::now();

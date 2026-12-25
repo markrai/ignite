@@ -3459,9 +3459,7 @@ mod tests {
         let before = f.actual();
         let bytes = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
         let checkpoint = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
-        assert!(
-            synchronize_cancellable(&f.root, &f.dir, f.device(), &f.cfg(), || true).is_err()
-        );
+        assert!(synchronize_cancellable(&f.root, &f.dir, f.device(), &f.cfg(), || true).is_err());
         assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), bytes);
         assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint);
         assert_eq!(f.actual(), before);
