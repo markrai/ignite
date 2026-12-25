@@ -2031,6 +2031,11 @@ fn start_or_apply_paper_change(
     match scope {
         PaperChangeScope::ThisPage => {
             let page = ctrl.session.page_id().to_string();
+            if x.ui.nested_folders {
+                nested_apply_paper(x, ctrl, &page, &pixels)?;
+                x.ui.dismiss_change_paper_confirm();
+                return present_ui(x, ctrl, None);
+            }
             match apply_set_page_background(
                 x.notebook_dir,
                 x.manifest,
@@ -2077,20 +2082,27 @@ fn paper_change_step(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), St
         return present_ui(x, ctrl, None);
     };
     let pixels = run.pixels.clone();
-    if let Err(_e) = apply_set_page_background(
-        x.notebook_dir,
-        x.manifest,
-        &page,
-        &pixels,
-        ctrl,
-        x.current_bg,
-    ) {
-        let done = run.done;
-        let total = run.total;
+    let done = run.done;
+    let total = run.total;
+    let result = if x.ui.nested_folders {
+        nested_apply_paper(x, ctrl, &page, &pixels)?;
+        Ok(())
+    } else {
+        apply_set_page_background(
+            x.notebook_dir,
+            x.manifest,
+            &page,
+            &pixels,
+            ctrl,
+            x.current_bg,
+        )
+    };
+    if result.is_err() {
         *x.paper_change_run = None;
         x.ui.show_error(paper_change_incomplete_notice(done, total, true));
         return present_ui(x, ctrl, None);
     }
+    let run = x.paper_change_run.as_mut().ok_or("missing paper change run")?;
     run.done += 1;
     let done = run.done;
     let total = run.total;
@@ -3799,6 +3811,14 @@ fn bootstrap_identity(
     Ok(plan.identity)
 }
 
+fn link_authoring_identity(x: &UiExec<'_>) -> Result<sync_protocol::IdentityFileV1, String> {
+    if x.ui.nested_folders {
+        crate::sync_local::read_identity(x.library.root())?.ok_or_else(|| "missing library identity".into())
+    } else {
+        bootstrap_identity(x.library)
+    }
+}
+
 fn leave_link_picker(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), String> {
     x.ui.link_picker = None;
     if ctrl.store().is_bound() && !x.manifest.notebook_id.is_empty() {
@@ -3819,7 +3839,7 @@ fn begin_create_link(
     if !ctrl.store().is_bound() || x.manifest.notebook_id.is_empty() {
         return present_ui(x, ctrl, None);
     }
-    let identity = match bootstrap_identity(x.library) {
+    let identity = match link_authoring_identity(x) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("link_identity_failed detail={e}");
@@ -3902,7 +3922,7 @@ fn confirm_page_link(
         eprintln!("link_abort reason=source_gone");
         return leave_link_picker(x, ctrl);
     }
-    let identity = match bootstrap_identity(x.library) {
+    let identity = match link_authoring_identity(x) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("link_identity_failed detail={e}");
@@ -3931,6 +3951,24 @@ fn confirm_page_link(
     if let Err(e) = link.validate() {
         eprintln!("link_invalid detail={e}");
         x.ui.show_error("That page can't be linked.");
+        return present_ui(x, ctrl, None);
+    }
+    if x.ui.nested_folders {
+        if !crate::link_picker::selected_target_is_live(x.library, target_nb_local, target_page_local) {
+            x.ui.show_error("That page is no longer available.");
+            return present_ui(x, ctrl, None);
+        }
+        nested_edit_page(
+            x,
+            ctrl,
+            sync_protocol::SyncOperationV1::AddPageLink {
+                notebook_id: pending.source_notebook_id,
+                page_id: pending.source_page_id,
+                link,
+            },
+        )?;
+        x.ui.link_picker = None;
+        x.ui.enter_notebook();
         return present_ui(x, ctrl, None);
     }
     let dir = page_dir(x.notebook_dir, &pending.source_page_local);
@@ -4017,6 +4055,22 @@ fn jump_to_page(
     page_local: &str,
 ) -> Result<(), String> {
     x.ui.modal = None;
+    if x.ui.nested_folders {
+        if notebook_local != x.manifest.notebook_id {
+            nested_open_notebook(x, ctrl, notebook_local)?;
+        }
+        if ctrl.session.page_id() != page_local {
+            versioned_page_action(
+                x.notebook_dir,
+                x.manifest,
+                ctrl,
+                x.current_bg,
+                VersionedPageAction::Existing(page_local.to_owned()),
+            )?;
+        }
+        x.ui.enter_notebook();
+        return present_ui(x, ctrl, None);
+    }
     if notebook_local != x.library.active_notebook_id() {
         open_notebook_from_ui(x, ctrl, notebook_local)?;
     } else if x.ui.view != AppView::Notebook {
@@ -4079,6 +4133,17 @@ fn remove_page_link(
     x.ui.modal = None;
     let page_local = ctrl.session.page_id().to_string();
     let notebook_local = x.manifest.notebook_id.clone();
+    if x.ui.nested_folders {
+        let identity = link_authoring_identity(x)?;
+        let notebook_id = identity.notebook_id(&notebook_local).ok_or("missing notebook binding")?;
+        let page_id = identity.page_id(&notebook_local, &page_local).ok_or("missing page binding")?;
+        nested_edit_page(
+            x,
+            ctrl,
+            sync_protocol::SyncOperationV1::DeletePageLink { notebook_id, page_id, link_id },
+        )?;
+        return present_ui(x, ctrl, None);
+    }
     let dir = page_dir(x.notebook_dir, &page_local);
     let saved = {
         let author = |sync: Option<&crate::sync_outbound::OutboundSync>| -> Result<
@@ -4185,6 +4250,89 @@ fn nested_author(x: &UiExec<'_>, operation: sync_protocol::SyncOperationV2) -> R
             Err(format!("FATAL: journaled operation needs recovery: {e}"))
         }
     }
+}
+
+fn nested_edit_page(
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+    operation: sync_protocol::SyncOperationV1,
+) -> Result<(), String> {
+    if !ctrl.store().is_versioned() {
+        return Err("page edit requires a bound versioned capture".into());
+    }
+    let (root, dir, _) = nested_context(x)?;
+    let current = ctrl.session.page_id().to_owned();
+    ctrl.store_mut_idle().map_err(|e| e.to_string())?.finish_versioned()?;
+    nested_author(x, sync_protocol::SyncOperationV2::Legacy { operation })?;
+    *x.notebook_profile = bind_versioned_page(
+        &root, &dir, x.notebook_dir, x.manifest, &current, ctrl, x.current_bg,
+    )?;
+    Ok(())
+}
+
+fn nested_paper_supported(ctrl: &KindleCtrl) -> bool {
+    match ctrl.store() {
+        RuntimeStore::Versioned(capture) => capture.accepts_background(),
+        _ => false,
+    }
+}
+
+fn nested_apply_paper(
+    x: &mut UiExec<'_>,
+    ctrl: &mut KindleCtrl,
+    page_local: &str,
+    pixels: &[u8],
+) -> Result<(), String> {
+    let (root, dir, device) = nested_context(x)?;
+    let identity = crate::sync_local::read_identity(&root)?.ok_or("missing library identity")?;
+    let notebook_id = identity.notebook_id(&x.manifest.notebook_id).ok_or("missing notebook binding")?;
+    let page_id = identity.page_id(&x.manifest.notebook_id, page_local).ok_or("missing page binding")?;
+    let background = crate::sync_outbound::versioned_checkpoint::cache_local_background(&dir, pixels, device)?;
+    nested_edit_page(
+        x,
+        ctrl,
+        sync_protocol::SyncOperationV1::SetPageBackground { notebook_id, page_id, background },
+    )
+}
+
+fn nested_sync_home(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<(), String> {
+    use crate::sync_outbound::{read_config, versioned_checkpoint};
+    if x.ui.view != AppView::Home || ctrl.store().is_bound() || !ctrl.is_idle() || ctrl.is_armed() {
+        return Err("nested synchronization requires Home with capture closed".into());
+    }
+    let (root, dir, device) = nested_context(x)?;
+    let cfg = match read_config(&dir) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            x.ui.show_error("The nested library has no valid sync configuration.");
+            return present_ui(x, ctrl, None);
+        }
+    };
+    x.ui.show_modal(Modal::Notice {
+        heading: "Synchronizing".into(),
+        body: vec!["Checking the server and saving changes…".into()],
+    });
+    present_ui(x, ctrl, None)?;
+    let result = versioned_checkpoint::synchronize_once(&root, &dir, device, &cfg);
+    // A failed upload can follow a successful verified materialization, so never
+    // resume using the old in-memory repository. Recover the durable checkpoint.
+    if result.is_err() {
+        versioned_checkpoint::apply_checkpoint(&root, &dir, device, Some(&cfg))
+            .map_err(|e| format!("FATAL: nested sync recovery required: {e}"))?;
+    }
+    nested_reload(x)?;
+    match result {
+        Ok(report) => {
+            println!("nested_sync_complete through={} uploaded={} pending={} gate={}",
+                report.through, report.uploaded, report.pending, report.accept_nested_folders);
+            x.ui.show_modal(Modal::Notice {
+                heading: if report.accept_nested_folders { "Synchronization complete" } else { "Synchronization paused" }.into(),
+                body: vec![format!("{} uploaded, {} pending.", report.uploaded, report.pending)],
+            });
+        }
+        Err(_) => x.ui.show_error("Sync could not finish. Saved changes are retained; try Sync again."),
+    }
+    present_ui(x, ctrl, None)
 }
 
 fn nested_folder_command(
@@ -4382,7 +4530,36 @@ fn execute_ui_command(
                 );
                 return present_ui(x, ctrl, None);
             }
+            UiCommand::OpenSync => return nested_sync_home(x, ctrl),
             UiCommand::OpenNotebook(id) => return nested_open_notebook(x, ctrl, &id),
+            UiCommand::PrepareChangePaper { template, scope } => {
+                if !nested_paper_supported(ctrl) {
+                    x.ui.show_error(crate::sync_outbound::PAPER_GATE_OFF);
+                } else {
+                    prepare_change_paper_modal(x, ctrl, template, scope)?;
+                }
+                return present_ui(x, ctrl, None);
+            }
+            UiCommand::ApplyPageTemplate { template, scope } => {
+                if !nested_paper_supported(ctrl) {
+                    x.ui.show_error(crate::sync_outbound::PAPER_GATE_OFF);
+                    return present_ui(x, ctrl, None);
+                }
+                return start_or_apply_paper_change(x, ctrl, template, scope);
+            }
+            UiCommand::CancelPaperChange
+            | UiCommand::OpenTools
+            | UiCommand::ShowToolsTab
+            | UiCommand::OpenPreferences
+            | UiCommand::SetSideButton(_) => {}
+            UiCommand::BeginCreateLink { .. }
+            | UiCommand::LinkPickerCancel
+            | UiCommand::LinkPickerOpenNotebook(_)
+            | UiCommand::LinkPickerSelectPage { .. }
+            | UiCommand::OpenLinkPopup { .. }
+            | UiCommand::JumpLink { .. }
+            | UiCommand::RemoveLink { .. }
+                if ctrl.store().is_versioned() => {}
             UiCommand::CreateNotebook { title, template } => {
                 return nested_create_notebook(x, ctrl, title, template, None);
             }
@@ -5368,7 +5545,7 @@ pub fn run_page_session(
     {
         ui.experiments = prefs::load_experiments(&prefs_path);
     }
-    if product_sync {
+    if product_sync || cfg.nested_capture {
         ui.enable_sync();
     }
     let mut folders = if cfg.nested_capture {

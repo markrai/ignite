@@ -607,6 +607,25 @@ live capability before journaling. No activation or production hold change
 is included. Physical Kindle qualification, Kindle live synchronization and
 remaining Kindle mutation paths are still required.
 
+### NF.5B Kindle runtime completion
+
+The held interactive runtime exposes the Home Sync action. It runs a
+bounded verified synchronization pass only with the capture closed, then
+reloads durable folder and notebook state even after a failed upload.
+There is no network work during handwriting. This qualification path
+currently waits synchronously in Home during explicit Sync; automatic
+synchronization and responsiveness of longer catch-up remain unqualified.
+
+Paper replacement uses the capability of the verified checkpoint bound to
+the open capture. Each accepted page edit closes capture, journals the
+canonical operation and materializes it before reopening the current page.
+All-pages replacement retains the existing prefix-safe progress/cancel
+semantics. Explicit page links use read-only identity resolution and
+journaled add/delete; cross-notebook jumps bind the exact versioned page
+without legacy writes. Settings permit choosing the side-button action,
+but import, restore, software install and other unsupported actions remain
+fenced. Production activation is unchanged.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a

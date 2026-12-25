@@ -1404,6 +1404,7 @@ pub struct VersionedPageCapture {
     used: BTreeSet<StrokeId>,
     pressure_supported: bool,
     replace_supported: bool,
+    background_supported: bool,
     model: VisibleModel,
     faulted: bool,
 }
@@ -1514,11 +1515,16 @@ impl VersionedPageCapture {
                 used,
                 pressure_supported,
                 replace_supported: cached.accept_replace_stroke_lineages,
+                background_supported: cached.accept_set_page_background,
                 model,
                 faulted: false,
             },
             loaded,
         ))
+    }
+
+    pub fn accepts_background(&self) -> bool {
+        !self.faulted && self.background_supported
     }
 
     pub fn context(&self) -> (PathBuf, PathBuf, DeviceGeometry) {
