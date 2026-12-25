@@ -120,6 +120,22 @@ export async function negotiatedLibraryHead(
   };
 }
 
+export async function negotiatedLibraries(
+  token: string | null,
+  fetchFn: FetchLike = (i, init) => fetch(i, init),
+): Promise<LibrarySummary[]> {
+  const raw = await json(await get(fetchFn, token, "/v1/libraries?protocol=2"));
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new ApiError(0, "Malformed versioned library list");
+  const record = raw as Record<string, unknown>;
+  if (record.v !== 2 || !Array.isArray(record.libraries)) throw new ApiError(0, "Malformed versioned library list");
+  return record.libraries.map((row: unknown) => {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) throw new ApiError(0, "Malformed versioned library");
+    const { snapshot_version, ...base } = row as Record<string, unknown>;
+    if (snapshot_version !== 1 && snapshot_version !== 2) throw new ApiError(0, "Unsupported library snapshot version");
+    return { ...validateLibraryList({ v: 1, libraries: [base] })[0]!, snapshot_version };
+  });
+}
+
 export const MAX_REPLAY_BYTES = 32 * 1024 * 1024;
 export const MAX_REPLAY_OPERATIONS = 50_000n;
 

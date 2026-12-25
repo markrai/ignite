@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { negotiatedLibraryHead, type FetchLike } from "../src/api/readOnlyApi";
+import { negotiatedLibraries, negotiatedLibraryHead, type FetchLike } from "../src/api/readOnlyApi";
 import { createReplicaApi } from "../src/api/replicaApi";
 import { manifest } from "./fixtures";
 
@@ -62,5 +62,25 @@ describe("negotiated replica transport", () => {
     expect(bodies).toEqual([`{"envelopes":[${v2}]}`, `{"envelopes":[${v1}]}`]);
     await expect(createReplicaApi(null, fetchFn, 2).submit(lib, [{ operation_id: op, envelope: v1 }])).rejects.toThrow();
     expect(paths).toHaveLength(2);
+  });
+});
+
+describe("negotiated library discovery", () => {
+  it("preserves the snapshot version and full-width ledger cursor", async () => {
+    const result = await negotiatedLibraries(token, async (path, init) => {
+      expect(path).toBe("/v1/libraries?protocol=2");
+      expect(init.method).toBe("GET");
+      expect((init.headers as Record<string, string>).Authorization).toBe(`Bearer ${token}`);
+      return new Response(`{"v":2,"libraries":[{"library_id":"${lib}","head_server_seq":9007199254740993,"snapshot_sha256":"${manifest.snapshot_sha256}","notebook_count":2,"page_count":3,"snapshot_version":2}]}`);
+    });
+    expect(result[0]?.snapshot_version).toBe(2);
+    expect(result[0]?.head_server_seq).toBe(9007199254740993n);
+  });
+
+  it("refuses an unnegotiated or unsupported library list", async () => {
+    await expect(negotiatedLibraries(null, async () => new Response('{"v":1,"libraries":[]}'))).rejects.toThrow();
+    await expect(negotiatedLibraries(null, async () => new Response(JSON.stringify({
+      v: 2, libraries: [{ library_id: lib, snapshot_version: 3 }],
+    })))).rejects.toThrow();
   });
 });

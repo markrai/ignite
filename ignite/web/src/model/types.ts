@@ -111,6 +111,7 @@ export interface SnapshotNotebook {
 export interface SnapshotFolder {
   folder_id: Uuid;
   title: string;
+  parent_folder_id?: Uuid;
 }
 
 export interface SyncSnapshotV1 {
@@ -124,6 +125,7 @@ export interface SyncSnapshotV1 {
 
 /** `GET /v1/libraries` row (no library title exists in the model). */
 export interface LibrarySummary {
+  snapshot_version?: 1 | 2;
   library_id: Uuid;
   /** Full u64 (lossless; never a JS number). */
   head_server_seq: bigint;

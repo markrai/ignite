@@ -436,6 +436,15 @@ export class SyncCoordinator {
   }
 }
 
+export function versionedUnauthorized(error: unknown): boolean {
+  return error instanceof ReplicaUnauthorizedError;
+}
+
+export function versionedConflict(error: unknown): boolean {
+  return (error instanceof StoreError && error.code === "conflict") ||
+    (error instanceof RefusedError && error.status !== 200);
+}
+
 export interface VersionedSessionDeps {
   store: ReplicaStore;
   bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
@@ -451,6 +460,7 @@ export interface VersionedSessionState {
   projection: ReplicaProjection;
   pending: number;
   accepted: number;
+  pendingOperationIds: string[];
 }
 
 export class VersionedSyncSession {
@@ -507,7 +517,10 @@ export class VersionedSyncSession {
         ...outbox.map((row) => ({ envelope: row.envelope })),
       ],
     });
-    return { head, projection, pending: outbox.length, accepted: accepted.length };
+    return {
+      head, projection, pending: outbox.length, accepted: accepted.length,
+      pendingOperationIds: [...accepted, ...outbox].map((row) => row.operation_id),
+    };
   }
 
   synchronize(): Promise<VersionedSessionState> {
@@ -573,6 +586,13 @@ export class VersionedSyncSession {
       const head = this.head;
       if (!head?.accept_nested_folders) throw new StoreError("checkpoint_required", "Refresh an enabled verified session before writing.");
       return this.d.store.commitVerifiedVersionedOp(this.d.libraryId, draft, head, this.d.bridge);
+    });
+  }
+
+  currentView(): Promise<VersionedSessionState> {
+    return this.serial(async () => {
+      if (!this.head) throw new StoreError("checkpoint_required", "Refresh the verified session first.");
+      return this.view(this.head);
     });
   }
 
