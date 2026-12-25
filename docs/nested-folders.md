@@ -589,6 +589,24 @@ links can be viewed. A fresh connection needs a verified checkpoint and
 drained legacy outbox before editing. No production server activation is
 changed by this work.
 
+### NF.5A Web runtime completion
+
+The activated V2 viewer automatically drains queued operations and checks
+for remote changes in read mode. A pending batch is scheduled after a short
+delay; idle and transient-error retries use a bounded interval. Ink and text
+modes defer automatic synchronization to avoid interrupting pointer capture
+or an uncommitted editor. The explicit Sync action remains available.
+Unchanged idle heads avoid full ledger replay; changed heads and nonempty
+outboxes still use the existing verified synchronization path.
+
+Text add/update/delete use the same whole-object editor and durable V2
+envelopes. Page selection, library transitions, structural commands and
+manual synchronization finalize the current text editor first. Paper changes
+reuse the existing publish-once, prefix-safe per-page pipeline and probe the
+live capability before journaling. No activation or production hold change
+is included. Physical Kindle qualification, Kindle live synchronization and
+remaining Kindle mutation paths are still required.
+
 ## Interface
 
 Kindle: keep the existing folder view, add child folder tiles, a breadcrumb/back path, and a

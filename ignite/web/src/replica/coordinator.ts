@@ -16,7 +16,7 @@
 // tabs are harmless (server dedup; ACK recording is idempotent).
 
 import { MAX_BATCH, RefusedError, ReplicaUnauthorizedError, TransientError, createReplicaApi, type ReplicaApi } from "../api/replicaApi";
-import { fetchVerifiedCheckpoint, type FetchLike, type NegotiatedLibraryHead } from "../api/readOnlyApi";
+import { ApiError, fetchVerifiedCheckpoint, negotiatedLibraryHead, type FetchLike, type NegotiatedLibraryHead } from "../api/readOnlyApi";
 import type { ProtocolBridge, ReplicaProjection } from "../wasm/bridge";
 import type { SyncStroke, SyncText } from "../model/types";
 import { fromSeq20, REPLICA_SEQUENCE_EXHAUSTED, toSeq20 } from "./seq";
@@ -445,6 +445,25 @@ export function versionedConflict(error: unknown): boolean {
     (error instanceof RefusedError && error.status !== 200);
 }
 
+export function versionedTransient(error: unknown): boolean {
+  return error instanceof TransientError ||
+    (error instanceof ApiError && (error.status === 0 || error.status >= 500));
+}
+
+export function versionedAutoSyncDelay(state: {
+  mode: "read" | "ink" | "type";
+  busy: boolean;
+  fault: boolean;
+  transient: boolean;
+  pending: number;
+  accepted: number;
+  gate: boolean;
+}): number | null {
+  if (state.mode !== "read" || state.busy || (state.fault && !state.transient)) return null;
+  if (state.fault || !state.gate) return 15_000;
+  return state.pending || state.accepted ? 1_200 : 15_000;
+}
+
 export interface VersionedSessionDeps {
   store: ReplicaStore;
   bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
@@ -523,11 +542,32 @@ export class VersionedSyncSession {
     };
   }
 
-  synchronize(): Promise<VersionedSessionState> {
+  synchronize(force = true): Promise<VersionedSessionState> {
     return this.serial(async () => {
+      const previous = this.head;
       this.head = null;
       const run = async () => {
         const { store, libraryId } = this.d;
+        if (!force && previous) {
+          const { replica, outbox, accepted } = await store.versionedRows(libraryId);
+          if (replica?.wire_version === 2 && !replica.conflict && !outbox.length && !accepted.length) {
+            const probe = await negotiatedLibraryHead(this.d.token, libraryId, this.d.fetchFn);
+            if (
+              probe.genesis_sha256 === previous.genesis_sha256 &&
+              probe.snapshot_sha256 === previous.snapshot_sha256 &&
+              probe.head_server_seq === previous.head_server_seq &&
+              probe.snapshot_version === previous.snapshot_version
+            ) {
+              try {
+                const state = await this.view(probe);
+                this.head = probe;
+                return state;
+              } catch (e) {
+                if (!(e instanceof StoreError && e.code === "stale_confirmed_state")) throw e;
+              }
+            }
+          }
+        }
         let head = await this.refresh();
         const { replica, outbox } = await store.versionedRows(libraryId);
         if (!replica || replica.wire_version !== 2 || replica.conflict) {
