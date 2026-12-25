@@ -3512,7 +3512,10 @@ mod tests {
             .unwrap();
             envelope.operation = operation;
             let bytes = envelope.to_canonical_bytes().unwrap();
-            let body = format!("{{\"envelopes\":[{}]}}", std::str::from_utf8(&bytes).unwrap());
+            let body = format!(
+                "{{\"envelopes\":[{}]}}",
+                std::str::from_utf8(&bytes).unwrap()
+            );
             let response = bounded_agent()
                 .post(&format!(
                     "{}/v1/libraries/{lib}/operations?protocol=2",
@@ -3651,7 +3654,9 @@ mod tests {
             actual.notebooks[0].pages[0].strokes.len(),
             page.strokes.len() + 2
         );
-        assert!(actual.notebooks[0].pages[0].strokes.contains(&remote_stroke));
+        assert!(actual.notebooks[0].pages[0]
+            .strokes
+            .contains(&remote_stroke));
         expected.extend(queued.iter().map(|op| op.bytes.clone()));
         let (head, tail) = store.tail_v2(&lib, 0, 20).unwrap();
         assert_eq!(head, 6);
