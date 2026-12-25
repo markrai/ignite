@@ -543,7 +543,8 @@ describe("independent V2 replicas converge across a deleted destination", () => 
     const make = (store: ReplicaStore, requestActivation: boolean) => new VersionedSyncSession({
       store, bridge: a.b, libraryId: LIB, token: null, requestActivation, fetchFn: server.fetchFn,
     });
-    const first = make(a.store, true);
+    let firstStore = a.store;
+    let first = make(firstStore, true);
     let other = make(otherStore, false);
     try {
       await first.synchronize();
@@ -589,13 +590,18 @@ describe("independent V2 replicas converge across a deleted destination", () => 
       const paused = await first.synchronize();
       expect(paused.pending).toBe(2);
       expect(paused.projection.outcomes).toEqual(["noop", "applied"]);
-      expect((await a.store.versionedRows(LIB)).outbox).toEqual([move, inkA]);
+      expect((await firstStore.versionedRows(LIB)).outbox).toEqual([move, inkA]);
       server.gate(true);
 
       server.expected.push(move, inkA);
       server.fail("lost");
       await expect(first.synchronize()).rejects.toThrow("unreachable");
-      expect((await a.store.versionedRows(LIB)).outbox).toEqual([move, inkA]);
+      expect((await firstStore.versionedRows(LIB)).outbox).toEqual([move, inkA]);
+      await first.close();
+      firstStore.close();
+      firstStore = await ReplicaStore.openVersioned(a.idb);
+      first = make(firstStore, false);
+      expect((await firstStore.versionedRows(LIB)).outbox).toEqual([move, inkA]);
       await other.close();
       otherStore.close();
       otherStore = await ReplicaStore.openVersioned(otherIdb);
@@ -616,12 +622,13 @@ describe("independent V2 replicas converge across a deleted destination", () => 
       expect(final.folders.find((f) => f.folder_id === child)?.parent_folder_id).toBe(parent);
       expect(final.folders.some((f) => f.folder_id === destination)).toBe(false);
       expect(final.notebooks[0]!.pages[0]!.strokes).toHaveLength(page.strokes.length + 2);
+      expect((await firstStore.replica(LIB))?.replica_id).toBe(a.rec.replica_id);
       expect((await otherStore.replica(LIB))?.replica_id).toBe(otherReplica);
       expect(server.posts.at(-1)).toBe(`{"envelopes":[${move.envelope},${inkA.envelope}]}`);
     } finally {
       await first.close();
       await other.close();
-      a.store.close();
+      firstStore.close();
       otherStore.close();
     }
   });

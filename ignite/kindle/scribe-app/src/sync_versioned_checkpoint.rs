@@ -3512,10 +3512,7 @@ mod tests {
             .unwrap();
             envelope.operation = operation;
             let bytes = envelope.to_canonical_bytes().unwrap();
-            let body = format!(
-                "{{\"envelopes\":[{}]}}",
-                std::str::from_utf8(&bytes).unwrap()
-            );
+            let body = format!("{{\"envelopes\":[{}]}}", std::str::from_utf8(&bytes).unwrap());
             let response = bounded_agent()
                 .post(&format!(
                     "{}/v1/libraries/{lib}/operations?protocol=2",
@@ -3596,7 +3593,10 @@ mod tests {
         assert_eq!(paused.uploaded, 0);
         assert!(!paused.accept_nested_folders);
         let mut journal = open_migrated(&f.root, &f.dir).unwrap();
-        assert_eq!(journal.pending().iter().cloned().collect::<Vec<_>>(), queued);
+        assert_eq!(
+            journal.pending().iter().cloned().collect::<Vec<_>>(),
+            queued
+        );
         store.accept_nested_folders.store(true, Ordering::SeqCst);
 
         let agent = bounded_agent();
@@ -3614,7 +3614,10 @@ mod tests {
             },
         );
         assert!(lost.is_err());
-        assert_eq!(journal.pending().iter().cloned().collect::<Vec<_>>(), queued);
+        assert_eq!(
+            journal.pending().iter().cloned().collect::<Vec<_>>(),
+            queued
+        );
         drop(journal);
         let accepted = store.snapshot_v2(&lib).unwrap();
         assert_eq!(accepted.through_server_seq, 6);
@@ -3625,35 +3628,51 @@ mod tests {
         assert_eq!(store.snapshot_v2(&lib).unwrap(), accepted);
 
         let actual = f.actual();
-        assert_eq!(actual.to_canonical_bytes().unwrap(), accepted.snapshot_bytes);
+        assert_eq!(
+            actual.to_canonical_bytes().unwrap(),
+            accepted.snapshot_bytes
+        );
         assert_eq!(
             sha256_hex(&actual.to_canonical_bytes().unwrap()).as_str(),
             accepted.snapshot_sha256
         );
         assert_eq!(actual.notebooks[0].folder_id, Some(parent));
         assert_eq!(
-            actual.folders.iter().find(|f| f.folder_id == child).unwrap().parent_folder_id,
+            actual
+                .folders
+                .iter()
+                .find(|f| f.folder_id == child)
+                .unwrap()
+                .parent_folder_id,
             Some(parent)
         );
         assert!(actual.folders.iter().all(|f| f.folder_id != destination));
-        assert_eq!(actual.notebooks[0].pages[0].strokes.len(), page.strokes.len() + 2);
+        assert_eq!(
+            actual.notebooks[0].pages[0].strokes.len(),
+            page.strokes.len() + 2
+        );
         assert!(actual.notebooks[0].pages[0].strokes.contains(&remote_stroke));
         expected.extend(queued.iter().map(|op| op.bytes.clone()));
         let (head, tail) = store.tail_v2(&lib, 0, 20).unwrap();
         assert_eq!(head, 6);
         assert_eq!(
-            tail.into_iter().map(|row| row.envelope_bytes).collect::<Vec<_>>(),
+            tail.into_iter()
+                .map(|row| row.envelope_bytes)
+                .collect::<Vec<_>>(),
             expected
         );
         let journal = open_migrated(&f.root, &f.dir).unwrap();
         assert_eq!(journal.acked_client_seq(), 2);
         assert_eq!(
-            journal.accepted().iter().map(|a| a.op.clone()).collect::<Vec<_>>(),
+            journal
+                .accepted()
+                .iter()
+                .map(|a| a.op.clone())
+                .collect::<Vec<_>>(),
             queued
         );
         assert!(store.verify_replay(&lib).unwrap());
         assert!(store.snapshot(&lib).is_err());
         assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
     }
-
 }
