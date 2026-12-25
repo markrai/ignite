@@ -202,12 +202,15 @@ function verified(b: ProtocolBridge, replicaId: string, rows: VersionedOutboxRow
     rows: [],
   };
   const initial = b.projectReplicaPending(projection);
-  const final = b.projectReplicaPending({
+  const final = rows.reduce((state, row, index) => b.projectReplicaPending({
     ...projection,
-    snapshot: initial.snapshot,
-    history: initial.history,
-    rows: rows.map((row) => ({ envelope: row.envelope })),
-  });
+    replica_id: JSON.parse(row.envelope).replica_id as string,
+    snapshot_version: state.snapshot_version,
+    snapshot: state.snapshot,
+    history: state.history,
+    confirmed_through: String(index),
+    rows: [{ envelope: row.envelope }],
+  }), initial);
   const genesisHash = hash(initial.snapshot);
   const head = {
     ...ctx.head,
@@ -528,5 +531,105 @@ describe("automatic V2 runtime synchronization", () => {
     expect((await view()).texts).toEqual([]);
     await session.close();
     store.close();
+  });
+});
+
+describe("independent V2 replicas converge across a deleted destination", () => {
+  it("retains original bytes and converges both durable stores after a lost response", async () => {
+    const a = await setup();
+    const otherIdb = freshIdb();
+    let otherStore = await ReplicaStore.openVersioned(otherIdb);
+    const server = sessionServer(a.b, a.rec.replica_id);
+    const make = (store: ReplicaStore, requestActivation: boolean) => new VersionedSyncSession({
+      store, bridge: a.b, libraryId: LIB, token: null, requestActivation, fetchFn: server.fetchFn,
+    });
+    let firstStore = a.store;
+    let first = make(firstStore, true);
+    let other = make(otherStore, false);
+    try {
+      await first.synchronize();
+      const activation = await first.commit(a.nested);
+      const destination = a.b.mintId("folder");
+      const createDestination = await first.commit({
+        operation_id: a.b.mintId("operation"),
+        operation: { type: "create_nested_folder", folder_id: destination, title: "Destination" },
+      });
+      server.expected.push(activation, createDestination);
+      await first.synchronize();
+      await other.synchronize();
+      const otherReplica = (await otherStore.replica(LIB))!.replica_id;
+      expect(otherReplica).not.toBe(a.rec.replica_id);
+
+      const move = await first.commit({
+        operation_id: a.b.mintId("operation"),
+        operation: { type: "move_folder", folder_id: child, parent_folder_id: destination },
+      });
+      const initial = displayProjection((await first.currentView()).projection);
+      expect(initial.folders.find((f) => f.folder_id === child)?.parent_folder_id).toBe(destination);
+      const nb = initial.notebooks[0]!;
+      const page = nb.pages[0]!;
+      const localStroke = async (session: VersionedSyncSession, x: number) => {
+        const id = a.b.mintId("stroke");
+        return session.commit({
+          operation_id: a.b.mintId("operation"),
+          operation: legacyOperation({
+            type: "add_stroke", notebook_id: nb.notebook_id, page_id: page.page_id,
+            stroke: { stroke_id: id, root_id: id, style: "legacy-fixed-v1", points: [{ x, y: 2000 }, { x: x + 500, y: 2500 }] },
+          }),
+        });
+      };
+      const inkA = await localStroke(first, 1000);
+      const deletion = await other.commit({
+        operation_id: a.b.mintId("operation"),
+        operation: legacyOperation({ type: "delete_folder", folder_id: destination }),
+      });
+      const inkB = await localStroke(other, 2000);
+      server.expected.push(deletion, inkB);
+      await other.synchronize();
+      server.gate(false);
+      const paused = await first.synchronize();
+      expect(paused.pending).toBe(2);
+      expect(paused.projection.outcomes).toEqual(["noop", "applied"]);
+      expect((await firstStore.versionedRows(LIB)).outbox).toEqual([move, inkA]);
+      server.gate(true);
+
+      server.expected.push(move, inkA);
+      server.fail("lost");
+      await expect(first.synchronize()).rejects.toThrow("unreachable");
+      expect((await firstStore.versionedRows(LIB)).outbox).toEqual([move, inkA]);
+      await first.close();
+      firstStore.close();
+      firstStore = await ReplicaStore.openVersioned(a.idb);
+      first = make(firstStore, false);
+      expect((await firstStore.versionedRows(LIB)).outbox).toEqual([move, inkA]);
+      await other.close();
+      otherStore.close();
+      otherStore = await ReplicaStore.openVersioned(otherIdb);
+      other = make(otherStore, false);
+      const stateB = await other.synchronize();
+      const postsBefore = server.posts.length;
+      const stateA = await first.synchronize();
+      expect(server.posts).toHaveLength(postsBefore);
+      expect(stateA.pending).toBe(0);
+      expect(stateB.pending).toBe(0);
+      expect(stateA.head.head_server_seq).toBe(6n);
+      expect(stateB.head.head_server_seq).toBe(6n);
+      expect(stateA.head.snapshot_sha256).toBe(stateB.head.snapshot_sha256);
+      expect(hash(stateA.projection.snapshot)).toBe(stateA.head.snapshot_sha256);
+      expect(stateA.projection.snapshot).toBe(stateB.projection.snapshot);
+      expect(stateA.projection.history).toBe(stateB.projection.history);
+      const final = displayProjection(stateA.projection);
+      expect(final.folders.find((f) => f.folder_id === child)?.parent_folder_id).toBe(parent);
+      expect(final.folders.some((f) => f.folder_id === destination)).toBe(false);
+      expect(final.notebooks[0]!.pages[0]!.strokes).toHaveLength(page.strokes.length + 2);
+      expect((await firstStore.replica(LIB))?.replica_id).toBe(a.rec.replica_id);
+      expect((await otherStore.replica(LIB))?.replica_id).toBe(otherReplica);
+      expect(server.posts.at(-1)).toBe(`{"envelopes":[${move.envelope},${inkA.envelope}]}`);
+    } finally {
+      await first.close();
+      await other.close();
+      firstStore.close();
+      otherStore.close();
+    }
   });
 });
