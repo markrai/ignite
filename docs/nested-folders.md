@@ -628,8 +628,8 @@ fenced. Production activation is unchanged.
 
 ### NF.5C.1 Kindle Home synchronization scheduling
 
-The held runtime checks for changes on Home after 15 seconds of idle
-time. A read-only background head probe compares the published apply
+The held runtime schedules periodic Home checks, beginning after a
+15-second interval and only at an input-idle safe point. A read-only background head probe compares the published apply
 marker, checkpoint and capability binding. It does not acquire the
 capture lock or authorize any operation. Matching heads with no eligible
 queued work need no full replay or panel refresh. A changed head or enabled
@@ -688,6 +688,8 @@ existing sort modes applied within each parent, and preserve selection by identi
 - NF.2c.2b.2c: coordinated drained Kindle local metadata and replica epoch migration (this checkpoint).
 - NF.3: Kindle creation, browsing, moves, deletion, search and breadcrumbs.
 - NF.4: Web parity, including offline operations and conflict handling.
-- NF.5: mixed-version, restore, rollback, convergence and physical Kindle qualification.
+- NF.5C.1: held automatic Home synchronization and qualification plan (this checkpoint).
+- NF.5C.2: execute [the qualification matrix](qa/nested-folders-qualification.md), resolve measured regressions and review production admission.
+- NF.5D: explicitly approved activation and release; no automatic migration.
 
 No production feature enablement or release version change is included in this checkpoint.

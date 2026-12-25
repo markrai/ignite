@@ -1,0 +1,96 @@
+# Nested folders: NF.5C qualification matrix
+
+Status: **NOT RUN**. This is the test plan, not evidence of a pass. Keep
+production V2 activation and ordinary runtime migration fenced.
+
+## Preconditions
+
+- Use one frozen source commit, matching ARMv7hf binary, WASM and server
+  artifacts. Record their SHA-256 hashes and firmware, server and browser
+  versions.
+- All CI jobs pass for that commit. The existing QA harness evidence must
+  distinguish automated, artifact and physical results.
+- Follow [physical QA isolation](physical-qa-isolation.md). Use a designated
+  disposable Kindle and isolated non-production server. Do not repoint the
+  production host, register a second app, install on the production Kindle
+  or bypass lifecycle ownership merely because held standalone capture
+  exists. The approved physical launch/isolation procedure is a prerequisite.
+- Record a verified V1 backup and test restoration into a separate target
+  before migration. Keep the source data and backup immutable. Use distinct
+  replica identities; never duplicate a live replica journal into two writers.
+- Run both flat and nested fixtures. Begin with a drained V1 outbox and a
+  matching server head; verify migration, explicit V2 activation and the
+  held runtime admission before accepting ordinary V2 operations.
+
+## Automated and cross-client cases
+
+| Case | Pass condition |
+| --- | --- |
+| Mixed-version enumeration and downgrade | V1 continues on flat libraries. Activated libraries refuse V1 writes and lossy backup/export. V2 discovery preserves both types. |
+| Hierarchy | Depth 1–3, cycle and depth-4 refusal, legal move and delete/promotion; notebook membership preserved on both clients. |
+| Offline editing | Kindle and browser each queue operations disconnected; original canonical bytes survive restart and reconnect. |
+| Concurrent hierarchy edits | Conflicting moves/deletes produce documented reducer outcomes, no cycle or orphan; both clients converge to the same canonical snapshot digest at the same server cursor. |
+| Ink and edits | Add, undo, erase, move, text, links and paper changes preserve the exact expected canonical state; unsupported operations visibly refuse. |
+| Interrupted upload | Drop response after server acceptance; restart each client; recover matching receipt without duplicate operation, sequence or ink. |
+| Interrupted local apply | Interrupt at journal/apply publication boundaries; resume exact target or refuse without overwriting unrelated local data. |
+| Gate changes | Disable/re-enable V2, background and replacement gates with a nonempty queue; retained bytes unchanged; resume only under an enabled verified head. |
+| Archive restore | Mixed-version archive validates, restores into a new isolated library, and preserves hierarchy, page content and digests after identity rekeying. |
+| Rollback | Prior V1 executable refuses migrated storage; recovery uses tested compatible binary/data restoration, not executable-only rollback. |
+
+Retain exact ledger bytes and before/after digests, cursor and ACK counts,
+browser outbox and Kindle checkpoint evidence for each case. An expected
+semantic refusal is not a lost operation. Unexpected data loss, duplicate
+acceptance, inconsistent digests or successful downgrade is a release blocker.
+
+## Physical Kindle cases
+
+Compare against the current qualified V1 build using equivalent disposable
+notebooks, matching orientation, geometry and brush settings. Repeat each
+case, including cold launch and warm runs. Save raw diagnostic logs rather
+than only averages.
+
+- Create, navigate, rename, search, move and promote nested folders at all
+  depths; return from a notebook into the correct scope.
+- Exercise rapid consecutive strokes, long strokes, undo, partial erase,
+  lasso move, text display, linked-page jumps, page insert/move/delete and
+  paper changes. Compare persistence timing and input backlog to V1.
+- Leave Home idle across several probe intervals; unchanged heads cause
+  no automatic progress dialog or panel refresh. Change data remotely;
+  confirm automatic Home sync and reload. Queue enough local operations
+  for multiple batches; check that each batch drains, exact bytes survive
+  failure, and paused gates do not cause repeated full replay.
+- Open a notebook while a head probe is in flight. A read-only probe may
+  complete, but no mutating sync pass may run until capture is closed.
+  Start explicit or automatic full sync, tap its progress dialog and
+  underlying tiles, and verify that no stale tap opens or edits a page.
+- Exercise signal/exit during a slow head request and after a submitted
+  batch; verify input devices are released, worker completion or recovery
+  is evidenced, and singleton is not released while a writer survives.
+- Repeat sleep/wake, orientation changes and the previously deferred OR.4
+  scenarios with a bound page and while Home synchronization is pending.
+  Do not extend support to rotation during a wet stroke.
+- Test a realistic large library and near replay limits. Record RSS/peak RSS,
+  CPU, Home and page-open/close latency, full replay duration, paper and
+  erase/move latency, stroke commit p50/p95/max, rapid-second-down acceptance
+  and input stream gaps. Include cold and warm results.
+
+## Proposed performance admission (requires owner review)
+
+Require zero unexpected persistence errors, lost or duplicated strokes,
+active input gaps, unjournaled writes, or deadlocks in the test set. Compare
+V2 p95 stroke-commit and page-transition times with the measured V1 baseline.
+Do not invent a latency pass threshold from host results: agree on tolerable
+absolute and relative regression once the physical baseline is captured.
+Record both the additional per-stroke journal durability cost and the
+uncompacted history/replay costs. A successful small-library smoke test
+does not qualify large libraries.
+
+## Release decision
+
+NF.5C remains NOT RUN until the actual evidence is reviewed. A passing CI
+run alone does not authorize deployment or migration. Any release decision
+must additionally resolve the ordinary production launch and lifecycle
+admission, activation consent, backup/restore path, bounded replay and
+journal growth, and feature parity/refusal policy. Keep production
+activation off until those are explicitly accepted. Do not infer a
+PHYSICAL_QA_PASS from this document.

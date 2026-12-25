@@ -952,11 +952,7 @@ fn synchronize_locked(
     })
 }
 
-fn head_needs_sync(
-    dir: &Path,
-    epoch: &SyncStateV1,
-    head: &Head,
-) -> Result<bool, String> {
+fn head_needs_sync(dir: &Path, epoch: &SyncStateV1, head: &Head) -> Result<bool, String> {
     validate_head(epoch, head)?;
     let Some(applied) = read_apply(dir)? else {
         return Ok(true);
@@ -3416,8 +3412,14 @@ mod tests {
         let checkpoint_before = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
         assert!(head_needs_sync(&f.dir, &f.epoch, &head).unwrap());
         assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
-        assert_eq!(fs::read(f.dir.join(VERSIONED_APPLY_FILE)).unwrap(), apply_before);
-        assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint_before);
+        assert_eq!(
+            fs::read(f.dir.join(VERSIONED_APPLY_FILE)).unwrap(),
+            apply_before
+        );
+        assert_eq!(
+            fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(),
+            checkpoint_before
+        );
 
         let mut journal = open_migrated(&f.root, &f.dir).unwrap();
         let op = journal.pending()[0].clone();
@@ -3457,10 +3459,11 @@ mod tests {
         let before = f.actual();
         let bytes = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
         let checkpoint = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
-        assert!(synchronize_cancellable(&f.root, &f.dir, f.device(), &f.cfg(), || true).is_err());
+        assert!(
+            synchronize_cancellable(&f.root, &f.dir, f.device(), &f.cfg(), || true).is_err()
+        );
         assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), bytes);
         assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint);
         assert_eq!(f.actual(), before);
     }
-
 }

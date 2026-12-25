@@ -4331,10 +4331,8 @@ fn nested_apply_paper(
     )
 }
 
-type NestedSyncResult = Result<
-    Result<crate::sync_outbound::versioned_checkpoint::VersionedSyncReport, String>,
-    String,
->;
+type NestedSyncResult =
+    Result<Result<crate::sync_outbound::versioned_checkpoint::VersionedSyncReport, String>, String>;
 
 struct NestedHomeSync {
     next_probe: Instant,
@@ -4370,9 +4368,9 @@ impl NestedHomeSync {
         if let Some(probe) = self.probe.take() {
             let _ = probe.join();
         }
-        self.worker.take().is_none_or(|(_, worker)| {
-            matches!(worker.join(), Ok(Ok(_)))
-        })
+        self.worker
+            .take()
+            .is_none_or(|(_, worker)| matches!(worker.join(), Ok(Ok(_))))
     }
 }
 
@@ -4437,10 +4435,7 @@ fn start_nested_sync(
     }
 }
 
-fn poll_nested_sync(
-    x: &mut UiExec<'_>,
-    ctrl: &mut KindleCtrl,
-) -> Result<bool, String> {
+fn poll_nested_sync(x: &mut UiExec<'_>, ctrl: &mut KindleCtrl) -> Result<bool, String> {
     use crate::sync_outbound::{read_config, versioned_checkpoint};
 
     if let Some((_, worker)) = &x.nested_sync.worker {
@@ -4494,7 +4489,11 @@ fn poll_nested_sync(
         return Ok(false);
     }
 
-    if x.nested_sync.probe.as_ref().is_some_and(|job| job.is_finished()) {
+    if x.nested_sync
+        .probe
+        .as_ref()
+        .is_some_and(|job| job.is_finished())
+    {
         let job = x.nested_sync.probe.take().expect("finished head probe");
         let stale = std::mem::take(&mut x.nested_sync.probe_stale);
         let result = job.join();
