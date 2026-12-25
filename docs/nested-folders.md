@@ -641,9 +641,11 @@ Home input fenced until the repository has been reloaded. No full pass
 starts with a bound capture, pen/finger contact, pending command, search
 editor or hidden display. A read-only probe already in flight may finish
 after leaving Home, but cannot materialize or author. Shutdown joins the
-workers before releasing the process singleton. Long full passes may
-still delay opening a notebook or shutdown; device responsiveness and
-memory have not yet been measured. The production migration hold stays
+workers before releasing the process singleton. On exit, cancellation is
+checked before replay GETs and uploads; a request already in progress
+or local materialization must finish safely. Long full passes may still
+delay opening a notebook or shutdown. Device responsiveness and memory
+have not yet been measured. The production migration hold stays
 in place.
 
 ## Interface

@@ -830,9 +830,13 @@ fn upload_batch(
     library: LibraryId,
     batch: &[VersionedOp],
     body: &[u8],
+    cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
     let base = cfg.server_base_url.trim_end_matches('/');
     for op in batch {
+        if cancelled() {
+            return Err("versioned synchronization cancelled".into());
+        }
         let SyncOperationV2::Legacy { operation } = &op.envelope.operation else {
             continue;
         };
@@ -861,6 +865,9 @@ fn upload_batch(
         if !matches!(response.status(), 200 | 201) {
             return Err(format!("versioned blob upload HTTP {}", response.status()));
         }
+    }
+    if cancelled() {
+        return Err("versioned synchronization cancelled".into());
     }
     let response = agent
         .post(&format!(
@@ -1004,6 +1011,19 @@ pub fn synchronize_once(
     device: DeviceGeometry,
     cfg: &SyncConfigV1,
 ) -> Result<VersionedSyncReport, String> {
+    synchronize_cancellable(root, dir, device, cfg, || false)
+}
+
+pub fn synchronize_cancellable(
+    root: &Path,
+    dir: &Path,
+    device: DeviceGeometry,
+    cfg: &SyncConfigV1,
+    cancelled: impl Fn() -> bool,
+) -> Result<VersionedSyncReport, String> {
+    if cancelled() {
+        return Err("versioned synchronization cancelled".into());
+    }
     let mut journal = open_migrated(root, dir)?;
     check_link(journal.epoch(), cfg)?;
     let agent = bounded_agent();
@@ -1013,8 +1033,15 @@ pub fn synchronize_once(
         device,
         Some(cfg),
         &mut journal,
-        |epoch| fetch(epoch, |path, limit| bounded_get(&agent, cfg, path, limit)),
-        |library, batch, body| upload_batch(&agent, cfg, dir, library, batch, body),
+        |epoch| {
+            fetch(epoch, |path, limit| {
+                if cancelled() {
+                    return Err("versioned synchronization cancelled".into());
+                }
+                bounded_get(&agent, cfg, path, limit)
+            })
+        },
+        |library, batch, body| upload_batch(&agent, cfg, dir, library, batch, body, &cancelled),
     )
 }
 
@@ -3366,4 +3393,74 @@ mod tests {
         assert_eq!(final_state.notebooks[0].pages[0].strokes, changed.strokes);
         assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
     }
+    #[test]
+    fn home_probe_is_advisory_read_only_and_detects_pending_work_and_gate_changes() {
+        let f = ApplyFixture::new();
+        f.stage();
+        apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+        let checkpoint: DurableCheckpoint = read_json(&f.dir.join(CHECKPOINT_FILE)).unwrap();
+        let mut head = Head {
+            library_id: f.epoch.library_id,
+            genesis_sha256: f.epoch.genesis_sha256.clone(),
+            head_server_seq: checkpoint.through,
+            snapshot_sha256: checkpoint.snapshot_sha256.clone(),
+            protocol_version: 2,
+            snapshot_version: 2,
+            nested_folders_active: true,
+            accept_nested_folders: true,
+            accept_set_page_background: false,
+            accept_replace_stroke_lineages: false,
+        };
+        let journal_before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        let apply_before = fs::read(f.dir.join(VERSIONED_APPLY_FILE)).unwrap();
+        let checkpoint_before = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
+        assert!(head_needs_sync(&f.dir, &f.epoch, &head).unwrap());
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
+        assert_eq!(fs::read(f.dir.join(VERSIONED_APPLY_FILE)).unwrap(), apply_before);
+        assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint_before);
+
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let op = journal.pending()[0].clone();
+        let report = synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            None,
+            &mut journal,
+            |_| Ok(verified_with_local(&f, Some(&op), true)),
+            |_, _, _| panic!("already accepted operation must not be uploaded"),
+        )
+        .unwrap();
+        drop(journal);
+        assert_eq!(report.pending, 0);
+        let checkpoint: DurableCheckpoint = read_json(&f.dir.join(CHECKPOINT_FILE)).unwrap();
+        head.head_server_seq = checkpoint.through;
+        head.snapshot_sha256 = checkpoint.snapshot_sha256;
+        assert!(!head_needs_sync(&f.dir, &f.epoch, &head).unwrap());
+        head.accept_set_page_background = true;
+        assert!(head_needs_sync(&f.dir, &f.epoch, &head).unwrap());
+        head.accept_set_page_background = false;
+        head.accept_nested_folders = false;
+        assert!(head_needs_sync(&f.dir, &f.epoch, &head).unwrap());
+        head.accept_nested_folders = true;
+        head.head_server_seq += 1;
+        assert!(head_needs_sync(&f.dir, &f.epoch, &head).unwrap());
+        head.protocol_version = 1;
+        assert!(head_needs_sync(&f.dir, &f.epoch, &head).is_err());
+    }
+
+    #[test]
+    fn cancelled_sync_does_not_change_local_journal_or_checkpoint() {
+        let f = ApplyFixture::new();
+        f.stage();
+        apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+        let before = f.actual();
+        let bytes = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        let checkpoint = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
+        assert!(synchronize_cancellable(&f.root, &f.dir, f.device(), &f.cfg(), || true).is_err());
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), bytes);
+        assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint);
+        assert_eq!(f.actual(), before);
+    }
+
 }

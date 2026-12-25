@@ -4341,6 +4341,7 @@ struct NestedHomeSync {
     probe: Option<thread::JoinHandle<Result<bool, String>>>,
     probe_stale: bool,
     worker: Option<(bool, thread::JoinHandle<NestedSyncResult>)>,
+    cancel: Arc<AtomicBool>,
 }
 
 fn nested_sync_delay(pending: usize, enabled: bool, failed: bool) -> Duration {
@@ -4360,10 +4361,12 @@ impl NestedHomeSync {
             probe: None,
             probe_stale: false,
             worker: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn shutdown(&mut self) -> bool {
+        self.cancel.store(true, Ordering::SeqCst);
         if let Some(probe) = self.probe.take() {
             let _ = probe.join();
         }
@@ -4399,11 +4402,18 @@ fn start_nested_sync(
     };
     x.ui.show_modal(Modal::NestedSyncProgress);
     present_ui(x, ctrl, None)?;
+    let cancel = Arc::clone(&x.nested_sync.cancel);
     let spawned = thread::Builder::new()
         .name("ignite-nested-sync".into())
         .spawn(move || {
-            let result = versioned_checkpoint::synchronize_once(&root, &dir, device, &cfg);
-            if result.is_err() {
+            let result = versioned_checkpoint::synchronize_cancellable(
+                &root,
+                &dir,
+                device,
+                &cfg,
+                || cancel.load(Ordering::SeqCst),
+            );
+            if result.is_err() && !cancel.load(Ordering::SeqCst) {
                 versioned_checkpoint::apply_checkpoint(&root, &dir, device, Some(&cfg))
                     .map_err(|e| format!("FATAL: nested sync recovery required: {e}"))?;
             }
@@ -7762,7 +7772,6 @@ pub fn run_page_session(
             }
         }
     };
-    let nested_sync_shutdown_failed = !nested_sync.shutdown();
     // Exit: end any casting session (bounded); the receiver clears the page when it closes.
     #[cfg(feature = "experimental_roku_cast")]
     cast_service.shutdown();
@@ -7771,6 +7780,8 @@ pub fn run_page_session(
     let final_active = ctrl.session.page_id().to_string();
     let pump_max_backlog = src.max_backlog() as u64;
     drop(src);
+    drop(touch);
+    let nested_sync_shutdown_failed = !nested_sync.shutdown();
     crate::launch_diag::live().emit_stats_at_shutdown();
     println!("eviocgrab=released");
 
@@ -8183,6 +8194,21 @@ mod dev_trigger_tests {
         args.push("--display-events-stdin".into());
         assert!(default_config(8000, false, &args).is_err());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn nested_sync_schedule_and_progress_modal_are_bounded() {
+        assert_eq!(nested_sync_delay(0, true, false), Duration::from_secs(15));
+        assert_eq!(nested_sync_delay(3, true, false), Duration::from_millis(1200));
+        assert_eq!(nested_sync_delay(3, false, false), Duration::from_secs(15));
+        assert_eq!(nested_sync_delay(3, true, true), Duration::from_secs(60));
+        let now = Instant::now();
+        let mut jobs = NestedHomeSync::new(now);
+        assert_eq!(jobs.next_probe, now + Duration::from_secs(15));
+        assert!(jobs.shutdown());
+        assert!(jobs.cancel.load(Ordering::SeqCst));
+        let spec = crate::modal::dialog_spec(&Modal::NestedSyncProgress).unwrap();
+        assert!(spec.buttons.is_empty());
     }
 
     #[test]
