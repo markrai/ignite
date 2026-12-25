@@ -42,6 +42,15 @@ browser outbox and Kindle checkpoint evidence for each case. An expected
 semantic refusal is not a lost operation. Unexpected data loss, duplicate
 acceptance, inconsistent digests or successful downgrade is a release blocker.
 
+## NF.5C.2 automated evidence additions
+
+The final NF.5C.1 commit `2326212` passed workflow [51824153636](https://github.com/markrai/ignite/actions/runs/51824153636). That qualifies the existing host/CI checks, not physical use. The following new regression scenarios must pass CI before progressing:
+
+- Native host: authenticated loopback server, verified migration, real V2 HTTP fetch/upload, offline page capture, concurrent remote deletion and ink, paused gate, simulated lost successful upload response, reopened journal, exact ledger bytes and snapshot digest comparison. The remote author is a protocol peer, not a running browser.
+- Browser host: two independent durable IndexedDB test stores using the actual WASM bridge and verified replay with a simulated HTTP ledger; concurrent move/delete and ink, gate pause, lost response and reopen, equal canonical snapshot/history and exact retained bytes.
+
+Both tests are automated host-level coverage. They do not yet constitute a real browser-to-Kindle end-to-end pass, physical input qualification, archive restoration on the device, or release approval. No production gate is changed.
+
 ## Physical Kindle cases
 
 Compare against the current qualified V1 build using equivalent disposable

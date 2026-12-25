@@ -2268,6 +2268,10 @@ mod tests {
 
     impl ApplyFixture {
         fn new() -> Self {
+            Self::with_server(None)
+        }
+
+        fn with_server(server: Option<&crate::sync_outbound::tests::Server>) -> Self {
             use crate::folders::FolderStore;
             use crate::sync_outbound::{
                 initial_base_store, nested_migration::migrate_drained_epoch,
@@ -2298,7 +2302,9 @@ mod tests {
                 genesis_uploaded: true,
                 acked_client_seq: 0,
                 next_client_seq: 1,
-                server_base_url: Some("http://127.0.0.1:1".into()),
+                server_base_url: Some(
+                    server.map_or_else(|| "http://127.0.0.1:1".into(), |s| s.url()),
+                ),
                 server_cursor: 0,
                 server_id: None,
             };
@@ -2318,7 +2324,20 @@ mod tests {
                 write_atomic(&e.sync, name, b"").unwrap();
             }
             write_json(&e.sync, STATE_FILE, &epoch).unwrap();
-            let epoch = migrate_drained_epoch(&e.lib, &e.sync, &head).unwrap();
+            let epoch = if let Some(server) = server {
+                server.handle.store.bootstrap(&raw).unwrap();
+                let cfg = SyncConfigV1 {
+                    v: 1,
+                    server_base_url: server.url(),
+                    token: server.token.clone(),
+                    debug_drop_first_ack: false,
+                    debug_crash_point: None,
+                    server_id: None,
+                };
+                migrate_verified(&e.lib, &e.sync, &cfg).unwrap()
+            } else {
+                migrate_drained_epoch(&e.lib, &e.sync, &head).unwrap()
+            };
             Self {
                 root: e.lib,
                 dir: e.sync,
@@ -3464,4 +3483,177 @@ mod tests {
         assert_eq!(fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap(), checkpoint);
         assert_eq!(f.actual(), before);
     }
+
+    #[test]
+    fn authenticated_native_sync_converges_after_remote_delete_and_lost_upload_response() {
+        use std::sync::atomic::Ordering;
+        use sync_engine::testkit::{line, sk};
+
+        let server = crate::sync_outbound::tests::server("nested-convergence");
+        let store = &server.handle.store;
+        store.accept_nested_folders.store(true, Ordering::SeqCst);
+        let f = ApplyFixture::with_server(Some(&server));
+        let cfg = SyncConfigV1 {
+            token: server.token.clone(),
+            ..f.cfg()
+        };
+        let library = f.epoch.library_id;
+        let lib = library.to_string();
+        let parent = f.flat.folders[0].folder_id;
+        let notebook = &f.flat.notebooks[0];
+        let page = &notebook.pages[0];
+        let mut remote = Author::new(replica(2));
+        remote.library = library;
+        let mut submit_remote = |operation: SyncOperationV2| {
+            let mut envelope = SyncEnvelopeV2::from_v1(remote.env(SyncOperationV1::RenameFolder {
+                folder_id: parent,
+                title: "Placeholder".into(),
+            }))
+            .unwrap();
+            envelope.operation = operation;
+            let bytes = envelope.to_canonical_bytes().unwrap();
+            let body = format!(
+                "{{\"envelopes\":[{}]}}",
+                std::str::from_utf8(&bytes).unwrap()
+            );
+            let response = bounded_agent()
+                .post(&format!(
+                    "{}/v1/libraries/{lib}/operations?protocol=2",
+                    cfg.server_base_url
+                ))
+                .set("Authorization", &format!("Bearer {}", cfg.token))
+                .set("Content-Type", "application/json")
+                .send_bytes(body.as_bytes())
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            bytes
+        };
+        let child = fd(20);
+        let destination = fd(21);
+        let mut expected = vec![
+            submit_remote(SyncOperationV2::CreateNestedFolder {
+                folder_id: child,
+                title: "Child".into(),
+                parent_folder_id: Some(parent),
+            }),
+            submit_remote(SyncOperationV2::CreateNestedFolder {
+                folder_id: destination,
+                title: "Destination".into(),
+                parent_folder_id: None,
+            }),
+        ];
+        let initial = synchronize_once(&f.root, &f.dir, f.device(), &cfg).unwrap();
+        assert_eq!(initial.through, 2);
+        assert_eq!(initial.pending, 0);
+        assert_eq!(
+            f.actual().to_canonical_bytes().unwrap(),
+            store.snapshot_v2(&lib).unwrap().snapshot_bytes
+        );
+
+        let local = Author::new(f.epoch.replica_id);
+        assert_eq!(
+            author_offline(
+                &f.root,
+                &f.dir,
+                f.device(),
+                local.op_id(1),
+                SyncOperationV2::MoveFolder {
+                    folder_id: child,
+                    parent_folder_id: Some(destination),
+                },
+            )
+            .unwrap(),
+            OfflineAuthorResult::Materialized
+        );
+        let stroke = captured_stroke(1000.0);
+        let mut capture =
+            VersionedPageCapture::open(&f.root, &f.dir, f.device(), "notebook-1", "page-1")
+                .unwrap();
+        capture.append_stroke(local.op_id(2), &stroke).unwrap();
+        capture.finish().unwrap();
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        let queued: Vec<_> = journal.pending().iter().cloned().collect();
+        assert_eq!(queued.len(), 2);
+        drop(journal);
+
+        expected.push(submit_remote(SyncOperationV2::Legacy {
+            operation: SyncOperationV1::DeleteFolder {
+                folder_id: destination,
+            },
+        }));
+        let remote_stroke = line(sk(80), sk(80), (2000.0, 3000.0), (3000.0, 4000.0), 5, true);
+        expected.push(submit_remote(SyncOperationV2::Legacy {
+            operation: SyncOperationV1::AddStroke {
+                notebook_id: notebook.notebook_id,
+                page_id: page.page_id,
+                stroke: remote_stroke.clone(),
+            },
+        }));
+        store.accept_nested_folders.store(false, Ordering::SeqCst);
+        let paused = synchronize_once(&f.root, &f.dir, f.device(), &cfg).unwrap();
+        assert_eq!(paused.through, 4);
+        assert_eq!(paused.pending, 2);
+        assert_eq!(paused.uploaded, 0);
+        assert!(!paused.accept_nested_folders);
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert_eq!(journal.pending().iter().cloned().collect::<Vec<_>>(), queued);
+        store.accept_nested_folders.store(true, Ordering::SeqCst);
+
+        let agent = bounded_agent();
+        let lost = synchronize_locked(
+            &f.root,
+            &f.dir,
+            f.device(),
+            Some(&cfg),
+            &mut journal,
+            |epoch| fetch(epoch, |path, limit| bounded_get(&agent, &cfg, path, limit)),
+            |library, batch, body| {
+                assert_eq!(batch, queued.as_slice());
+                upload_batch(&agent, &cfg, &f.dir, library, batch, body, || false)?;
+                Err("simulated loss of successful POST response".into())
+            },
+        );
+        assert!(lost.is_err());
+        assert_eq!(journal.pending().iter().cloned().collect::<Vec<_>>(), queued);
+        drop(journal);
+        let accepted = store.snapshot_v2(&lib).unwrap();
+        assert_eq!(accepted.through_server_seq, 6);
+        let recovered = synchronize_once(&f.root, &f.dir, f.device(), &cfg).unwrap();
+        assert_eq!(recovered.through, 6);
+        assert_eq!(recovered.uploaded, 0);
+        assert_eq!(recovered.pending, 0);
+        assert_eq!(store.snapshot_v2(&lib).unwrap(), accepted);
+
+        let actual = f.actual();
+        assert_eq!(actual.to_canonical_bytes().unwrap(), accepted.snapshot_bytes);
+        assert_eq!(
+            sha256_hex(&actual.to_canonical_bytes().unwrap()).as_str(),
+            accepted.snapshot_sha256
+        );
+        assert_eq!(actual.notebooks[0].folder_id, Some(parent));
+        assert_eq!(
+            actual.folders.iter().find(|f| f.folder_id == child).unwrap().parent_folder_id,
+            Some(parent)
+        );
+        assert!(actual.folders.iter().all(|f| f.folder_id != destination));
+        assert_eq!(actual.notebooks[0].pages[0].strokes.len(), page.strokes.len() + 2);
+        assert!(actual.notebooks[0].pages[0].strokes.contains(&remote_stroke));
+        expected.extend(queued.iter().map(|op| op.bytes.clone()));
+        let (head, tail) = store.tail_v2(&lib, 0, 20).unwrap();
+        assert_eq!(head, 6);
+        assert_eq!(
+            tail.into_iter().map(|row| row.envelope_bytes).collect::<Vec<_>>(),
+            expected
+        );
+        let journal = open_migrated(&f.root, &f.dir).unwrap();
+        assert_eq!(journal.acked_client_seq(), 2);
+        assert_eq!(
+            journal.accepted().iter().map(|a| a.op.clone()).collect::<Vec<_>>(),
+            queued
+        );
+        assert!(store.verify_replay(&lib).unwrap());
+        assert!(store.snapshot(&lib).is_err());
+        assert!(crate::sync_verified::note_library_mutation(&f.root).is_err());
+    }
+
 }
