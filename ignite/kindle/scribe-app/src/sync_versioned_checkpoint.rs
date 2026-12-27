@@ -150,11 +150,7 @@ fn validate_head(epoch: &SyncStateV1, head: &Head) -> Result<(), String> {
     Ok(())
 }
 
-fn read_generation_chunk(
-    dir: &Path,
-    hash: &Sha256Hex,
-    limit: usize,
-) -> Result<Vec<u8>, String> {
+fn read_generation_chunk(dir: &Path, hash: &Sha256Hex, limit: usize) -> Result<Vec<u8>, String> {
     let path = dir.join(GENERATION_DIR).join(hash.as_str());
     if !fs::symlink_metadata(&path)
         .map_err(|e| e.to_string())?
@@ -507,10 +503,7 @@ fn publish(
     for (client, op, server) in recovered {
         journal.acknowledge(client, op, server)?;
     }
-    let projection = journal.project(
-        verified.checkpoint.verified().state(),
-        record.through,
-    )?;
+    let projection = journal.project(verified.checkpoint.verified().state(), record.through)?;
     write_json(dir, CHECKPOINT_FILE, &record)?;
     #[cfg(unix)]
     fs::File::open(dir)

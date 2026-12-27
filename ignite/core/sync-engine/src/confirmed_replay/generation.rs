@@ -1,7 +1,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sync_protocol::{
-    to_canonical_json, FolderId, NotebookId, PageId, PageSpace, SnapshotFolder,
-    SnapshotFolderV2, SnapshotNotebook, SnapshotPage,
+    to_canonical_json, FolderId, NotebookId, PageId, PageSpace, SnapshotFolder, SnapshotFolderV2,
+    SnapshotNotebook, SnapshotPage,
 };
 
 use super::*;
@@ -170,7 +170,12 @@ fn persist(
         }
         ProjectionState::V2(state) => {
             let view = state.snapshot_view()?;
-            (*view.page_space, view.notebooks, view.folders, state.history())
+            (
+                *view.page_space,
+                view.notebooks,
+                view.folders,
+                state.history(),
+            )
         }
     };
     let mut refs = Vec::with_capacity(notebooks.len());
@@ -201,7 +206,10 @@ fn persist(
         folders,
         history: put(history, &mut write)?,
         operations: persist_index(parts.operations.iter().copied(), &mut write)?,
-        replicas: persist_index(parts.replicas.iter().map(|(id, seq)| (*id, *seq)), &mut write)?,
+        replicas: persist_index(
+            parts.replicas.iter().map(|(id, seq)| (*id, *seq)),
+            &mut write,
+        )?,
     })
 }
 
@@ -217,8 +225,14 @@ fn restore(
     let manifest: Manifest = decode(bytes)?;
     if manifest.v != 1
         || manifest.kind != kind
-        || !matches!(manifest.target.snapshot_version, SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION)
-        || !matches!(manifest.snapshot_version, SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION)
+        || !matches!(
+            manifest.target.snapshot_version,
+            SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION
+        )
+        || !matches!(
+            manifest.snapshot_version,
+            SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION
+        )
         || manifest.snapshot_version > manifest.target.snapshot_version
         || manifest.through > manifest.target.through_server_seq
         || (kind == Kind::Verified
@@ -237,16 +251,24 @@ fn restore(
     })?;
     let mut replicas = BTreeMap::new();
     let mut total = 0_u64;
-    load_index(&manifest.replicas, &mut read, |(id, seq): (ReplicaId, u64)| {
-        if seq == 0 || replicas.last_key_value().is_some_and(|(last, _)| *last >= id) {
-            return Err(invalid("invalid checkpoint replica sequence index"));
-        }
-        total = total
-            .checked_add(seq)
-            .ok_or_else(|| invalid("checkpoint sequence overflow"))?;
-        replicas.insert(id, seq);
-        Ok(())
-    })?;
+    load_index(
+        &manifest.replicas,
+        &mut read,
+        |(id, seq): (ReplicaId, u64)| {
+            if seq == 0
+                || replicas
+                    .last_key_value()
+                    .is_some_and(|(last, _)| *last >= id)
+            {
+                return Err(invalid("invalid checkpoint replica sequence index"));
+            }
+            total = total
+                .checked_add(seq)
+                .ok_or_else(|| invalid("checkpoint sequence overflow"))?;
+            replicas.insert(id, seq);
+            Ok(())
+        },
+    )?;
     if total != manifest.through || operations.len() as u64 != manifest.through {
         return Err(invalid("checkpoint identity count does not match cursor"));
     }
