@@ -159,3 +159,22 @@ Web IndexedDB integration, durable staged download, bounded history
 storage, full replacement of the old checkpoint, large genesis support
 and representative-scale qualification remain outstanding. Existing
 cumulative replay ceilings and production admission fences are unchanged.
+
+### NF.5S.1B Web replay generation integration
+
+Versioned browser storage upgrades to schema 3 without rewriting legacy
+outbox or accepted rows. The shared replay engine emits canonical generation
+chunks; the browser publishes those chunks, the manifest binding, the
+verified checkpoint and exact receipt reconciliation in one IndexedDB
+transaction. Subsequent refreshes load the published generation and request
+only the authenticated suffix. Missing generation metadata on an older
+record allows existing full replay; referenced corruption refuses rather
+than silently discarding local work. Prior own receipts remain exact.
+
+This is incremental network replay, not a bounded-memory Web implementation:
+the WASM call still buffers the generation and fetched suffix, the browser
+still retains the monolithic checkpoint for display/authoring, and chunk
+rows are replaced atomically rather than incrementally retained. Durable
+provisional bootstrap and bounded WASM transfers, memory admission,
+large-genesis support and representative-scale qualification are outstanding.
+The cumulative operation limit and per-pass byte limit remain unchanged.

@@ -22,11 +22,12 @@
 import type { BackgroundRef, PageSpec, SyncStroke, SyncText } from "../model/types";
 import type { NegotiatedLibraryHead } from "../api/readOnlyApi";
 import { parseLossless, SEQUENCE_KEYS } from "../model/lossless";
-import type { ProtocolBridge, ReplicaProjectionRequest, VerifiedReplicaCheckpoint, VerifiedReceipt, VersionedOperation } from "../wasm/bridge";
+import type { ProtocolBridge, ReplicaProjectionRequest, VerifiedReplicaCheckpoint, VerifiedReceipt, VersionedOperation, PreviousReplayGeneration, ReplayGeneration } from "../wasm/bridge";
 import { fromSeq20, nextSeq, REPLICA_SEQUENCE_EXHAUSTED, SequenceError, toSeq20 } from "./seq";
 
 export const DB_NAME = "scribe-web-sync";
-const VERSIONED_DB_VERSION = 2;
+const VERSIONED_DB_VERSION = 3;
+const GENERATION_STORE = "replay_chunks";
 
 export interface ConflictInfo {
   client_seq: string;
@@ -49,6 +50,7 @@ export interface ReplicaRecord {
   versioned_through?: string;
   versioned_snapshot_version?: 1 | 2;
   verified_checkpoint?: VerifiedReplicaCheckpoint;
+  replay_generation?: Pick<ReplayGeneration, "manifest_sha256" | "manifest">;
 }
 
 /** The semantic intent of one erase gesture (`EraseRegion`; radius is fixed by Rust). */
@@ -297,6 +299,16 @@ function range(lib: string): IDBKeyRange {
   return IDBKeyRange.bound([lib, ZERO], [lib, "99999999999999999999"]);
 }
 
+function generationRange(lib: string): IDBKeyRange {
+  return IDBKeyRange.bound([lib, ""], [lib, "\uffff"]);
+}
+
+interface GenerationRow {
+  library_id: string;
+  sha256: string;
+  bytes: string;
+}
+
 export class ReplicaStore {
   private closed = false;
 
@@ -320,6 +332,9 @@ export class ReplicaStore {
           if (!db.objectStoreNames.contains("replica")) db.createObjectStore("replica", { keyPath: "library_id" });
           if (!db.objectStoreNames.contains("outbox")) db.createObjectStore("outbox", { keyPath: ["library_id", "client_seq"] });
           if (!db.objectStoreNames.contains("accepted")) db.createObjectStore("accepted", { keyPath: ["library_id", "client_seq"] });
+          if (db.version >= VERSIONED_DB_VERSION && !db.objectStoreNames.contains(GENERATION_STORE)) {
+            db.createObjectStore(GENERATION_STORE, { keyPath: ["library_id", "sha256"] });
+          }
         };
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
           let blocked = false;
@@ -450,6 +465,38 @@ export class ReplicaStore {
     return { replica: replica ?? null, outbox, accepted };
   }
 
+  async readReplayGeneration(lib: string): Promise<PreviousReplayGeneration | undefined> {
+    if (this.db.version !== VERSIONED_DB_VERSION) {
+      throw new StoreError("upgrade_required", "Open versioned replica storage explicitly.");
+    }
+    const tx = this.db.transaction(["replica", GENERATION_STORE], "readonly");
+    const [rec, chunks] = await Promise.all([
+      req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
+      req(tx.objectStore(GENERATION_STORE).getAll(generationRange(lib))) as Promise<GenerationRow[]>,
+    ]);
+    if (!rec?.replay_generation) {
+      if (chunks.length) throw new StoreError("checkpoint_mismatch", "Unbound replay generation chunks.");
+      return undefined;
+    }
+    const checkpoint = rec.verified_checkpoint;
+    if (rec.wire_version !== 2 || !checkpoint || checkpoint.library_id !== lib ||
+        checkpoint.replica?.replica_id !== rec.replica_id) {
+      throw new StoreError("checkpoint_mismatch", "Replay generation is not bound to a verified replica.");
+    }
+    return {
+      library_id: checkpoint.library_id,
+      genesis_sha256: checkpoint.genesis_sha256,
+      confirmed_through: checkpoint.confirmed_through,
+      snapshot_version: checkpoint.snapshot_version,
+      snapshot_sha256: checkpoint.snapshot_sha256,
+      replica: checkpoint.replica,
+      generation: {
+        ...rec.replay_generation,
+        chunks: chunks.map(({ sha256, bytes }) => ({ sha256, bytes })),
+      },
+    };
+  }
+
   private async editVersionedRows<T>(
     lib: string,
     edit: (rec: ReplicaRecord, out: VersionedOutboxRow[], acc: VersionedAcceptedRow[], tx: IDBTransaction) => T,
@@ -457,7 +504,7 @@ export class ReplicaStore {
     if (this.db.version !== VERSIONED_DB_VERSION) {
       throw new StoreError("upgrade_required", "Open versioned replica storage explicitly.");
     }
-    const tx = this.db.transaction(["replica", "outbox", "accepted"], "readwrite");
+    const tx = this.db.transaction(["replica", "outbox", "accepted", GENERATION_STORE], "readwrite");
     let failure: unknown;
     let result: T;
     const replica = tx.objectStore("replica").get(lib);
@@ -491,6 +538,7 @@ export class ReplicaStore {
     head: NegotiatedLibraryHead,
     checkpoint: VerifiedReplicaCheckpoint,
     requestActivation: boolean,
+    generation?: ReplayGeneration,
   ): Promise<void> {
     await this.editVersionedRows(lib, (rec, out, acc, tx) => {
       if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
@@ -599,10 +647,31 @@ export class ReplicaStore {
       }
       if (cursor !== last) refuse("Durable sequence does not match the outbox.");
       const nextAcked = client > acked ? client : acked;
+      const chunks = tx.objectStore(GENERATION_STORE);
+      chunks.delete(generationRange(lib));
+      let pointer: ReplicaRecord["replay_generation"];
+      if (generation) {
+        if (!/^[0-9a-f]{64}$/.test(generation.manifest_sha256) ||
+            typeof generation.manifest !== "string" || !generation.manifest.length ||
+            !Array.isArray(generation.chunks) || !generation.chunks.length) {
+          refuse("Invalid replay generation.");
+        }
+        const seen = new Set<string>();
+        for (const chunk of generation.chunks) {
+          if (!/^[0-9a-f]{64}$/.test(chunk.sha256) || typeof chunk.bytes !== "string" ||
+              !chunk.bytes.length || seen.has(chunk.sha256)) {
+            refuse("Invalid or duplicate replay generation chunk.");
+          }
+          seen.add(chunk.sha256);
+          chunks.add({ library_id: lib, sha256: chunk.sha256, bytes: chunk.bytes });
+        }
+        pointer = { manifest_sha256: generation.manifest_sha256, manifest: generation.manifest };
+      }
       tx.objectStore("replica").put({
         ...rec, wire_version: 2, acked_client_seq: toSeq20(nextAcked),
         versioned_through: toSeq20(through), versioned_snapshot_version: checkpoint.snapshot_version,
         verified_checkpoint: checkpoint,
+        replay_generation: pointer,
       });
     });
   }
