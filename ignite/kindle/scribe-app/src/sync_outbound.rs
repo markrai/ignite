@@ -53,7 +53,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -111,6 +111,7 @@ pub use inbound::{InboundApplied, APPLY_FILE, HISTORY_FILE, INBOX_FILE, TAIL_PAG
 pub const MAX_BATCH_OPS: usize = 50;
 /// Upper bound on a batch's JSON body.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
+const LEGACY_GENESIS_MAX_BYTES: usize = 4 * 1024 * 1024;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(120);
 /// Idle re-check interval without a server config (or while faulted).
@@ -4397,6 +4398,60 @@ fn uploader_loop(
     }
 }
 
+fn read_legacy_genesis(path: &Path) -> Result<Vec<u8>, PushError> {
+    let file = File::open(path).map_err(|e| PushError::Fatal(format!("read genesis: {e}")))?;
+    let len = file
+        .metadata()
+        .map_err(|e| PushError::Fatal(format!("stat genesis: {e}")))?
+        .len();
+    let too_large = || {
+        PushError::Fatal(
+            "Initial library snapshot exceeds the legacy server's 4 MiB request limit. Local notebooks are unchanged; a large-library bootstrap is required.".into(),
+        )
+    };
+    if len > LEGACY_GENESIS_MAX_BYTES as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(LEGACY_GENESIS_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| PushError::Fatal(format!("read genesis: {e}")))?;
+    if bytes.len() > LEGACY_GENESIS_MAX_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn select_upload_batch(
+    acked: u64,
+    committed: &VecDeque<PendingOp>,
+) -> Result<Vec<PendingOp>, PushError> {
+    let mut size = b"{\"envelopes\":[]}".len();
+    let mut batch = Vec::new();
+    let mut last = acked;
+    for op in committed.iter().take(MAX_BATCH_OPS) {
+        if last.checked_add(1) != Some(op.seq) {
+            return Err(PushError::Fatal("Noncontiguous pending upload queue.".into()));
+        }
+        let next_size = size
+            .saturating_add(op.bytes.len())
+            .saturating_add(usize::from(!batch.is_empty()));
+        if next_size > MAX_BATCH_BYTES {
+            if batch.is_empty() {
+                return Err(PushError::Fatal(format!(
+                    "Pending operation at sequence {} exceeds the upload batch limit. The operation remains saved locally; a compatible transfer path is required.",
+                    op.seq
+                )));
+            }
+            break;
+        }
+        batch.push(op.clone());
+        size = next_size;
+        last = op.seq;
+    }
+    Ok(batch)
+}
+
 /// One unit of upload work. `Ok(true)` = progress made, `Ok(false)` = nothing to do.
 fn push_once(
     shared: &Arc<Mutex<Shared>>,
@@ -4409,8 +4464,7 @@ fn push_once(
         (g.dir.clone(), g.state.genesis_uploaded, g.state.library_id)
     };
     if !genesis_uploaded {
-        let genesis = fs::read(dir.join(GENESIS_FILE))
-            .map_err(|e| PushError::Fatal(format!("read genesis: {e}")))?;
+        let genesis = read_legacy_genesis(&dir.join(GENESIS_FILE))?;
         let snap = SyncSnapshotV1::parse(&genesis).map_err(|e| PushError::Fatal(e.to_string()))?;
         for page in snap.notebooks.iter().flat_map(|n| &n.pages) {
             put_blob_for(shared, agent, cfg, &dir, page)?;
@@ -4433,21 +4487,9 @@ fn push_once(
         }
     }
     // Contiguous batch from acked+1.
-    let batch: Vec<PendingOp> = {
+    let batch = {
         let g = shared.lock().unwrap();
-        let mut size = 0;
-        let mut out = Vec::new();
-        for (want, op) in (g.state.acked_client_seq + 1..).zip(g.committed.iter()) {
-            if op.seq != want
-                || out.len() >= MAX_BATCH_OPS
-                || size + op.bytes.len() > MAX_BATCH_BYTES
-            {
-                break;
-            }
-            size += op.bytes.len() + 1;
-            out.push(op.clone());
-        }
-        out
+        select_upload_batch(g.state.acked_client_seq, &g.committed)?
     };
     if batch.is_empty() {
         return Ok(false);
