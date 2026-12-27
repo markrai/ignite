@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -134,6 +134,7 @@ fn restore_previous(
             return Err("duplicate replay generation chunk".into());
         }
     }
+    let mut used = BTreeSet::new();
     let checkpoint = ResumableCheckpoint::restore_generation(
         previous.generation.manifest.as_bytes(),
         &previous.generation.manifest_sha256,
@@ -142,10 +143,14 @@ fn restore_previous(
             if bytes.len() > limit {
                 return Err("replay generation chunk exceeds limit".into());
             }
+            used.insert(hash.clone());
             Ok(bytes.as_bytes().to_vec())
         },
     )
     .map_err(|e| e.to_string())?;
+    if used.len() != chunks.len() {
+        return Err("unreferenced replay generation chunk".into());
+    }
     let head = checkpoint.verified().head();
     if head.library_id != previous.library_id
         || head.genesis_sha256 != previous.genesis_sha256
@@ -157,7 +162,11 @@ fn restore_previous(
     }
     let receipts = match (replica, previous.replica) {
         (Some(id), Some(proof)) if proof.replica_id == id => {
-            if checkpoint.replica_sequences().get(&id).copied().unwrap_or(0)
+            if checkpoint
+                .replica_sequences()
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
                 != proof.operations.len() as u64
             {
                 return Err("replay generation receipt count mismatch".into());
@@ -166,10 +175,12 @@ fn restore_previous(
             for (i, receipt) in proof.operations.iter().enumerate() {
                 let at = sequence(&receipt.server_seq)?;
                 let client = sequence(&receipt.client_seq)?;
-                let (actual_replica, op, actual_client) = receipt_identity(&receipt.envelope)?;
+                let (library, actual_replica, op, actual_client) =
+                    receipt_identity(&receipt.envelope)?;
                 if client != i as u64 + 1
                     || at <= server
                     || at > head.through_server_seq
+                    || library != head.library_id
                     || actual_replica != id
                     || actual_client != client
                     || op != receipt.operation_id
@@ -188,19 +199,29 @@ fn restore_previous(
     Ok((replay, receipts))
 }
 
-fn receipt_identity(bytes: &str) -> Result<(ReplicaId, OperationId, u64), String> {
+fn receipt_identity(bytes: &str) -> Result<(LibraryId, ReplicaId, OperationId, u64), String> {
     let bytes = bytes.as_bytes();
     if let Ok(env) = SyncEnvelopeV1::parse(bytes) {
         if env.to_canonical_bytes().map_err(|e| e.to_string())? != bytes {
             return Err("noncanonical receipt".into());
         }
-        Ok((env.replica_id, env.operation_id, env.client_seq))
+        Ok((
+            env.library_id,
+            env.replica_id,
+            env.operation_id,
+            env.client_seq,
+        ))
     } else {
         let env = SyncEnvelopeV2::parse(bytes).map_err(|e| e.to_string())?;
         if env.to_canonical_bytes().map_err(|e| e.to_string())? != bytes {
             return Err("noncanonical receipt".into());
         }
-        Ok((env.replica_id, env.operation_id, env.client_seq))
+        Ok((
+            env.library_id,
+            env.replica_id,
+            env.operation_id,
+            env.client_seq,
+        ))
     }
 }
 
@@ -247,8 +268,7 @@ fn replay(
                 .advance(entry.server_seq, entry.envelope.get().as_bytes())
                 .map_err(|e| e.to_string())?;
             if let Some(replica) = request.replica_id {
-                let (replica_id, operation_id, client_seq) =
-                    receipt_identity(entry.envelope.get())?;
+                let (_, replica_id, operation_id, client_seq) = receipt_identity(entry.envelope.get())?;
                 if replica_id == replica {
                     receipts.push(Receipt {
                         client_seq: client_seq.to_string(),

@@ -649,7 +649,7 @@ export class ReplicaStore {
       const nextAcked = client > acked ? client : acked;
       const chunks = tx.objectStore(GENERATION_STORE);
       chunks.delete(generationRange(lib));
-      let pointer: ReplicaRecord["replay_generation"];
+      let pointer: ReplicaRecord["replay_generation"] = undefined;
       if (generation) {
         if (!/^[0-9a-f]{64}$/.test(generation.manifest_sha256) ||
             typeof generation.manifest !== "string" || !generation.manifest.length ||
