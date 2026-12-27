@@ -126,3 +126,36 @@ B1, B2 and B6 are partial. B3 and B4 remain open. B5 is partial pending bounded
 genesis upload/download and restore. No release gate is satisfied by this
 checkpoint alone. No production activation or physical qualification is
 authorized.
+
+### NF.5S.1B durable replay generation checkpoint
+
+The shared replay engine now emits content-addressed page components,
+a separate history component and exact identity-index chunks of at most
+1,024 entries. A generation manifest binds the target head, cursor,
+snapshot version, canonical digest and every component. Verified and
+staging manifests have distinct kinds. Restoring either requires the
+digest of the previously published local manifest; content hashes do not
+authenticate server history or permit trusting a downloaded manifest.
+Staging restoration requires the exact captured target and cannot return
+a verified checkpoint until final replay verification succeeds.
+
+The held native client publishes immutable chunks before its existing
+checkpoint/capability publication, binding the generation digest in the
+capability record. Subsequent authenticated catch-up resumes from that
+verified cursor and retains the prior exact own receipts. A missing
+optional generation binding falls back to the existing full replay;
+a corrupt referenced generation refuses. Superseded cache chunks are
+retired only after the new binding has been durably published under the
+existing journal lock. No operation or receipt retirement is introduced.
+
+This is a partial implementation. The existing monolithic checkpoint
+remains the materialization and offline authoring authority. Native
+generation loading still constructs the full live reducer state and
+reads the old receipt/checkpoint record. The manifest, page and history
+components are limited to 16 MiB each; identity chunks are individually
+bounded but the aggregate exact indexes remain in memory. The shared
+staging API is tested but not yet used for interrupted device bootstrap.
+Web IndexedDB integration, durable staged download, bounded history
+storage, full replacement of the old checkpoint, large genesis support
+and representative-scale qualification remain outstanding. Existing
+cumulative replay ceilings and production admission fences are unchanged.
