@@ -1,3 +1,5 @@
+mod generation;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use sync_protocol::{
@@ -8,7 +10,8 @@ use sync_protocol::{
 
 use crate::{LibraryState, LibraryStateV2, ProjectionState, SemanticError, SemanticErrorCode};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfirmedHead {
     pub library_id: LibraryId,
     pub genesis_sha256: Sha256Hex,

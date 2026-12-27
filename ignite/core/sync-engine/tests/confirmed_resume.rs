@@ -167,3 +167,70 @@ fn target_mismatch_and_unfinished_replay_cannot_yield_resume_authority() {
     let replay = ConfirmedReplay::resume(prefix(), f.heads[5].clone()).unwrap();
     assert!(replay.finish_resumable().is_err());
 }
+
+#[test]
+fn durable_generations_round_trip_verified_and_staging_without_authority_confusion() {
+    use std::collections::BTreeMap;
+    let f = Fixture::new();
+    let final_head = f.heads[5].clone();
+    let full = f.replay_to(5).finish_resumable().unwrap();
+    for cut in 0..=5 {
+        let mut chunks = BTreeMap::new();
+        let prefix = f.replay_to(cut).finish_resumable().unwrap();
+        let manifest = prefix.write_generation(|hash, bytes| {
+            chunks.insert(hash.clone(), bytes.to_vec());
+            Ok(())
+        }).unwrap();
+        let hash = sha256_hex(&manifest);
+        let read = |id: &sync_protocol::Sha256Hex, _: usize| {
+            chunks.get(id).cloned().ok_or_else(|| "missing chunk".into())
+        };
+        let restored = sync_engine::ResumableCheckpoint::restore_generation(&manifest, &hash, read).unwrap();
+        assert_eq!(restored.operation_ids(), prefix.operation_ids());
+        assert_eq!(restored.replica_sequences(), prefix.replica_sequences());
+        let mut replay = ConfirmedReplay::resume(restored, final_head.clone()).unwrap();
+        let staging = replay.write_staging_generation(|hash, bytes| {
+            chunks.insert(hash.clone(), bytes.to_vec());
+            Ok(())
+        }).unwrap();
+        let staging_hash = sha256_hex(&staging);
+        let read = |id: &sync_protocol::Sha256Hex, _: usize| {
+            chunks.get(id).cloned().ok_or_else(|| "missing chunk".into())
+        };
+        assert!(sync_engine::ResumableCheckpoint::restore_generation(&staging, &staging_hash, read).is_err());
+        replay = ConfirmedReplay::restore_staging_generation(&staging, &staging_hash, &final_head, read).unwrap();
+        for (i, bytes) in f.envelopes.iter().enumerate().skip(cut) {
+            replay = replay.advance(i as u64 + 1, bytes).unwrap();
+        }
+        let restored = replay.finish_resumable().unwrap();
+        assert_eq!(restored.verified().snapshot_bytes().unwrap(), full.verified().snapshot_bytes().unwrap());
+        assert_eq!(restored.verified().history_bytes().unwrap(), full.verified().history_bytes().unwrap());
+        assert_eq!(restored.operation_ids(), full.operation_ids());
+    }
+}
+
+#[test]
+fn generation_restore_rejects_missing_corrupt_and_unbound_components() {
+    use std::collections::BTreeMap;
+    let f = Fixture::new();
+    let mut chunks = BTreeMap::new();
+    let manifest = f.replay_to(5).finish_resumable().unwrap().write_generation(|hash, bytes| {
+        chunks.insert(hash.clone(), bytes.to_vec());
+        Ok(())
+    }).unwrap();
+    let digest = sha256_hex(&manifest);
+    let read = |id: &sync_protocol::Sha256Hex, _: usize| {
+        chunks.get(id).cloned().ok_or_else(|| "missing chunk".into())
+    };
+    assert!(sync_engine::ResumableCheckpoint::restore_generation(&manifest, &sha256_hex(b"other"), read).is_err());
+    for missing in chunks.keys() {
+        assert!(sync_engine::ResumableCheckpoint::restore_generation(&manifest, &digest, |id, limit| {
+            if id == missing { Err("missing chunk".into()) } else { read(id, limit) }
+        }).is_err());
+        assert!(sync_engine::ResumableCheckpoint::restore_generation(&manifest, &digest, |id, limit| {
+            let mut bytes = read(id, limit)?;
+            if id == missing { bytes.push(0); }
+            Ok(bytes)
+        }).is_err());
+    }
+}

@@ -17,13 +17,13 @@ pub struct LibraryStateV2 {
 }
 
 #[derive(Serialize)]
-struct SnapshotView<'a> {
+pub(crate) struct SnapshotView<'a> {
     v: u32,
     library_id: LibraryId,
-    page_space: &'a PageSpace,
-    notebooks: &'a [SnapshotNotebook],
+    pub(crate) page_space: &'a PageSpace,
+    pub(crate) notebooks: &'a [SnapshotNotebook],
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    folders: Vec<SnapshotFolderV2>,
+    pub(crate) folders: Vec<SnapshotFolderV2>,
 }
 
 fn hierarchy_error(error: FolderHierarchyError) -> SemanticError {
@@ -102,7 +102,7 @@ impl LibraryStateV2 {
         Ok(snapshot)
     }
 
-    fn snapshot_view(&self) -> Result<SnapshotView<'_>, SemanticError> {
+    pub(crate) fn snapshot_view(&self) -> Result<SnapshotView<'_>, SemanticError> {
         self.base.validate()?;
         self.hierarchy.validate().map_err(hierarchy_error)?;
         let folders = self
