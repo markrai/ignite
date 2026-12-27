@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
+use serde::Serialize;
 use sync_protocol::{
-    FolderHierarchy, FolderHierarchyError, FolderId, SnapshotFolder, SyncEnvelopeV1,
-    SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1, SyncSnapshotV2,
-    ENVELOPE_VERSION, SNAPSHOT_VERSION,
+    canonical_sha256, to_canonical_json, FolderHierarchy, FolderHierarchyError, FolderId,
+    LibraryId, PageSpace, Sha256Hex, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook,
+    SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
+    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 
 use crate::{HistoryV1, LibraryState, Outcome, SemanticError, SemanticErrorCode as C};
@@ -12,6 +14,16 @@ use crate::{HistoryV1, LibraryState, Outcome, SemanticError, SemanticErrorCode a
 pub struct LibraryStateV2 {
     base: LibraryState,
     hierarchy: FolderHierarchy,
+}
+
+#[derive(Serialize)]
+struct SnapshotView<'a> {
+    v: u32,
+    library_id: LibraryId,
+    page_space: &'a PageSpace,
+    notebooks: &'a [SnapshotNotebook],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<SnapshotFolderV2>,
 }
 
 fn hierarchy_error(error: FolderHierarchyError) -> SemanticError {
@@ -90,6 +102,53 @@ impl LibraryStateV2 {
         Ok(snapshot)
     }
 
+    fn snapshot_view(&self) -> Result<SnapshotView<'_>, SemanticError> {
+        self.base.validate()?;
+        self.hierarchy.validate().map_err(hierarchy_error)?;
+        let folders = self
+            .base
+            .snapshot
+            .folders
+            .iter()
+            .map(|folder| {
+                Ok(SnapshotFolderV2 {
+                    folder_id: folder.folder_id,
+                    title: folder.title.clone(),
+                    parent_folder_id: self
+                        .hierarchy
+                        .parent(folder.folder_id)
+                        .map_err(hierarchy_error)?,
+                })
+            })
+            .collect::<Result<Vec<_>, SemanticError>>()?;
+        let hierarchy = FolderHierarchy::from_parents(
+            folders.iter().map(|f| (f.folder_id, f.parent_folder_id)),
+        )
+        .map_err(hierarchy_error)?;
+        if hierarchy != self.hierarchy {
+            return Err(SemanticError::new(
+                C::InvalidState,
+                "folder hierarchy mismatch",
+            ));
+        }
+        Ok(SnapshotView {
+            v: NESTED_SNAPSHOT_VERSION,
+            library_id: self.base.snapshot.library_id,
+            page_space: &self.base.snapshot.page_space,
+            notebooks: &self.base.snapshot.notebooks,
+            folders,
+        })
+    }
+
+    pub fn snapshot_bytes(&self) -> Result<Vec<u8>, SemanticError> {
+        to_canonical_json(&self.snapshot_view()?)
+            .map_err(|e| SemanticError::new(C::InvalidState, e))
+    }
+
+    pub fn snapshot_sha256(&self) -> Result<Sha256Hex, SemanticError> {
+        canonical_sha256(&self.snapshot_view()?).map_err(|e| SemanticError::new(C::InvalidState, e))
+    }
+
     pub fn library_id(&self) -> sync_protocol::LibraryId {
         self.base.snapshot.library_id
     }
@@ -99,9 +158,12 @@ impl LibraryStateV2 {
     }
 
     pub fn apply(&self, env: &SyncEnvelopeV2) -> Result<(Self, Outcome), SemanticError> {
-        let mut next = self.clone();
-        let outcome = next.advance(env)?;
-        Ok((next, outcome))
+        self.clone().apply_owned(env)
+    }
+
+    pub fn apply_owned(mut self, env: &SyncEnvelopeV2) -> Result<(Self, Outcome), SemanticError> {
+        let outcome = self.advance(env)?;
+        Ok((self, outcome))
     }
 
     pub(crate) fn advance(&mut self, env: &SyncEnvelopeV2) -> Result<Outcome, SemanticError> {

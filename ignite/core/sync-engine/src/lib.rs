@@ -24,7 +24,9 @@ mod state;
 pub mod testkit;
 
 pub use apply::{Outcome, SemanticError, SemanticErrorCode};
-pub use confirmed_replay::{ConfirmedHead, ConfirmedReplay, VerifiedCheckpoint};
+pub use confirmed_replay::{
+    ConfirmedHead, ConfirmedReplay, ResumableCheckpoint, VerifiedCheckpoint,
+};
 pub use erase::{erase_page_strokes, fragment_id, sweep_segments, EraseResult};
 pub use folders::{apply_folder_operation, FolderHost, FolderProjection, NotebookSlot};
 pub use nested_state::{replay_v2, LibraryStateV2};

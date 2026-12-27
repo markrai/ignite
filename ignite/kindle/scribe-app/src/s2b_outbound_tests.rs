@@ -1563,3 +1563,68 @@ fn a_hung_server_never_blocks_strokes_and_queued_work_survives_exit() {
         "queued work reproduces the notebook exactly"
     );
 }
+
+#[test]
+fn legacy_genesis_limit_refuses_before_unbounded_read() {
+    let path = tmp("genesis-size-limit");
+    let file = File::create(&path).unwrap();
+    file.set_len(LEGACY_GENESIS_MAX_BYTES as u64).unwrap();
+    assert!(matches!(
+        read_legacy_genesis(&path),
+        Ok(bytes) if bytes.len() == LEGACY_GENESIS_MAX_BYTES
+    ));
+    file.set_len(LEGACY_GENESIS_MAX_BYTES as u64 + 1).unwrap();
+    assert!(matches!(
+        read_legacy_genesis(&path),
+        Err(PushError::Fatal(message)) if message.contains("4 MiB")
+    ));
+    drop(file);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn upload_batch_limits_include_wrapper_and_never_silently_strand_an_operation() {
+    use sync_engine::testkit::{nb, replica, Author};
+
+    let mut author = Author::new(replica(1));
+    let first = author.env(SyncOperationV1::RenameNotebook {
+        notebook_id: nb(1),
+        title: "First".into(),
+    });
+    let second = author.env(SyncOperationV1::RenameNotebook {
+        notebook_id: nb(1),
+        title: "Second".into(),
+    });
+    let budget = MAX_BATCH_BYTES - b"{\"envelopes\":[]}".len();
+    let mut queue = VecDeque::from([
+        PendingOp {
+            seq: 1,
+            envelope: first,
+            bytes: vec![b'a'; budget],
+        },
+        PendingOp {
+            seq: 2,
+            envelope: second,
+            bytes: vec![b'b'; 1],
+        },
+    ]);
+    assert!(matches!(
+        select_upload_batch(0, &queue),
+        Ok(batch) if batch.len() == 1 && batch[0] == queue[0]
+    ));
+    queue[0].bytes.push(b'a');
+    let before = queue.clone();
+    assert!(matches!(
+        select_upload_batch(0, &queue),
+        Err(PushError::Fatal(message)) if message.contains("sequence 1")
+    ));
+    assert_eq!(queue, before);
+    assert!(matches!(
+        select_upload_batch(1, &queue),
+        Err(PushError::Fatal(_))
+    ));
+    assert!(matches!(
+        select_upload_batch(u64::MAX, &VecDeque::new()),
+        Ok(batch) if batch.is_empty()
+    ));
+}

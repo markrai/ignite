@@ -103,3 +103,26 @@ admission, activation consent, backup/restore path, bounded replay and
 journal growth, and feature parity/refusal policy. Keep production
 activation off until those are explicitly accepted. Do not infer a
 PHYSICAL_QA_PASS from this document.
+
+## NF.5S.1 scalability remediation (in progress)
+
+The initial implementation checkpoint removes per-operation full-state copies
+from server transactions, reads lightweight consistent head metadata, and
+streams operator replay rows. The server still rewrites the canonical current
+state once per accepted batch. Final replay hashing uses a borrowed canonical
+snapshot representation rather than a full nested notebook clone.
+
+The shared engine can resume from a fully verified in-memory checkpoint with
+the exact operation ID set and replica sequence map retained. This is not
+durable client resume: no disk or IndexedDB generation is restored by this
+API, and no provisional state becomes authoritative. Kindle and Web lifetime
+replay limits remain in force until durable generations are qualified.
+
+Legacy initial synchronization and oversized pending envelopes now refuse
+explicitly rather than retrying or stalling indefinitely. These refusals
+preserve local data but do not provide large-genesis transfer.
+
+B1, B2 and B6 are partial. B3 and B4 remain open. B5 is partial pending bounded
+genesis upload/download and restore. No release gate is satisfied by this
+checkpoint alone. No production activation or physical qualification is
+authorized.
