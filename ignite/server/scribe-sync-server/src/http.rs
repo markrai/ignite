@@ -273,8 +273,8 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
             }
             Err(e) => store_error(e),
         },
-        (["v1", "libraries", id], "GET") => match (store.library(id), store.snapshot(id)) {
-            (Ok(info), Ok(cur)) => {
+        (["v1", "libraries", id], "GET") => match store.head_v1(id) {
+            Ok((info, cur, _)) => {
                 // Omit the field while the gate is off so v0.9.22 Web (deny-unknown LibraryHead)
                 // can keep polling. Include `true` only after the operator activates Change Paper.
                 let mut body = serde_json::json!({
@@ -288,7 +288,7 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
                 }
                 json(200, serde_json::to_vec(&body).unwrap())
             }
-            (Err(e), _) | (_, Err(e)) => store_error(e),
+            Err(e) => store_error(e),
         },
         (["v1", "libraries", id, "genesis"], "GET") => {
             match (store.library(id), store.genesis(id)) {

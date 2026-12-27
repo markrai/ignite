@@ -421,3 +421,46 @@ fn http_v2_activation_preserves_mixed_tail_and_fences_old_clients() {
     assert_eq!(retry["results"][0]["duplicate"], true);
     assert!(store.verify_replay(&lib).unwrap());
 }
+
+#[test]
+fn metadata_heads_match_committed_snapshot_across_activation_and_retries() {
+    let dir = TempDir::new();
+    let (store, lib, _) = bootstrap(&dir);
+    let check = |version| {
+        let (info, head, actual_version) = store.head_v2(&lib).unwrap();
+        let snapshot = store.snapshot_v2(&lib).unwrap();
+        assert_eq!(actual_version, version);
+        assert_eq!(info.head_server_seq, snapshot.through_server_seq);
+        assert_eq!(head.through_server_seq, snapshot.through_server_seq);
+        assert_eq!(head.snapshot_sha256, snapshot.snapshot_sha256);
+        assert!(store.verify_replay(&lib).unwrap());
+    };
+    check(1);
+    let mut author = Author::new(replica(1));
+    let first = legacy(
+        &mut author,
+        SyncOperationV1::CreateFolder {
+            folder_id: fd(1),
+            title: "Root".into(),
+        },
+    );
+    store.submit(&lib, &[first]).unwrap();
+    check(1);
+    store.accept_nested_folders.store(true, Ordering::SeqCst);
+    let child = nested(&mut author, 2, Some(fd(1)))
+        .to_canonical_bytes()
+        .unwrap();
+    let delete = v2(
+        &mut author,
+        SyncOperationV1::DeleteFolder { folder_id: fd(1) },
+    );
+    let batch = [child, delete];
+    store.submit_v2(&lib, &batch).unwrap();
+    check(2);
+    let before = store.snapshot_v2(&lib).unwrap();
+    let (_, receipts) = store.submit_v2(&lib, &batch).unwrap();
+    assert!(receipts.iter().all(|r| r.duplicate));
+    assert_eq!(store.snapshot_v2(&lib).unwrap(), before);
+    assert_upgrade(store.head_v1(&lib));
+    check(2);
+}

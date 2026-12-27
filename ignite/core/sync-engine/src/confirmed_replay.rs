@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sync_protocol::{
-    from_json, sha256_hex, LibraryId, OperationId, ReplicaId, Sha256Hex, SyncEnvelopeV1,
+    from_json, sha256_hex, snapshot_sha256, LibraryId, OperationId, ReplicaId, Sha256Hex,
+    SyncEnvelopeV1,
     SyncEnvelopeV2, SyncSnapshotV1, SyncSnapshotV2, NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 
@@ -158,8 +159,11 @@ impl ConfirmedReplay {
                 "confirmed replay did not reach target sequence and version",
             ));
         }
-        let snapshot = snapshot_bytes(&self.state)?;
-        if sha256_hex(&snapshot) != self.head.snapshot_sha256 {
+        let digest = match &self.state {
+            ProjectionState::V1(state) => snapshot_sha256(&state.snapshot).map_err(invalid)?,
+            ProjectionState::V2(state) => state.snapshot_sha256()?,
+        };
+        if digest != self.head.snapshot_sha256 {
             return Err(invalid("confirmed replay snapshot hash mismatch"));
         }
         Ok(VerifiedCheckpoint {
@@ -172,7 +176,7 @@ impl ConfirmedReplay {
 fn snapshot_bytes(state: &ProjectionState) -> Result<Vec<u8>, SemanticError> {
     match state {
         ProjectionState::V1(state) => state.snapshot.to_canonical_bytes().map_err(invalid),
-        ProjectionState::V2(state) => state.snapshot()?.to_canonical_bytes().map_err(invalid),
+        ProjectionState::V2(state) => state.snapshot_bytes(),
     }
 }
 

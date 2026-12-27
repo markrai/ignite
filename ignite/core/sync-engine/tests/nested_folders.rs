@@ -237,3 +237,33 @@ fn restored_state_retains_tombstones_and_nested_paths() {
     history.deleted_folders.insert(fd(1));
     assert!(LibraryStateV2::from_parts(state.snapshot().unwrap(), history).is_err());
 }
+
+#[test]
+fn borrowed_snapshot_encoding_matches_owned_canonical_state() {
+    let mut author = Author::new(replica(1));
+    let mut state = LibraryStateV2::genesis(initial()).unwrap();
+    let operations = [
+        create(&mut author, 1, None),
+        create(&mut author, 2, Some(fd(1))),
+        file(&mut author, 1, 2),
+        move_to(&mut author, 2, None),
+        delete(&mut author, 1),
+        delete(&mut author, 2),
+    ];
+    for env in &operations {
+        let expected = state.apply(env).unwrap();
+        let (actual, outcome) = state.apply_owned(env).unwrap();
+        assert_eq!(actual, expected.0);
+        assert_eq!(outcome, expected.1);
+        let snapshot = actual.snapshot().unwrap();
+        assert_eq!(
+            actual.snapshot_bytes().unwrap(),
+            snapshot.to_canonical_bytes().unwrap()
+        );
+        assert_eq!(
+            actual.snapshot_sha256().unwrap(),
+            snapshot_v2_sha256(&snapshot).unwrap()
+        );
+        state = actual;
+    }
+}
