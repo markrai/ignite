@@ -268,7 +268,8 @@ fn replay(
                 .advance(entry.server_seq, entry.envelope.get().as_bytes())
                 .map_err(|e| e.to_string())?;
             if let Some(replica) = request.replica_id {
-                let (_, replica_id, operation_id, client_seq) = receipt_identity(entry.envelope.get())?;
+                let (_, replica_id, operation_id, client_seq) =
+                    receipt_identity(entry.envelope.get())?;
                 if replica_id == replica {
                     receipts.push(Receipt {
                         client_seq: client_seq.to_string(),
@@ -322,7 +323,9 @@ pub(crate) fn verify_generation(request: GenerationRequest) -> Result<String, St
     let manifest = checkpoint
         .write_generation(|hash, bytes| {
             let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-            chunks.entry(hash.clone()).or_insert_with(|| text.to_owned());
+            chunks
+                .entry(hash.clone())
+                .or_insert_with(|| text.to_owned());
             Ok(())
         })
         .map_err(|e| e.to_string())?;
