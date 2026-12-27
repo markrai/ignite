@@ -146,8 +146,7 @@ impl LibraryStateV2 {
     }
 
     pub fn snapshot_sha256(&self) -> Result<Sha256Hex, SemanticError> {
-        canonical_sha256(&self.snapshot_view()?)
-            .map_err(|e| SemanticError::new(C::InvalidState, e))
+        canonical_sha256(&self.snapshot_view()?).map_err(|e| SemanticError::new(C::InvalidState, e))
     }
 
     pub fn library_id(&self) -> sync_protocol::LibraryId {

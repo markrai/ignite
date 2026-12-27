@@ -99,7 +99,9 @@ impl ConfirmedReplay {
             || head.snapshot_version < previous.snapshot_version
             || (head.through_server_seq == previous.through_server_seq && &head != previous)
         {
-            return Err(invalid("resumed replay target conflicts with verified checkpoint"));
+            return Err(invalid(
+                "resumed replay target conflicts with verified checkpoint",
+            ));
         }
         Ok(Self {
             through: previous.through_server_seq,

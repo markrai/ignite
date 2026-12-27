@@ -4431,7 +4431,9 @@ fn select_upload_batch(
     let mut last = acked;
     for op in committed.iter().take(MAX_BATCH_OPS) {
         if last.checked_add(1) != Some(op.seq) {
-            return Err(PushError::Fatal("Noncontiguous pending upload queue.".into()));
+            return Err(PushError::Fatal(
+                "Noncontiguous pending upload queue.".into(),
+            ));
         }
         let next_size = size
             .saturating_add(op.bytes.len())

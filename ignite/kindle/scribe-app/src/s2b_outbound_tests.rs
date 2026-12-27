@@ -1573,8 +1573,7 @@ fn legacy_genesis_limit_refuses_before_unbounded_read() {
         read_legacy_genesis(&path),
         Ok(bytes) if bytes.len() == LEGACY_GENESIS_MAX_BYTES
     ));
-    file.set_len(LEGACY_GENESIS_MAX_BYTES as u64 + 1)
-        .unwrap();
+    file.set_len(LEGACY_GENESIS_MAX_BYTES as u64 + 1).unwrap();
     assert!(matches!(
         read_legacy_genesis(&path),
         Err(PushError::Fatal(message)) if message.contains("4 MiB")
