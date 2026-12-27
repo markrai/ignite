@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sync_protocol::{
     from_json, sha256_hex, snapshot_sha256, LibraryId, OperationId, ReplicaId, Sha256Hex,
-    SyncEnvelopeV1,
-    SyncEnvelopeV2, SyncSnapshotV1, SyncSnapshotV2, NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
+    SyncEnvelopeV1, SyncEnvelopeV2, SyncSnapshotV1, SyncSnapshotV2, NESTED_SNAPSHOT_VERSION,
+    SNAPSHOT_VERSION,
 };
 
 use crate::{LibraryState, LibraryStateV2, ProjectionState, SemanticError, SemanticErrorCode};
@@ -28,6 +28,12 @@ pub struct ConfirmedReplay {
 pub struct VerifiedCheckpoint {
     head: ConfirmedHead,
     state: ProjectionState,
+}
+
+pub struct ResumableCheckpoint {
+    verified: VerifiedCheckpoint,
+    operations: BTreeSet<OperationId>,
+    replicas: BTreeMap<ReplicaId, u64>,
 }
 
 fn invalid(message: impl std::fmt::Display) -> SemanticError {
@@ -76,6 +82,31 @@ impl ConfirmedReplay {
             state,
             operations: BTreeSet::new(),
             replicas: BTreeMap::new(),
+        })
+    }
+
+    pub fn resume(
+        checkpoint: ResumableCheckpoint,
+        head: ConfirmedHead,
+    ) -> Result<Self, SemanticError> {
+        let previous = &checkpoint.verified.head;
+        if !matches!(
+            head.snapshot_version,
+            SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION
+        ) || head.library_id != previous.library_id
+            || head.genesis_sha256 != previous.genesis_sha256
+            || head.through_server_seq < previous.through_server_seq
+            || head.snapshot_version < previous.snapshot_version
+            || (head.through_server_seq == previous.through_server_seq && &head != previous)
+        {
+            return Err(invalid("resumed replay target conflicts with verified checkpoint"));
+        }
+        Ok(Self {
+            through: previous.through_server_seq,
+            head,
+            state: checkpoint.verified.state,
+            operations: checkpoint.operations,
+            replicas: checkpoint.replicas,
         })
     }
 
@@ -152,6 +183,10 @@ impl ConfirmedReplay {
     }
 
     pub fn finish(self) -> Result<VerifiedCheckpoint, SemanticError> {
+        Ok(self.finish_resumable()?.verified)
+    }
+
+    pub fn finish_resumable(self) -> Result<ResumableCheckpoint, SemanticError> {
         if self.through != self.head.through_server_seq
             || self.state.version() != self.head.snapshot_version
         {
@@ -166,9 +201,13 @@ impl ConfirmedReplay {
         if digest != self.head.snapshot_sha256 {
             return Err(invalid("confirmed replay snapshot hash mismatch"));
         }
-        Ok(VerifiedCheckpoint {
-            head: self.head,
-            state: self.state,
+        Ok(ResumableCheckpoint {
+            verified: VerifiedCheckpoint {
+                head: self.head,
+                state: self.state,
+            },
+            operations: self.operations,
+            replicas: self.replicas,
         })
     }
 }
@@ -177,6 +216,20 @@ fn snapshot_bytes(state: &ProjectionState) -> Result<Vec<u8>, SemanticError> {
     match state {
         ProjectionState::V1(state) => state.snapshot.to_canonical_bytes().map_err(invalid),
         ProjectionState::V2(state) => state.snapshot_bytes(),
+    }
+}
+
+impl ResumableCheckpoint {
+    pub fn verified(&self) -> &VerifiedCheckpoint {
+        &self.verified
+    }
+
+    pub fn operation_ids(&self) -> &BTreeSet<OperationId> {
+        &self.operations
+    }
+
+    pub fn replica_sequences(&self) -> &BTreeMap<ReplicaId, u64> {
+        &self.replicas
     }
 }
 

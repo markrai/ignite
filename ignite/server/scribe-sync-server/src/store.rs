@@ -886,7 +886,9 @@ impl Store {
             .optional()?
             .ok_or_else(|| StoreError::not_found("unknown_library", lib))?;
         if current.through_server_seq != info.head_server_seq {
-            return Err(StoreError::Internal("head and snapshot cursor mismatch".into()));
+            return Err(StoreError::Internal(
+                "head and snapshot cursor mismatch".into(),
+            ));
         }
         Ok((info, current, if nested { 2 } else { 1 }))
     }
@@ -1839,14 +1841,21 @@ impl LedgerState {
     fn canonical_state(&self) -> R<(Vec<u8>, String, Vec<u8>)> {
         let (bytes, history) = match self {
             Self::Flat(state) => {
-                state.validate().map_err(|e| StoreError::Internal(e.to_string()))?;
+                state
+                    .validate()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
                 (
-                    state.snapshot.to_canonical_bytes().map_err(|e| StoreError::Internal(e.to_string()))?,
+                    state
+                        .snapshot
+                        .to_canonical_bytes()
+                        .map_err(|e| StoreError::Internal(e.to_string()))?,
                     &state.history,
                 )
             }
             Self::Nested(state) => (
-                state.snapshot_bytes().map_err(|e| StoreError::Internal(e.to_string()))?,
+                state
+                    .snapshot_bytes()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?,
                 state.history(),
             ),
         };

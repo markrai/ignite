@@ -2,13 +2,10 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use sync_protocol::{
-    FolderHierarchy, FolderHierarchyError, FolderId, SnapshotFolder, SyncEnvelopeV1,
-    SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1, SyncSnapshotV2,
-    ENVELOPE_VERSION, SNAPSHOT_VERSION,
-};
-use sync_protocol::{
-    canonical_sha256, to_canonical_json, LibraryId, PageSpace, Sha256Hex, SnapshotFolderV2,
-    SnapshotNotebook, NESTED_SNAPSHOT_VERSION,
+    canonical_sha256, to_canonical_json, FolderHierarchy, FolderHierarchyError, FolderId,
+    LibraryId, PageSpace, Sha256Hex, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook,
+    SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
+    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 
 use crate::{HistoryV1, LibraryState, Outcome, SemanticError, SemanticErrorCode as C};
@@ -129,7 +126,10 @@ impl LibraryStateV2 {
         )
         .map_err(hierarchy_error)?;
         if hierarchy != self.hierarchy {
-            return Err(SemanticError::new(C::InvalidState, "folder hierarchy mismatch"));
+            return Err(SemanticError::new(
+                C::InvalidState,
+                "folder hierarchy mismatch",
+            ));
         }
         Ok(SnapshotView {
             v: NESTED_SNAPSHOT_VERSION,
