@@ -207,6 +207,9 @@ enum Request {
     VerifyConfirmedReplay {
         request: confirmed_replay::ReplayRequest,
     },
+    VerifyReplayGeneration {
+        request: confirmed_replay::GenerationRequest,
+    },
     ProjectReplicaPending {
         request: replica_v2::ProjectionRequest,
     },
@@ -859,6 +862,9 @@ pub fn handle(request: &str) -> String {
         .map_err(|e| format!("bad request: {e}"))
         .and_then(|r| match r {
             Request::VerifyConfirmedReplay { request } => confirmed_replay::verify(request),
+            Request::VerifyReplayGeneration { request } => {
+                confirmed_replay::verify_generation(request)
+            }
             Request::ProjectReplicaPending { request } => replica_v2::project(request),
             Request::PrepareReplicaOperation { request } => replica_v2::prepare(request),
             Request::MintId {
