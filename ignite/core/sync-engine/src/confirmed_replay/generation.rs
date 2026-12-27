@@ -1,7 +1,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sync_protocol::{
-    from_json, sha256_hex, to_canonical_json, FolderId, NotebookId, PageId,
-    PageSpace, SnapshotFolder, SnapshotFolderV2, SnapshotNotebook, SnapshotPage,
+    to_canonical_json, FolderId, NotebookId, PageId, PageSpace, SnapshotFolder,
+    SnapshotFolderV2, SnapshotNotebook, SnapshotPage,
 };
 
 use super::*;
@@ -155,11 +155,16 @@ fn persist(
             (
                 state.snapshot.page_space,
                 state.snapshot.notebooks.as_slice(),
-                state.snapshot.folders.iter().map(|f| SnapshotFolderV2 {
-                    folder_id: f.folder_id,
-                    title: f.title.clone(),
-                    parent_folder_id: None,
-                }).collect(),
+                state
+                    .snapshot
+                    .folders
+                    .iter()
+                    .map(|f| SnapshotFolderV2 {
+                        folder_id: f.folder_id,
+                        title: f.title.clone(),
+                        parent_folder_id: None,
+                    })
+                    .collect(),
                 &state.history,
             )
         }
@@ -236,7 +241,9 @@ fn restore(
         if seq == 0 || replicas.last_key_value().is_some_and(|(last, _)| *last >= id) {
             return Err(invalid("invalid checkpoint replica sequence index"));
         }
-        total = total.checked_add(seq).ok_or_else(|| invalid("checkpoint sequence overflow"))?;
+        total = total
+            .checked_add(seq)
+            .ok_or_else(|| invalid("checkpoint sequence overflow"))?;
         replicas.insert(id, seq);
         Ok(())
     })?;
@@ -262,7 +269,11 @@ fn restore(
         });
     }
     let state = if manifest.snapshot_version == SNAPSHOT_VERSION {
-        if manifest.folders.iter().any(|folder| folder.parent_folder_id.is_some()) {
+        if manifest
+            .folders
+            .iter()
+            .any(|folder| folder.parent_folder_id.is_some())
+        {
             return Err(invalid("flat checkpoint contains nested folders"));
         }
         let state = LibraryState {
@@ -271,10 +282,14 @@ fn restore(
                 library_id: manifest.target.library_id,
                 page_space: manifest.page_space,
                 notebooks,
-                folders: manifest.folders.into_iter().map(|folder| SnapshotFolder {
-                    folder_id: folder.folder_id,
-                    title: folder.title,
-                }).collect(),
+                folders: manifest
+                    .folders
+                    .into_iter()
+                    .map(|folder| SnapshotFolder {
+                        folder_id: folder.folder_id,
+                        title: folder.title,
+                    })
+                    .collect(),
             },
             history,
         };
@@ -309,14 +324,17 @@ impl ResumableCheckpoint {
         &self,
         write: impl FnMut(&Sha256Hex, &[u8]) -> Result<(), String>,
     ) -> Result<Vec<u8>, SemanticError> {
-        persist(Parts {
-            kind: Kind::Verified,
-            target: self.verified.head(),
-            through: self.verified.head().through_server_seq,
-            state: self.verified.state(),
-            operations: &self.operations,
-            replicas: &self.replicas,
-        }, write)
+        persist(
+            Parts {
+                kind: Kind::Verified,
+                target: self.verified.head(),
+                through: self.verified.head().through_server_seq,
+                state: self.verified.state(),
+                operations: &self.operations,
+                replicas: &self.replicas,
+            },
+            write,
+        )
     }
 
     pub fn restore_generation(
@@ -333,14 +351,17 @@ impl ConfirmedReplay {
         &self,
         write: impl FnMut(&Sha256Hex, &[u8]) -> Result<(), String>,
     ) -> Result<Vec<u8>, SemanticError> {
-        persist(Parts {
-            kind: Kind::Staging,
-            target: &self.head,
-            through: self.through,
-            state: &self.state,
-            operations: &self.operations,
-            replicas: &self.replicas,
-        }, write)
+        persist(
+            Parts {
+                kind: Kind::Staging,
+                target: &self.head,
+                through: self.through,
+                state: &self.state,
+                operations: &self.operations,
+                replicas: &self.replicas,
+            },
+            write,
+        )
     }
 
     pub fn restore_staging_generation(

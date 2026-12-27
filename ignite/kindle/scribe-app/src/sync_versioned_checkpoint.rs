@@ -156,7 +156,10 @@ fn read_generation_chunk(
     limit: usize,
 ) -> Result<Vec<u8>, String> {
     let path = dir.join(GENERATION_DIR).join(hash.as_str());
-    if !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.is_file() {
+    if !fs::symlink_metadata(&path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
         return Err("invalid replay generation chunk file".into());
     }
     let mut bytes = Vec::new();
@@ -187,6 +190,24 @@ fn write_generation_chunk(dir: &Path, hash: &Sha256Hex, bytes: &[u8]) -> Result<
     Ok(())
 }
 
+fn prune_generation_chunks(dir: &Path, retained: &BTreeSet<Sha256Hex>) -> Result<(), String> {
+    let chunks = dir.join(GENERATION_DIR);
+    for entry in fs::read_dir(&chunks).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(hash) = Sha256Hex::parse(name) else {
+            continue;
+        };
+        if !retained.contains(&hash) && entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    sync_directory(&chunks)
+}
+
 fn restore_replay_cache(
     dir: &Path,
     epoch: &SyncStateV1,
@@ -213,6 +234,8 @@ fn restore_replay_cache(
         return Err("replay generation epoch mismatch".into());
     }
     drop(raw);
+    drop(record.snapshot);
+    drop(record.history);
     let manifest = read_generation_chunk(dir, &hash, GENERATION_LIMIT)?;
     let checkpoint = ResumableCheckpoint::restore_generation(&manifest, &hash, |hash, limit| {
         read_generation_chunk(dir, hash, limit)
@@ -224,8 +247,14 @@ fn restore_replay_cache(
         || head.through_server_seq != record.through
         || head.snapshot_version != record.snapshot_version
         || head.snapshot_sha256 != record.snapshot_sha256
-        || checkpoint.replica_sequences().get(&epoch.replica_id).copied().unwrap_or(0)
-            != epoch.acked_client_seq.checked_add(record.receipts.len() as u64)
+        || checkpoint
+            .replica_sequences()
+            .get(&epoch.replica_id)
+            .copied()
+            .unwrap_or(0)
+            != epoch
+                .acked_client_seq
+                .checked_add(record.receipts.len() as u64)
                 .ok_or("replay receipt count overflow")?
     {
         return Err("replay generation does not match published checkpoint metadata".into());
@@ -456,12 +485,18 @@ fn publish(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
+    let mut retained = BTreeSet::new();
     let manifest = verified
         .checkpoint
-        .write_generation(|hash, bytes| write_generation_chunk(dir, hash, bytes))
+        .write_generation(|hash, bytes| {
+            write_generation_chunk(dir, hash, bytes)?;
+            retained.insert(hash.clone());
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
     let generation_sha256 = sha256_hex(&manifest);
     write_generation_chunk(dir, &generation_sha256, &manifest)?;
+    retained.insert(generation_sha256.clone());
     sync_directory(&dir.join(GENERATION_DIR))?;
     sync_directory(dir)?;
     match fs::remove_file(dir.join(AUTHORING_FILE)) {
@@ -472,7 +507,10 @@ fn publish(
     for (client, op, server) in recovered {
         journal.acknowledge(client, op, server)?;
     }
-    let projection = journal.project(verified.checkpoint.verified().state(), record.through)?;
+    let projection = journal.project(
+        verified.checkpoint.verified().state(),
+        record.through,
+    )?;
     write_json(dir, CHECKPOINT_FILE, &record)?;
     #[cfg(unix)]
     fs::File::open(dir)
@@ -488,6 +526,9 @@ fn publish(
     };
     write_json(dir, AUTHORING_FILE, &cached)?;
     sync_directory(dir)?;
+    if let Err(e) = prune_generation_chunks(dir, &retained) {
+        eprintln!("versioned replay chunk cleanup deferred: {e}");
+    }
     Ok(VersionedCatchUp {
         through: record.through,
         accept_nested_folders: verified.accept_nested_folders,
@@ -3812,7 +3853,10 @@ mod tests {
         f.stage();
         let record: DurableCheckpoint = read_json(&f.dir.join(CHECKPOINT_FILE)).unwrap();
         let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch).unwrap().unwrap();
-        assert_eq!(checkpoint.verified().head().through_server_seq, record.through);
+        assert_eq!(
+            checkpoint.verified().head().through_server_seq,
+            record.through
+        );
         assert_eq!(receipts, record.receipts);
         let head = serde_json::json!({
             "library_id": record.library_id,
@@ -3834,10 +3878,55 @@ mod tests {
             } else {
                 Err("unchanged head must not fetch genesis or tail".into())
             }
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(verified.checkpoint.verified().snapshot_bytes().unwrap(), record.snapshot.as_bytes());
+        assert_eq!(
+            verified.checkpoint.verified().snapshot_bytes().unwrap(),
+            record.snapshot.as_bytes()
+        );
         assert_eq!(verified.receipts, record.receipts);
+
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let op = journal.pending()[0].clone();
+        let expected = verified_with_local(&f, Some(&op), true);
+        let mut next_head = head;
+        next_head["head_server_seq"] = serde_json::json!(2);
+        next_head["snapshot_sha256"] =
+            serde_json::json!(expected.checkpoint.verified().head().snapshot_sha256);
+        let tail = format!(
+            "{{\"library_id\":\"{}\",\"head_server_seq\":2,\"operations\":[{{\"server_seq\":2,\"envelope\":{}}}],\"next_after\":2}}",
+            f.epoch.library_id,
+            std::str::from_utf8(&op.bytes).unwrap()
+        );
+        let old_cache: CachedAuthoring = read_json(&f.dir.join(AUTHORING_FILE)).unwrap();
+        let old_manifest = old_cache.generation_sha256.unwrap();
+        let mut requests = Vec::new();
+        let resumed = fetch_with_cache(&f.epoch, Some(&f.dir), |path, _| {
+            requests.push(path.to_owned());
+            if path.ends_with("?protocol=2") {
+                Ok(serde_json::to_vec(&next_head).unwrap())
+            } else if path.ends_with("/operations?protocol=2&after=1&limit=1") {
+                Ok(tail.as_bytes().to_vec())
+            } else {
+                Err("unexpected replay request".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(resumed.receipts, expected.receipts);
+        assert_eq!(
+            resumed.checkpoint.verified().snapshot_bytes().unwrap(),
+            expected.checkpoint.verified().snapshot_bytes().unwrap()
+        );
+        publish(&f.dir, &mut journal, resumed).unwrap();
+        assert_eq!(journal.acked_client_seq(), 1);
+        assert!(!f
+            .dir
+            .join(GENERATION_DIR)
+            .join(old_manifest.as_str())
+            .exists());
+        drop(journal);
 
         let cached: CachedAuthoring = read_json(&f.dir.join(AUTHORING_FILE)).unwrap();
         let hash = cached.generation_sha256.unwrap();
@@ -3850,5 +3939,4 @@ mod tests {
         fs::remove_file(f.dir.join(AUTHORING_FILE)).unwrap();
         assert!(restore_replay_cache(&f.dir, &f.epoch).unwrap().is_none());
     }
-
 }
