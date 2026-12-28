@@ -36,6 +36,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use sync_protocol::genesis_transfer::{GenesisTransferCapability, GenesisTransferManifest};
 use tokio::sync::watch;
 
 use crate::auth::TokenVerifier;
@@ -164,6 +165,47 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
         1
     };
     match (segs.as_slice(), method) {
+        (["v1", "genesis-transfer"], "GET") => json(
+            200,
+            serde_json::to_vec(&GenesisTransferCapability::default()).unwrap(),
+        ),
+        (["v1", "genesis-transfer"], "POST") => {
+            let manifest: GenesisTransferManifest = match serde_json::from_slice(body) {
+                Ok(manifest) => manifest,
+                Err(e) => return error(400, "invalid_transfer", e),
+            };
+            match store.bootstrap_transfer(&manifest) {
+                Ok((info, created)) => json(if created { 201 } else { 200 }, info_json(&info)),
+                Err(e) => store_error(e),
+            }
+        }
+        (["v1", "libraries", id, "genesis-transfer"], "GET") => {
+            match store.genesis_transfer_info(id, protocol == 2) {
+                Ok(info) => json(200, serde_json::to_vec(&info).unwrap()),
+                Err(e) => store_error(e),
+            }
+        }
+        (["v1", "libraries", id, "genesis-transfer", index], "GET") => {
+            let index = match index.parse::<usize>() {
+                Ok(index) => index,
+                Err(e) => return error(400, "invalid_transfer", e),
+            };
+            let Some(hash) = query_param(query, "sha256") else {
+                return error(400, "invalid_transfer", "genesis digest required");
+            };
+            let hash = match sync_protocol::Sha256Hex::parse(&hash) {
+                Ok(hash) => hash,
+                Err(e) => return error(400, "invalid_transfer", e),
+            };
+            match store.genesis_transfer_chunk(id, protocol == 2, &hash, index) {
+                Ok(bytes) => Reply {
+                    status: 200,
+                    content_type: "application/octet-stream",
+                    body: bytes,
+                },
+                Err(e) => store_error(e),
+            }
+        }
         (["v1", "libraries"], "POST") if protocol == 2 => {
             error(400, "unsupported_version", "bootstrap requires a V1 genesis")
         }
@@ -489,7 +531,9 @@ pub fn route(store: &Store, method: &str, url: &str, body: &[u8]) -> Reply {
         },
         (["v1", "libraries"], _)
         | (["v1", "libraries", _], _)
-        | (["v1", "libraries", _, "genesis" | "snapshot" | "operations"], _)
+        | (["v1", "genesis-transfer"], _)
+        | (["v1", "libraries", _, "genesis-transfer", _], _)
+        | (["v1", "libraries", _, "genesis" | "snapshot" | "operations" | "genesis-transfer"], _)
         | (["v1", "blobs", _], _) => error(405, "method_not_allowed", method),
         _ => error(404, "unknown_route", path),
     }
