@@ -26,8 +26,16 @@ import type { ProtocolBridge, ReplicaProjectionRequest, VerifiedReplicaCheckpoin
 import { fromSeq20, nextSeq, REPLICA_SEQUENCE_EXHAUSTED, SequenceError, toSeq20 } from "./seq";
 
 export const DB_NAME = "scribe-web-sync";
-const VERSIONED_DB_VERSION = 3;
+const VERSIONED_DB_VERSION = 4;
 const GENERATION_STORE = "replay_chunks";
+
+type StoredCheckpoint = Omit<VerifiedReplicaCheckpoint, "snapshot" | "history"> & {
+  snapshot?: string;
+  history?: string;
+};
+
+type RestoreBridge = Pick<ProtocolBridge, "restoreReplayGeneration">;
+type AuthoringBridge = Pick<ProtocolBridge, "prepareReplicaOperation"> & Partial<RestoreBridge>;
 
 export interface ConflictInfo {
   client_seq: string;
@@ -49,7 +57,7 @@ export interface ReplicaRecord {
   wire_version?: 2;
   versioned_through?: string;
   versioned_snapshot_version?: 1 | 2;
-  verified_checkpoint?: VerifiedReplicaCheckpoint;
+  verified_checkpoint?: StoredCheckpoint;
   replay_generation?: Pick<ReplayGeneration, "manifest_sha256" | "manifest">;
 }
 
@@ -309,6 +317,61 @@ interface GenerationRow {
   bytes: string;
 }
 
+function previousGeneration(
+  rec: ReplicaRecord | undefined | null,
+  chunks: GenerationRow[],
+  lib: string,
+): PreviousReplayGeneration | undefined {
+  if (!rec?.replay_generation) {
+    if (chunks.length) throw new StoreError("checkpoint_mismatch", "Unbound replay generation chunks.");
+    return undefined;
+  }
+  const checkpoint = rec.verified_checkpoint;
+  if (rec.wire_version !== 2 || !checkpoint || checkpoint.library_id !== lib ||
+      checkpoint.replica?.replica_id !== rec.replica_id) {
+    throw new StoreError("checkpoint_mismatch", "Replay generation is not bound to a verified replica.");
+  }
+  return {
+    library_id: checkpoint.library_id,
+    genesis_sha256: checkpoint.genesis_sha256,
+    confirmed_through: checkpoint.confirmed_through,
+    snapshot_version: checkpoint.snapshot_version,
+    snapshot_sha256: checkpoint.snapshot_sha256,
+    replica: checkpoint.replica,
+    generation: {
+      ...rec.replay_generation,
+      chunks: chunks.map(({ sha256, bytes }) => ({ sha256, bytes })),
+    },
+  };
+}
+
+function checkpointPayload(
+  rec: ReplicaRecord | null | undefined,
+  chunks: GenerationRow[],
+  lib: string,
+  bridge: Partial<RestoreBridge>,
+): VerifiedReplicaCheckpoint | undefined {
+  const stored = rec?.verified_checkpoint;
+  const previous = previousGeneration(rec, chunks, lib);
+  if (!stored) return undefined;
+  if (previous) {
+    if (!bridge.restoreReplayGeneration) {
+      throw new StoreError("checkpoint_required", "A compatible generation verifier is required.");
+    }
+    const restored = bridge.restoreReplayGeneration(previous);
+    if ((stored.snapshot !== undefined && stored.snapshot !== restored.snapshot) ||
+        (stored.history !== undefined && stored.history !== restored.history) ||
+        (stored.snapshot === undefined) !== (stored.history === undefined)) {
+      throw new StoreError("checkpoint_mismatch", "Legacy checkpoint differs from its verified generation.");
+    }
+    return restored;
+  }
+  if (typeof stored.snapshot !== "string" || typeof stored.history !== "string") {
+    throw new StoreError("checkpoint_mismatch", "Verified checkpoint payload is missing.");
+  }
+  return { ...stored, snapshot: stored.snapshot, history: stored.history };
+}
+
 export class ReplicaStore {
   private closed = false;
 
@@ -474,32 +537,32 @@ export class ReplicaStore {
       req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
       req(tx.objectStore(GENERATION_STORE).getAll(generationRange(lib))) as Promise<GenerationRow[]>,
     ]);
-    if (!rec?.replay_generation) {
-      if (chunks.length) throw new StoreError("checkpoint_mismatch", "Unbound replay generation chunks.");
-      return undefined;
+    return previousGeneration(rec, chunks, lib);
+  }
+
+  async readVerifiedView(lib: string, bridge: RestoreBridge): Promise<VersionedReplicaRows & {
+    checkpoint: VerifiedReplicaCheckpoint | undefined;
+  }> {
+    if (this.db.version !== VERSIONED_DB_VERSION) {
+      throw new StoreError("upgrade_required", "Open versioned replica storage explicitly.");
     }
-    const checkpoint = rec.verified_checkpoint;
-    if (rec.wire_version !== 2 || !checkpoint || checkpoint.library_id !== lib ||
-        checkpoint.replica?.replica_id !== rec.replica_id) {
-      throw new StoreError("checkpoint_mismatch", "Replay generation is not bound to a verified replica.");
-    }
+    const tx = this.db.transaction(["replica", "outbox", "accepted", GENERATION_STORE], "readonly");
+    const [rec, outbox, accepted, chunks] = await Promise.all([
+      req(tx.objectStore("replica").get(lib)) as Promise<ReplicaRecord | undefined>,
+      req(tx.objectStore("outbox").getAll(range(lib))) as Promise<VersionedOutboxRow[]>,
+      req(tx.objectStore("accepted").getAll(range(lib))) as Promise<VersionedAcceptedRow[]>,
+      req(tx.objectStore(GENERATION_STORE).getAll(generationRange(lib))) as Promise<GenerationRow[]>,
+    ]);
     return {
-      library_id: checkpoint.library_id,
-      genesis_sha256: checkpoint.genesis_sha256,
-      confirmed_through: checkpoint.confirmed_through,
-      snapshot_version: checkpoint.snapshot_version,
-      snapshot_sha256: checkpoint.snapshot_sha256,
-      replica: checkpoint.replica,
-      generation: {
-        ...rec.replay_generation,
-        chunks: chunks.map(({ sha256, bytes }) => ({ sha256, bytes })),
-      },
+      replica: rec ?? null, outbox, accepted,
+      checkpoint: checkpointPayload(rec, chunks, lib, bridge),
     };
   }
 
   private async editVersionedRows<T>(
     lib: string,
-    edit: (rec: ReplicaRecord, out: VersionedOutboxRow[], acc: VersionedAcceptedRow[], tx: IDBTransaction) => T,
+    edit: (rec: ReplicaRecord, out: VersionedOutboxRow[], acc: VersionedAcceptedRow[], tx: IDBTransaction, chunks: GenerationRow[]) => T,
+    readChunks = false,
   ): Promise<T> {
     if (this.db.version !== VERSIONED_DB_VERSION) {
       throw new StoreError("upgrade_required", "Open versioned replica storage explicitly.");
@@ -510,13 +573,14 @@ export class ReplicaStore {
     const replica = tx.objectStore("replica").get(lib);
     const outbox = tx.objectStore("outbox").getAll(range(lib));
     const accepted = tx.objectStore("accepted").getAll(range(lib));
-    let remaining = 3;
+    const chunks = readChunks ? tx.objectStore(GENERATION_STORE).getAll(generationRange(lib)) : undefined;
+    let remaining = chunks ? 4 : 3;
     const ready = () => {
       if (--remaining !== 0) return;
       try {
         const rec = replica.result as ReplicaRecord | undefined;
         if (!rec) throw new StoreError("no_replica", "No browser replica for this library.");
-        result = edit(rec, outbox.result as VersionedOutboxRow[], accepted.result as VersionedAcceptedRow[], tx);
+        result = edit(rec, outbox.result as VersionedOutboxRow[], accepted.result as VersionedAcceptedRow[], tx, chunks?.result as GenerationRow[] ?? []);
       } catch (e) {
         failure = e;
         tx.abort();
@@ -525,6 +589,7 @@ export class ReplicaStore {
     replica.onsuccess = ready;
     outbox.onsuccess = ready;
     accepted.onsuccess = ready;
+    if (chunks) chunks.onsuccess = ready;
     try {
       await done(tx);
     } catch (e) {
@@ -539,6 +604,7 @@ export class ReplicaStore {
     checkpoint: VerifiedReplicaCheckpoint,
     requestActivation: boolean,
     generation?: ReplayGeneration,
+    bridge?: RestoreBridge,
   ): Promise<void> {
     await this.editVersionedRows(lib, (rec, out, acc, tx) => {
       if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
@@ -572,10 +638,15 @@ export class ReplicaStore {
         previous.genesis_sha256 !== checkpoint.genesis_sha256 ||
         through < fromSeq20(previous.confirmed_through) ||
         (through === fromSeq20(previous.confirmed_through) && (
-          previous.snapshot !== checkpoint.snapshot || previous.history !== checkpoint.history ||
-          previous.snapshot_sha256 !== checkpoint.snapshot_sha256
+          (previous.snapshot !== undefined && previous.snapshot !== checkpoint.snapshot) ||
+          (previous.history !== undefined && previous.history !== checkpoint.history) ||
+          previous.snapshot_sha256 !== checkpoint.snapshot_sha256 ||
+          previous.snapshot_version !== checkpoint.snapshot_version ||
+          (rec.replay_generation !== undefined &&
+            rec.replay_generation.manifest_sha256 !== generation?.manifest_sha256)
         ))
       )) refuse("Verified checkpoint regressed or changed at the same cursor.");
+      if (rec.replay_generation && !generation) refuse("A verified generation cannot be downgraded.");
       const proof = checkpoint.replica!;
       const receipts = new Map<string, VerifiedReceipt>();
       let client = 0n;
@@ -665,12 +736,20 @@ export class ReplicaStore {
           seen.add(chunk.sha256);
           chunks.add({ library_id: lib, sha256: chunk.sha256, bytes: chunk.bytes });
         }
+        if (!bridge) refuse("A compatible generation verifier is required.");
+        const { snapshot, history, ...metadata } = checkpoint;
+        const restored = bridge!.restoreReplayGeneration({ ...metadata, generation });
+        if (restored.snapshot !== snapshot || restored.history !== history) {
+          refuse("Generation does not match the verified checkpoint payload.");
+        }
         pointer = { manifest_sha256: generation.manifest_sha256, manifest: generation.manifest };
       }
+      const { snapshot, history, ...metadata } = checkpoint;
+      const stored: StoredCheckpoint = pointer ? metadata : { ...metadata, snapshot, history };
       tx.objectStore("replica").put({
         ...rec, wire_version: 2, acked_client_seq: toSeq20(nextAcked),
         versioned_through: toSeq20(through), versioned_snapshot_version: checkpoint.snapshot_version,
-        verified_checkpoint: checkpoint,
+        verified_checkpoint: stored,
         replay_generation: pointer,
       });
     });
@@ -680,25 +759,37 @@ export class ReplicaStore {
     lib: string,
     draft: VersionedDraft,
     head: NegotiatedLibraryHead,
-    bridge: Pick<ProtocolBridge, "prepareReplicaOperation">,
+    bridge: AuthoringBridge,
   ): Promise<VersionedOutboxRow> {
-    const rec = await this.replica(lib);
-    const checkpoint = rec?.verified_checkpoint;
-    if (!checkpoint) throw new StoreError("checkpoint_required", "Publish a verified checkpoint before writing.");
-    return this.commitVersionedOp(lib, draft, {
-      head, snapshot_version: checkpoint.snapshot_version, snapshot: checkpoint.snapshot,
-      history: checkpoint.history, confirmed_through: checkpoint.confirmed_through,
-      request_activation: true,
-    }, bridge);
+    return this.commitVersioned(lib, draft, head, undefined, bridge);
   }
 
   async commitVersionedOp(
     lib: string,
     draft: VersionedDraft,
     context: VersionedCommitContext,
-    bridge: Pick<ProtocolBridge, "prepareReplicaOperation">,
+    bridge: AuthoringBridge,
   ): Promise<VersionedOutboxRow> {
-    return this.editVersionedRows(lib, (rec, out, acc, tx) => {
+    return this.commitVersioned(lib, draft, context.head, context, bridge);
+  }
+
+  private async commitVersioned(
+    lib: string,
+    draft: VersionedDraft,
+    head: NegotiatedLibraryHead,
+    supplied: VersionedCommitContext | undefined,
+    bridge: AuthoringBridge,
+  ): Promise<VersionedOutboxRow> {
+    return this.editVersionedRows(lib, (rec, out, acc, tx, chunks) => {
+      const checkpoint = checkpointPayload(rec, chunks, lib, bridge);
+      if (!supplied && !checkpoint) {
+        throw new StoreError("checkpoint_required", "Publish a verified checkpoint before writing.");
+      }
+      const context: VersionedCommitContext = supplied ?? {
+        head, snapshot_version: checkpoint!.snapshot_version,
+        snapshot: checkpoint!.snapshot, history: checkpoint!.history,
+        confirmed_through: checkpoint!.confirmed_through, request_activation: true,
+      };
       if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
       const through = fromSeq20(context.confirmed_through);
       if (
@@ -710,7 +801,6 @@ export class ReplicaStore {
       ) {
         throw new StoreError("stale_confirmed_state", "Refresh the verified confirmed state before writing.");
       }
-      const checkpoint = rec.verified_checkpoint;
       if (checkpoint && (
         checkpoint.genesis_sha256 !== context.head.genesis_sha256 ||
         checkpoint.snapshot_sha256 !== context.head.snapshot_sha256 ||
@@ -778,7 +868,7 @@ export class ReplicaStore {
         versioned_through: toSeq20(through), versioned_snapshot_version: context.snapshot_version,
       });
       return row;
-    });
+    }, true);
   }
 
   async markVersionedRefusal(lib: string, sent: VersionedOutboxRow, conflict: ConflictInfo): Promise<void> {

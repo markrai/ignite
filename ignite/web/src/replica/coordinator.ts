@@ -467,7 +467,7 @@ export function versionedAutoSyncDelay(state: {
 
 export interface VersionedSessionDeps {
   store: ReplicaStore;
-  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "verifyReplayGeneration" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
+  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "verifyReplayGeneration" | "restoreReplayGeneration" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
   libraryId: string;
   token: string | null;
   requestActivation: boolean;
@@ -515,14 +515,13 @@ export class VersionedSyncSession {
       bridge, ...(previous ? { previous } : {}),
     });
     if (!result.generation) throw new StoreError("checkpoint_mismatch", "Missing verified replay generation.");
-    await store.publishVerifiedCheckpoint(libraryId, result.head, result.checkpoint, requestActivation, result.generation);
+    await store.publishVerifiedCheckpoint(libraryId, result.head, result.checkpoint, requestActivation, result.generation, bridge);
     return result.head;
   }
 
   private async view(head: NegotiatedLibraryHead): Promise<VersionedSessionState> {
     const { store, libraryId, bridge } = this.d;
-    const { replica, outbox, accepted } = await store.versionedRows(libraryId);
-    const checkpoint = replica?.verified_checkpoint;
+    const { replica, outbox, accepted, checkpoint } = await store.readVerifiedView(libraryId, bridge);
     if (!replica || replica.wire_version !== 2 || !checkpoint || replica.conflict ||
         checkpoint.genesis_sha256 !== head.genesis_sha256 ||
         checkpoint.snapshot_sha256 !== head.snapshot_sha256 ||

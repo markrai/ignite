@@ -102,6 +102,10 @@ export class ProtocolBridge {
     return JSON.parse(this.must({ fn: "verify_replay_generation", request })) as VerifiedGenerationResult;
   }
 
+  restoreReplayGeneration(request: PreviousReplayGeneration): VerifiedReplicaCheckpoint {
+    return JSON.parse(this.must({ fn: "restore_replay_generation", request })) as VerifiedReplicaCheckpoint;
+  }
+
   projectReplicaPending(request: ReplicaProjectionRequest): ReplicaProjection {
     return JSON.parse(this.must({ fn: "project_replica_pending", request })) as ReplicaProjection;
   }

@@ -210,6 +210,9 @@ enum Request {
     VerifyReplayGeneration {
         request: confirmed_replay::GenerationRequest,
     },
+    RestoreReplayGeneration {
+        request: confirmed_replay::Previous,
+    },
     ProjectReplicaPending {
         request: replica_v2::ProjectionRequest,
     },
@@ -864,6 +867,9 @@ pub fn handle(request: &str) -> String {
             Request::VerifyConfirmedReplay { request } => confirmed_replay::verify(request),
             Request::VerifyReplayGeneration { request } => {
                 confirmed_replay::verify_generation(request)
+            }
+            Request::RestoreReplayGeneration { request } => {
+                confirmed_replay::restore_generation(request)
             }
             Request::ProjectReplicaPending { request } => replica_v2::project(request),
             Request::PrepareReplicaOperation { request } => replica_v2::prepare(request),
