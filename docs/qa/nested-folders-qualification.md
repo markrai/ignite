@@ -178,3 +178,28 @@ rows are replaced atomically rather than incrementally retained. Durable
 provisional bootstrap and bounded WASM transfers, memory admission,
 large-genesis support and representative-scale qualification are outstanding.
 The cumulative operation limit and per-pass byte limit remain unchanged.
+
+### NF.5S.1B native authoritative generation persistence
+
+New native checkpoint records use format 2: the library/replica binding,
+cursor, canonical digest, generation manifest hash and exact receipt list.
+Snapshot and history strings are no longer duplicated in the authoritative
+record. The existing journal lock and apply/capture markers still bind to
+the exact published checkpoint bytes. Legacy format 1 remains readable;
+a successful verified publication upgrades it without changing canonical
+state or retiring receipts. Old executables reject the new record format.
+
+Chunks are durable before the authoritative record is replaced. The
+capability record is withdrawn before ACK recovery and republished only
+after checkpoint publication. If interrupted between checkpoint and
+capability publication, the new record can recover materialization and
+resume replay, but offline authoring remains fenced until verified
+capabilities are republished. Old chunks are pruned only after the new
+binding is durable. Target snapshot hashing no longer allocates an entire
+canonical byte buffer.
+
+This does not bound the entire live reducer, receipt list, history chunk,
+or materialization/projection allocations. The previous cumulative replay
+limits are retained. Browser monolithic persistence, durable provisional
+bootstrap, large-genesis transfer and representative-scale qualification
+are still outstanding.
