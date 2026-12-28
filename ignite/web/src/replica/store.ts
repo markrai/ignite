@@ -358,7 +358,12 @@ function checkpointPayload(
     if (!bridge.restoreReplayGeneration) {
       throw new StoreError("checkpoint_required", "A compatible generation verifier is required.");
     }
-    const restored = bridge.restoreReplayGeneration(previous);
+    let restored: VerifiedReplicaCheckpoint;
+    try {
+      restored = bridge.restoreReplayGeneration(previous);
+    } catch {
+      throw new StoreError("checkpoint_mismatch", "The published replay generation failed verification.");
+    }
     if ((stored.snapshot !== undefined && stored.snapshot !== restored.snapshot) ||
         (stored.history !== undefined && stored.history !== restored.history) ||
         (stored.snapshot === undefined) !== (stored.history === undefined)) {
@@ -580,7 +585,7 @@ export class ReplicaStore {
       try {
         const rec = replica.result as ReplicaRecord | undefined;
         if (!rec) throw new StoreError("no_replica", "No browser replica for this library.");
-        result = edit(rec, outbox.result as VersionedOutboxRow[], accepted.result as VersionedAcceptedRow[], tx, chunks?.result as GenerationRow[] ?? []);
+        result = edit(rec, outbox.result as VersionedOutboxRow[], accepted.result as VersionedAcceptedRow[], tx, (chunks?.result as GenerationRow[] | undefined) ?? []);
       } catch (e) {
         failure = e;
         tx.abort();
@@ -738,7 +743,12 @@ export class ReplicaStore {
         }
         if (!bridge) refuse("A compatible generation verifier is required.");
         const { snapshot, history, ...metadata } = checkpoint;
-        const restored = bridge!.restoreReplayGeneration({ ...metadata, generation });
+        let restored: VerifiedReplicaCheckpoint;
+        try {
+          restored = bridge!.restoreReplayGeneration({ ...metadata, generation });
+        } catch {
+          throw new StoreError("checkpoint_mismatch", "The proposed replay generation failed verification.");
+        }
         if (restored.snapshot !== snapshot || restored.history !== history) {
           refuse("Generation does not match the verified checkpoint payload.");
         }
