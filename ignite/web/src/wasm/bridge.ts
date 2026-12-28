@@ -98,6 +98,10 @@ export class ProtocolBridge {
     return JSON.parse(this.must({ fn: "verify_confirmed_replay", request })) as VerifiedReplicaCheckpoint;
   }
 
+  verifyReplayGeneration(request: ReplayGenerationRequest): VerifiedGenerationResult {
+    return JSON.parse(this.must({ fn: "verify_replay_generation", request })) as VerifiedGenerationResult;
+  }
+
   projectReplicaPending(request: ReplicaProjectionRequest): ReplicaProjection {
     return JSON.parse(this.must({ fn: "project_replica_pending", request })) as ReplicaProjection;
   }
@@ -424,4 +428,24 @@ export interface VerifiedReplicaCheckpoint {
   snapshot: string;
   history: string;
   replica?: { replica_id: string; operations: VerifiedReceipt[] };
+}
+
+export interface ReplayGeneration {
+  manifest_sha256: string;
+  manifest: string;
+  chunks: { sha256: string; bytes: string }[];
+}
+
+export type PreviousReplayGeneration = Omit<VerifiedReplicaCheckpoint, "snapshot" | "history"> & {
+  generation: ReplayGeneration;
+};
+
+export interface ReplayGenerationRequest {
+  replay: ConfirmedReplayRequest;
+  previous?: PreviousReplayGeneration;
+}
+
+export interface VerifiedGenerationResult {
+  checkpoint: VerifiedReplicaCheckpoint;
+  generation: ReplayGeneration;
 }

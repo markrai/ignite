@@ -467,7 +467,7 @@ export function versionedAutoSyncDelay(state: {
 
 export interface VersionedSessionDeps {
   store: ReplicaStore;
-  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
+  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "verifyReplayGeneration" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
   libraryId: string;
   token: string | null;
   requestActivation: boolean;
@@ -510,8 +510,12 @@ export class VersionedSyncSession {
     const { store, libraryId, bridge, token, fetchFn, requestActivation } = this.d;
     const rec = await store.ensureReplica(libraryId, () => bridge.mintId("replica"));
     if (rec.conflict) throw new StoreError("conflict", "Sync conflict: writing is paused.");
-    const result = await fetchVerifiedCheckpoint(token, libraryId, bridge, fetchFn, rec.replica_id);
-    await store.publishVerifiedCheckpoint(libraryId, result.head, result.checkpoint, requestActivation);
+    const previous = await store.readReplayGeneration(libraryId);
+    const result = await fetchVerifiedCheckpoint(token, libraryId, bridge, fetchFn, rec.replica_id, {
+      bridge, ...(previous ? { previous } : {}),
+    });
+    if (!result.generation) throw new StoreError("checkpoint_mismatch", "Missing verified replay generation.");
+    await store.publishVerifiedCheckpoint(libraryId, result.head, result.checkpoint, requestActivation, result.generation);
     return result.head;
   }
 

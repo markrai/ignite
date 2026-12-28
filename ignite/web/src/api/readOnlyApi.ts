@@ -9,7 +9,7 @@
 // never appears in URLs, errors or logs.
 
 import { parseLossless } from "../model/lossless";
-import type { ProtocolBridge, VerifiedReplicaCheckpoint } from "../wasm/bridge";
+import type { ProtocolBridge, VerifiedReplicaCheckpoint, PreviousReplayGeneration, ReplayGeneration } from "../wasm/bridge";
 import type { LibraryHead, LibrarySummary, SnapshotResponse } from "../model/types";
 import {
   sha256 as checkSha,
@@ -169,7 +169,11 @@ export async function fetchVerifiedCheckpoint(
   bridge: Pick<ProtocolBridge, "verifyConfirmedReplay">,
   fetchFn: FetchLike = (i, init) => fetch(i, init),
   replicaId?: string,
-): Promise<{ head: NegotiatedLibraryHead; checkpoint: VerifiedReplicaCheckpoint }> {
+  incremental?: {
+    bridge: Pick<ProtocolBridge, "verifyReplayGeneration">;
+    previous?: PreviousReplayGeneration;
+  },
+): Promise<{ head: NegotiatedLibraryHead; checkpoint: VerifiedReplicaCheckpoint; generation?: ReplayGeneration }> {
   const id = checkUuid(libraryId, "library id");
   const head = await negotiatedLibraryHead(token, id, fetchFn);
   const replica = replicaId === undefined ? undefined : checkUuid(replicaId, "replica id");
@@ -182,9 +186,20 @@ export async function fetchVerifiedCheckpoint(
     remaining -= body.bytes;
     return body.text;
   };
-  const genesis_response = await read(`${root}/genesis?protocol=2`);
+  const previous = incremental?.previous;
+  if (previous && (
+    previous.library_id !== id ||
+    previous.genesis_sha256 !== head.genesis_sha256 ||
+    previous.snapshot_version > head.snapshot_version ||
+    previous.replica?.replica_id !== replica
+  )) throw new ApiError(0, "Replay generation identity mismatch");
+  let after = previous ? BigInt(previous.confirmed_through) : 0n;
+  if (after < 0n || after > target ||
+      (previous && after === target && previous.snapshot_sha256 !== head.snapshot_sha256)) {
+    throw new ApiError(0, "Replay generation conflicts with captured head");
+  }
+  const genesis_response = previous ? "" : await read(`${root}/genesis?protocol=2`);
   const tail_responses: string[] = [];
-  let after = 0n;
   while (after < target) {
     const limit = target - after < 100n ? target - after : 100n;
     const raw = await read(`${root}/operations?protocol=2&after=${after}&limit=${limit}`);
@@ -208,7 +223,7 @@ export async function fetchVerifiedCheckpoint(
     tail_responses.push(raw);
     after = next;
   }
-  const checkpoint = bridge.verifyConfirmedReplay({
+  const request = {
     library_id: id,
     genesis_sha256: head.genesis_sha256,
     through_server_seq: target.toString(),
@@ -217,7 +232,11 @@ export async function fetchVerifiedCheckpoint(
     genesis_response,
     tail_responses,
     ...(replica === undefined ? {} : { replica_id: replica }),
-  });
+  };
+  const result = incremental
+    ? incremental.bridge.verifyReplayGeneration({ replay: request, ...(previous ? { previous } : {}) })
+    : { checkpoint: bridge.verifyConfirmedReplay(request), generation: undefined };
+  const { checkpoint, generation } = result;
   if (
     checkpoint.library_id !== id ||
     checkpoint.genesis_sha256 !== head.genesis_sha256 ||
@@ -226,7 +245,7 @@ export async function fetchVerifiedCheckpoint(
     checkpoint.snapshot_sha256 !== head.snapshot_sha256 ||
     (replica !== undefined && checkpoint.replica?.replica_id !== replica)
   ) throw new ApiError(0, "Verified checkpoint identity mismatch");
-  return { head, checkpoint };
+  return { head, checkpoint, ...(generation ? { generation } : {}) };
 }
 
 export function createReadOnlyApi(token: string | null, fetchFn: FetchLike = (i, init) => fetch(i, init)): ReadOnlyApi {

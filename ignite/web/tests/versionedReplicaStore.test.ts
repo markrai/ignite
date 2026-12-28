@@ -316,9 +316,11 @@ function sessionServer(b: ProtocolBridge, replicaId: string) {
   const rows: VersionedOutboxRow[] = [];
   const expected: VersionedOutboxRow[] = [];
   const posts: string[] = [];
+  const requests: string[] = [];
   let gate = true;
   let fault: "lost" | "refuse" | null = null;
   const fetchFn: FetchLike = async (path, init) => {
+    requests.push(path);
     const root = `/v1/libraries/${LIB}`;
     const current = verified(b, replicaId, rows);
     if (path === `${root}?protocol=2`) {
@@ -356,7 +358,7 @@ function sessionServer(b: ProtocolBridge, replicaId: string) {
     throw new Error("unexpected request");
   };
   return {
-    fetchFn, expected, posts,
+    fetchFn, expected, posts, requests,
     gate: (enabled: boolean) => { gate = enabled; },
     fail: (kind: "lost" | "refuse") => { fault = kind; },
   };
@@ -631,5 +633,164 @@ describe("independent V2 replicas converge across a deleted destination", () => 
       firstStore.close();
       otherStore.close();
     }
+  });
+});
+
+describe("durable replay generation cache", () => {
+  it("reopens the published generation and requests only a verified suffix", async () => {
+    const { idb, b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const make = (storage: ReplicaStore) => new VersionedSyncSession({
+      store: storage, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    const first = make(store);
+    await first.synchronize();
+    const row = await first.commit(nested);
+    server.expected.push(row);
+    const uploaded = await first.synchronize();
+    const cached = await store.readReplayGeneration(LIB);
+    expect(cached?.confirmed_through).toBe("1");
+    expect(cached?.replica?.operations[0]?.envelope).toBe(row.envelope);
+    expect(cached?.generation.chunks.length).toBeGreaterThan(0);
+    await first.close();
+    store.close();
+    const reopened = await ReplicaStore.openVersioned(idb);
+    const second = make(reopened);
+    expect(await reopened.readReplayGeneration(LIB)).toEqual(cached);
+    server.requests.length = 0;
+    const unchanged = await second.synchronize();
+    expect(server.requests).toEqual([`/v1/libraries/${LIB}?protocol=2`]);
+    expect(unchanged.projection.snapshot).toBe(uploaded.projection.snapshot);
+    const edit = await second.commit({
+      operation_id: b.mintId("operation"),
+      operation: legacyOperation({ type: "rename_folder", folder_id: child, title: "Renamed" }),
+    });
+    server.expected.push(edit);
+    server.requests.length = 0;
+    const next = await second.synchronize();
+    expect(server.requests.filter((p) => p.includes("/genesis"))).toEqual([]);
+    expect(server.requests.filter((p) => p.includes("&after="))).toEqual([
+      `/v1/libraries/${LIB}/operations?protocol=2&after=1&limit=1`,
+    ]);
+    expect(next.pending).toBe(0);
+    const updated = await reopened.readReplayGeneration(LIB);
+    expect(updated?.confirmed_through).toBe("2");
+    expect(updated?.replica?.operations.map((r) => r.envelope)).toEqual([row.envelope, edit.envelope]);
+    expect(updated?.generation.manifest_sha256).not.toBe(cached?.generation.manifest_sha256);
+    await second.close();
+    reopened.close();
+  });
+
+  it("refuses a corrupted generation without discarding pending operations", async () => {
+    const { idb, b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const make = (storage: ReplicaStore) => new VersionedSyncSession({
+      store: storage, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    const first = make(store);
+    await first.synchronize();
+    const row = await first.commit(nested);
+    const cache = (await store.readReplayGeneration(LIB))!;
+    await first.close();
+    store.close();
+    const open = idb.open(DB_NAME);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction("replay_chunks", "readwrite");
+    const chunk = cache.generation.chunks[0]!;
+    tx.objectStore("replay_chunks").put({ library_id: LIB, sha256: chunk.sha256, bytes: chunk.bytes + " " });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    const reopened = await ReplicaStore.openVersioned(idb);
+    const session = make(reopened);
+    await expect(session.synchronize()).rejects.toThrow();
+    expect((await reopened.versionedRows(LIB)).outbox).toEqual([row]);
+    expect(server.posts).toEqual([]);
+    await session.close();
+    reopened.close();
+  });
+});
+
+describe("replay generation upgrade and atomic publication", () => {
+  it("upgrades schema 2 with existing V2 identity and exact pending bytes intact", async () => {
+    const { b, store, nested } = await setup();
+    const row = await store.commitVersionedOp(LIB, nested, context(), b);
+    const original = await store.versionedRows(LIB);
+    store.close();
+    const idb = freshIdb();
+    const open = idb.open(DB_NAME, 2);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      db.createObjectStore("replica", { keyPath: "library_id" });
+      db.createObjectStore("outbox", { keyPath: ["library_id", "client_seq"] });
+      db.createObjectStore("accepted", { keyPath: ["library_id", "client_seq"] });
+    };
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction(["replica", "outbox"], "readwrite");
+    tx.objectStore("replica").add(original.replica!);
+    tx.objectStore("outbox").add(row);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    const upgraded = await ReplicaStore.openVersioned(idb);
+    expect(await upgraded.versionedRows(LIB)).toEqual(original);
+    expect(await upgraded.readReplayGeneration(LIB)).toBeUndefined();
+    const old = idb.open(DB_NAME, 2);
+    await expect(new Promise((resolve, reject) => {
+      old.onsuccess = () => { old.result.close(); resolve(old.result); };
+      old.onerror = () => reject(old.error);
+    })).rejects.toMatchObject({ name: "VersionError" });
+    upgraded.close();
+  });
+
+  it("aborts checkpoint and chunk replacement together if a generation is malformed", async () => {
+    const { b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const session = new VersionedSyncSession({
+      store, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    await session.synchronize();
+    const row = await session.commit(nested);
+    const original = await store.versionedRows(LIB);
+    const base = (await store.readReplayGeneration(LIB))!;
+    const initial = verified(b, rec.replica_id);
+    const target = verified(b, rec.replica_id, [row]);
+    const result = b.verifyReplayGeneration({
+      replay: {
+        library_id: LIB,
+        genesis_sha256: target.head.genesis_sha256,
+        through_server_seq: "1",
+        snapshot_version: 2,
+        snapshot_sha256: target.head.snapshot_sha256,
+        genesis_response: "",
+        tail_responses: [`{"library_id":"${LIB}","head_server_seq":1,"operations":[{"server_seq":1,"envelope":${row.envelope}}],"next_after":1}`],
+        replica_id: rec.replica_id,
+      },
+      previous: base,
+    });
+    expect(result.checkpoint).toEqual(target.checkpoint);
+    expect(initial.checkpoint.confirmed_through).toBe("0");
+    const broken = {
+      ...result.generation,
+      chunks: [...result.generation.chunks, result.generation.chunks[0]!],
+    };
+    await expect(store.publishVerifiedCheckpoint(LIB, target.head, result.checkpoint, true, broken))
+      .rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    expect(await store.versionedRows(LIB)).toEqual(original);
+    expect(await store.readReplayGeneration(LIB)).toEqual(base);
+    expect((await store.versionedRows(LIB)).outbox).toEqual([row]);
+    await session.close();
+    store.close();
   });
 });
