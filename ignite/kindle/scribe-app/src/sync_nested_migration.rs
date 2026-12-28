@@ -128,7 +128,8 @@ pub(crate) fn initial_local_hash(
     let (state, through) = read_confirmed_state(dir, epoch.library_id)?;
     if through != intent.head.through_server_seq
         || state.snapshot.library_id != epoch.library_id
-        || snapshot_sha256(&state.snapshot).map_err(|e| e.to_string())? != intent.head.snapshot_sha256
+        || snapshot_sha256(&state.snapshot).map_err(|e| e.to_string())?
+            != intent.head.snapshot_sha256
     {
         return Err("migrated baseline no longer matches the confirmed state".into());
     }
@@ -242,8 +243,7 @@ fn verify_baseline(root: &Path, dir: &Path, intent: &Intent) -> Result<SyncState
     confirmed.validate().map_err(|e| e.to_string())?;
     if through != epoch.server_cursor
         || confirmed.snapshot.library_id != epoch.library_id
-        || snapshot_sha256(&confirmed.snapshot).map_err(|e| e.to_string())?
-            != head.snapshot_sha256
+        || snapshot_sha256(&confirmed.snapshot).map_err(|e| e.to_string())? != head.snapshot_sha256
     {
         return Err("migration confirmed state does not match verified head".into());
     }
@@ -593,7 +593,10 @@ mod tests {
             assert!(!migration_present(&f.root).unwrap());
             let migrated = f.migrate().unwrap();
             assert_eq!(migrated.server_id, Some(server));
-            assert_eq!(migrated.server_base_url.as_deref(), Some("http://127.0.0.1:2"));
+            assert_eq!(
+                migrated.server_base_url.as_deref(),
+                Some("http://127.0.0.1:2")
+            );
             assert_eq!(migrated.replica_id, f.epoch.replica_id);
             assert_eq!(migrated.library_id, f.epoch.library_id);
             assert_eq!(migrated.genesis_sha256, f.epoch.genesis_sha256);

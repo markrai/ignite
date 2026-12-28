@@ -820,8 +820,7 @@ fn open_migrated(root: &Path, dir: &Path) -> Result<VersionedJournal, String> {
             .map_err(|e| e.to_string())?;
     if identity.library_id != epoch.library_id
         || replica.replica_id != epoch.replica_id
-        || super::nested_migration::genesis_digest(&dir.join(GENESIS_FILE))?
-            != epoch.genesis_sha256
+        || super::nested_migration::genesis_digest(&dir.join(GENESIS_FILE))? != epoch.genesis_sha256
     {
         return Err("versioned sync library identity mismatch".into());
     }
@@ -950,28 +949,25 @@ fn verify_legacy_binding(
     let mut hashes = Vec::new();
     let mut sequences = std::collections::BTreeMap::new();
     let mut operations = BTreeSet::new();
-    let scan = super::confirmed::scan_log(
-        &dir.join(super::CONFIRMED_LOG_FILE),
-        |seq, bytes| {
-            if seq != hashes.len() as u64 + 1 || seq > epoch.server_cursor {
-                return Err("legacy server binding requires complete retained history".into());
-            }
-            let env = SyncEnvelopeV1::parse(bytes).map_err(|e| e.to_string())?;
-            if env.library_id != epoch.library_id
-                || env.to_canonical_bytes().map_err(|e| e.to_string())? != bytes
-                || !operations.insert(env.operation_id)
-            {
-                return Err("legacy server binding has invalid retained operation".into());
-            }
-            let last = sequences.entry(env.replica_id).or_insert(0_u64);
-            if last.checked_add(1) != Some(env.client_seq) {
-                return Err("legacy server binding has a retained replica sequence gap".into());
-            }
-            *last = env.client_seq;
-            hashes.push(sha256_hex(bytes));
-            Ok(())
-        },
-    )?;
+    let scan = super::confirmed::scan_log(&dir.join(super::CONFIRMED_LOG_FILE), |seq, bytes| {
+        if seq != hashes.len() as u64 + 1 || seq > epoch.server_cursor {
+            return Err("legacy server binding requires complete retained history".into());
+        }
+        let env = SyncEnvelopeV1::parse(bytes).map_err(|e| e.to_string())?;
+        if env.library_id != epoch.library_id
+            || env.to_canonical_bytes().map_err(|e| e.to_string())? != bytes
+            || !operations.insert(env.operation_id)
+        {
+            return Err("legacy server binding has invalid retained operation".into());
+        }
+        let last = sequences.entry(env.replica_id).or_insert(0_u64);
+        if last.checked_add(1) != Some(env.client_seq) {
+            return Err("legacy server binding has a retained replica sequence gap".into());
+        }
+        *last = env.client_seq;
+        hashes.push(sha256_hex(bytes));
+        Ok(())
+    })?;
     if scan.torn_tail
         || hashes.len() as u64 != epoch.server_cursor
         || sequences.get(&epoch.replica_id).copied().unwrap_or(0) != epoch.acked_client_seq
@@ -997,8 +993,7 @@ fn verify_legacy_binding(
         }
         for entry in page.operations {
             if entry.server_seq != after + 1
-                || hashes.get(after as usize)
-                    != Some(&sha256_hex(entry.envelope.get().as_bytes()))
+                || hashes.get(after as usize) != Some(&sha256_hex(entry.envelope.get().as_bytes()))
             {
                 return Err("legacy server binding ledger differs from retained history".into());
             }
@@ -4754,7 +4749,9 @@ mod tests {
         };
         assert!(validate_head(&epoch, &head).is_err());
         assert_eq!(
-            migration_flat_head(&epoch, &cfg, head).unwrap().through_server_seq,
+            migration_flat_head(&epoch, &cfg, head)
+                .unwrap()
+                .through_server_seq,
             epoch.server_cursor
         );
     }
