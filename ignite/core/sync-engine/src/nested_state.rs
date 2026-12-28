@@ -102,6 +102,21 @@ impl LibraryStateV2 {
         Ok(snapshot)
     }
 
+    pub fn into_snapshot(self) -> Result<SyncSnapshotV2, SemanticError> {
+        let Self { base, hierarchy } = self;
+        let mut snapshot = SyncSnapshotV2::from_v1(base.snapshot)
+            .map_err(|e| SemanticError::new(C::InvalidState, e))?;
+        for folder in &mut snapshot.folders {
+            folder.parent_folder_id = hierarchy
+                .parent(folder.folder_id)
+                .map_err(hierarchy_error)?;
+        }
+        snapshot
+            .validate()
+            .map_err(|e| SemanticError::new(C::InvalidState, e))?;
+        Ok(snapshot)
+    }
+
     pub(crate) fn snapshot_view(&self) -> Result<SnapshotView<'_>, SemanticError> {
         self.base.validate()?;
         self.hierarchy.validate().map_err(hierarchy_error)?;

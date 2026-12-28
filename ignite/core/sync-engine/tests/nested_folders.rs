@@ -256,6 +256,7 @@ fn borrowed_snapshot_encoding_matches_owned_canonical_state() {
         assert_eq!(actual, expected.0);
         assert_eq!(outcome, expected.1);
         let snapshot = actual.snapshot().unwrap();
+        assert_eq!(actual.clone().into_snapshot().unwrap(), snapshot);
         assert_eq!(
             actual.snapshot_bytes().unwrap(),
             snapshot.to_canonical_bytes().unwrap()
