@@ -563,7 +563,10 @@ fn publish_with_hook(
         })
         .map_err(|e| e.to_string())?;
     let generation_sha256 = sha256_hex(&manifest);
-    if old_generation.as_ref().is_some_and(|old| *old != generation_sha256) {
+    if old_generation
+        .as_ref()
+        .is_some_and(|old| *old != generation_sha256)
+    {
         return Err("verified replay generation changed at the same cursor".into());
     }
     record.generation_sha256 = Some(generation_sha256.clone());
@@ -1369,11 +1372,7 @@ pub enum OfflineAuthorResult {
     JournaledNeedsRecovery(String),
 }
 
-fn capabilities_bound(
-    cached: &CachedAuthoring,
-    record: &DurableCheckpoint,
-    bytes: &[u8],
-) -> bool {
+fn capabilities_bound(cached: &CachedAuthoring, record: &DurableCheckpoint, bytes: &[u8]) -> bool {
     cached.v == 1
         && cached.checkpoint_sha256 == sha256_hex(bytes)
         && (record.v != 2 || cached.generation_sha256 == record.generation_sha256)
@@ -4047,7 +4046,10 @@ mod tests {
         assert_eq!(upgraded.v, 2);
         assert!(upgraded.snapshot.is_none() && upgraded.history.is_none());
         assert!(upgraded.generation_sha256.is_some());
-        assert_eq!(projected_target(&f.dir, &journal, &upgraded).unwrap(), target);
+        assert_eq!(
+            projected_target(&f.dir, &journal, &upgraded).unwrap(),
+            target
+        );
         assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
         drop(journal);
         apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
@@ -4076,13 +4078,10 @@ mod tests {
                     Ok(())
                 }
             };
-            assert!(publish_with_hook(
-                &f.dir,
-                &mut journal,
-                f.replay(1, false).unwrap(),
-                &fail,
-            )
-            .is_err());
+            assert!(
+                publish_with_hook(&f.dir, &mut journal, f.replay(1, false).unwrap(), &fail,)
+                    .is_err()
+            );
             assert!(f.dir.join(GENERATION_DIR).join(old_hash.as_str()).exists());
             drop(journal);
             let mut journal = VersionedJournal::open(&f.dir).unwrap();
@@ -4093,25 +4092,27 @@ mod tests {
                 "after_checkpoint_publish" | "after_checkpoint_capabilities"
             );
             assert_eq!(record.through, u64::from(published));
-            let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch)
-                .unwrap()
-                .unwrap();
-            assert_eq!(checkpoint.verified().head().through_server_seq, record.through);
+            let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch).unwrap().unwrap();
+            assert_eq!(
+                checkpoint.verified().head().through_server_seq,
+                record.through
+            );
             assert_eq!(receipts, record.receipts);
             assert!(confirmed_from_checkpoint(&f.dir, &journal, &record).is_ok());
             let can_author = cached_authoring(&f.dir, &record, &raw, &f.env.operation).is_ok();
             assert_eq!(
                 can_author,
-                matches!(point, "after_checkpoint_chunks" | "after_checkpoint_capabilities")
+                matches!(
+                    point,
+                    "after_checkpoint_chunks" | "after_checkpoint_capabilities"
+                )
             );
             publish(&f.dir, &mut journal, f.replay(1, false).unwrap()).unwrap();
             assert_eq!(journal.acked_client_seq(), 1);
             assert!(journal.pending().is_empty());
             assert_eq!(journal.accepted()[0].op.bytes, bytes);
             assert!(!f.dir.join(GENERATION_DIR).join(old_hash.as_str()).exists());
-            let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch)
-                .unwrap()
-                .unwrap();
+            let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch).unwrap().unwrap();
             assert_eq!(checkpoint.verified().head().through_server_seq, 1);
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].envelope.as_bytes(), bytes);
