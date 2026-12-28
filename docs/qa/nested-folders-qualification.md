@@ -293,3 +293,33 @@ unqualified. Existing production-paired unbound epochs with compacted
 history need a separately reviewed continuity or re-adoption path.
 Representative migration and subsequent synchronization, large genesis
 upload/download and B1–B6 performance qualification remain outstanding.
+
+### NF.5S.1D negotiated genesis transfer
+
+The server exposes an additive authenticated capability endpoint and a
+manifest publication route. Clients reuse the existing content-addressed
+blob PUT path for ordered 1 MiB genesis chunks. The manifest binds library
+identity, exact total length and the original canonical genesis SHA-256.
+The server verifies each indexed chunk and the complete reconstructed
+genesis before invoking the existing atomic V1 bootstrap transaction.
+An identical retry is idempotent. The 4 MiB JSON request limit is unchanged;
+a transfer has an explicit 256 MiB total-size admission limit. Genesis
+metadata and digest-bound indexed download routes expose the original
+stored bytes in bounded responses and preserve the V1 nested-library fence.
+
+The native first-upload path selects this negotiated mechanism only when
+the local canonical genesis exceeds the legacy request limit. It reads
+background references without constructing the entire snapshot again and
+streams one transfer chunk at a time, verifying the exact epoch digest
+and publication ACK. Older servers refuse explicitly. Interrupted uploads
+can resend identical content-addressed chunks without publishing partial
+libraries. No new server-side upload-session database or wire-format
+change to snapshots/envelopes is needed.
+
+This is partial NF.5S.1D: the server still assembles and parses the
+whole genesis within the explicit cap, and stored upload chunks are not
+garbage-collected by this change. Bounded download responses are available
+but native restore and Web onboarding have not been wired to use them.
+Client live-state memory, lifetime operation ceilings, resumed download
+and representative-scale qualification remain outstanding. No production
+activation or device action is authorized.

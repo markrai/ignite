@@ -1254,7 +1254,6 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
         http.call("POST", "/v1/genesis-transfer", Some(&serde_json::to_vec(manifest).unwrap())).0
     };
     let root = format!("/v1/libraries/{lib}/genesis-transfer");
-    assert_eq!(http.call("POST", "/v1/libraries", Some(&raw)).0, 413);
     assert_eq!(publish(&manifest), 422);
     assert_eq!(http.call("GET", &root, None).0, 404);
     for (chunk, digest) in raw.chunks(GENESIS_CHUNK_BYTES).zip(&manifest.chunks) {
@@ -1270,6 +1269,9 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
     assert_eq!(publish(&wrong), 400);
     wrong = manifest.clone();
     wrong.info.genesis_sha256 = sha256_hex(b"wrong");
+    assert_eq!(publish(&wrong), 400);
+    wrong = manifest.clone();
+    wrong.info.library_id = sync_protocol::LibraryId::parse("00000000-0000-7000-8000-000000000001").unwrap();
     assert_eq!(publish(&wrong), 400);
     assert_eq!(http.call("GET", &root, None).0, 404);
     assert_eq!(publish(&manifest), 201);

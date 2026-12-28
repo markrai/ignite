@@ -1615,6 +1615,35 @@ struct PreparedGenesis {
     lib: String,
 }
 
+fn canonical_genesis_matches(snapshot: &SyncSnapshotV1, raw: &[u8]) -> R<bool> {
+    struct Compare<'a> {
+        remaining: &'a [u8],
+        equal: bool,
+    }
+
+    impl Write for Compare<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.equal {
+                if let Some(rest) = self.remaining.strip_prefix(bytes) {
+                    self.remaining = rest;
+                } else {
+                    self.equal = false;
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut compare = Compare { remaining: raw, equal: true };
+    serde_json::to_writer(&mut compare, snapshot)
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(compare.equal && compare.remaining.is_empty())
+}
+
 fn prepare_genesis(raw: &[u8]) -> R<PreparedGenesis> {
     let snap: SyncSnapshotV1 =
         from_json(raw).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
@@ -1626,14 +1655,12 @@ fn prepare_genesis(raw: &[u8]) -> R<PreparedGenesis> {
     }
     snap.validate()
         .map_err(|e| StoreError::bad("invalid_snapshot", e))?;
-    let canonical = to_canonical_json(&snap).map_err(|e| StoreError::Internal(e.to_string()))?;
-    if canonical != raw {
+    if !canonical_genesis_matches(&snap, raw)? {
         return Err(StoreError::bad(
             "non_canonical",
             "genesis must be the canonical SyncSnapshotV1 bytes",
         ));
     }
-    drop(canonical);
     let state =
         LibraryState::genesis(snap).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
     let history = state

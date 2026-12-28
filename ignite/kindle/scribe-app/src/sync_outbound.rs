@@ -4291,6 +4291,17 @@ fn send(
     path: &str,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), PushError> {
+    send_limited(agent, cfg, method, path, body, None)
+}
+
+fn send_limited(
+    agent: &ureq::Agent,
+    cfg: &SyncConfigV1,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    limit: Option<usize>,
+) -> Result<(u16, Vec<u8>), PushError> {
     let url = format!("{}{path}", cfg.server_base_url.trim_end_matches('/'));
     let req = agent
         .request(method, &url)
@@ -4312,8 +4323,17 @@ fn send(
     };
     let status = resp.status();
     let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut resp.into_reader(), &mut out)
-        .map_err(|e| PushError::Retry(format!("read response: {e}")))?;
+    let mut reader = resp.into_reader();
+    if let Some(limit) = limit {
+        reader.take(limit as u64 + 1).read_to_end(&mut out)
+            .map_err(|e| PushError::Retry(format!("read response: {e}")))?;
+        if out.len() > limit {
+            return Err(PushError::Fatal("server response exceeds transfer limit".into()));
+        }
+    } else {
+        reader.read_to_end(&mut out)
+            .map_err(|e| PushError::Retry(format!("read response: {e}")))?;
+    }
     Ok((status, out))
 }
 
@@ -4461,7 +4481,7 @@ fn publish_large_genesis(
         byte_len,
     };
     let count = info.chunk_count().map_err(PushError::Fatal)?;
-    let (status, response) = send(agent, cfg, "GET", "/v1/genesis-transfer", b"")?;
+    let (status, response) = send_limited(agent, cfg, "GET", "/v1/genesis-transfer", b"", Some(64 * 1024))?;
     if status == 404 || status == 405 {
         return Err(PushError::Fatal(
             "Initial library snapshot exceeds 4 MiB; upgrade the server to support large-library bootstrap. Local notebooks are unchanged.".into(),
@@ -4496,7 +4516,7 @@ fn publish_large_genesis(
         file.read_exact(bytes).map_err(|e| PushError::Fatal(e.to_string()))?;
         hash.update(&*bytes);
         let digest = sha256_hex(bytes);
-        let (status, response) = send(agent, cfg, "PUT", &format!("/v1/blobs/{digest}"), bytes)?;
+        let (status, response) = send_limited(agent, cfg, "PUT", &format!("/v1/blobs/{digest}"), bytes, Some(64 * 1024))?;
         if status != 200 && status != 201 {
             return Err(classify(status, &response, "genesis chunk"));
         }
@@ -4510,7 +4530,7 @@ fn publish_large_genesis(
     }
     let manifest = GenesisTransferManifest { info, chunks };
     let raw = serde_json::to_vec(&manifest).map_err(|e| PushError::Fatal(e.to_string()))?;
-    let (status, body) = send(agent, cfg, "POST", "/v1/genesis-transfer", &raw)?;
+    let (status, body) = send_limited(agent, cfg, "POST", "/v1/genesis-transfer", &raw, Some(64 * 1024))?;
     if status != 200 && status != 201 {
         return Err(classify(status, &body, "genesis transfer publication"));
     }
