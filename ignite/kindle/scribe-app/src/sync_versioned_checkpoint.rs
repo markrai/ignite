@@ -157,16 +157,23 @@ pub struct VersionedCatchUp {
     pub projection: PendingProjection,
 }
 
-fn validate_head(epoch: &SyncStateV1, head: &Head) -> Result<(), String> {
+fn validate_head_identity(epoch: &SyncStateV1, head: &Head) -> Result<(), String> {
     if head.protocol_version != 2
         || head.library_id != epoch.library_id
         || head.genesis_sha256 != epoch.genesis_sha256
         || head.head_server_seq < epoch.server_cursor
-        || head.head_server_seq > MAX_REPLAY_OPERATIONS
         || !matches!(head.snapshot_version, 1 | 2)
         || head.nested_folders_active != (head.snapshot_version == 2)
     {
-        return Err("negotiated head does not match versioned epoch or replay limits".into());
+        return Err("negotiated head does not match versioned epoch".into());
+    }
+    Ok(())
+}
+
+fn validate_head(epoch: &SyncStateV1, head: &Head) -> Result<(), String> {
+    validate_head_identity(epoch, head)?;
+    if head.head_server_seq > MAX_REPLAY_OPERATIONS {
+        return Err("versioned replay operation limit exceeded".into());
     }
     Ok(())
 }
@@ -420,6 +427,7 @@ fn save_bootstrap(
     prune_generation_chunks(&stage, &retained)
 }
 
+#[cfg(test)]
 fn fetch(
     epoch: &SyncStateV1,
     get: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
@@ -812,7 +820,7 @@ fn open_migrated(root: &Path, dir: &Path) -> Result<VersionedJournal, String> {
             .map_err(|e| e.to_string())?;
     if identity.library_id != epoch.library_id
         || replica.replica_id != epoch.replica_id
-        || sha256_hex(&fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?)
+        || super::nested_migration::genesis_digest(&dir.join(GENESIS_FILE))?
             != epoch.genesis_sha256
     {
         return Err("versioned sync library identity mismatch".into());
@@ -820,20 +828,77 @@ fn open_migrated(root: &Path, dir: &Path) -> Result<VersionedJournal, String> {
     Ok(journal)
 }
 
+fn check_config(cfg: &SyncConfigV1) -> Result<(), String> {
+    if cfg.v != 1 || cfg.server_base_url.trim_end_matches('/').is_empty() || cfg.token.is_empty() {
+        return Err("invalid versioned sync endpoint configuration".into());
+    }
+    Ok(())
+}
+
 fn check_link(epoch: &SyncStateV1, cfg: &SyncConfigV1) -> Result<(), String> {
-    if cfg.v != 1
-        || cfg.server_base_url.trim_end_matches('/')
-            != epoch
-                .server_base_url
-                .as_deref()
-                .unwrap_or("")
-                .trim_end_matches('/')
-        || cfg.server_id != epoch.server_id
-        || cfg.token.is_empty()
-    {
+    check_config(cfg)?;
+    let matches = match (epoch.server_id, cfg.server_id) {
+        (Some(old), Some(new)) => old == new,
+        (None, None) => epoch.server_base_url.as_deref().is_some_and(|url| {
+            url.trim_end_matches('/') == cfg.server_base_url.trim_end_matches('/')
+        }),
+        _ => false,
+    };
+    if !matches {
         return Err("versioned sync endpoint identity mismatch".into());
     }
     Ok(())
+}
+
+fn verify_server_identity(
+    expected: control_protocol::ServerId,
+    mut status: impl FnMut(bool) -> Result<(control_protocol::ServerId, bool), String>,
+) -> Result<(), String> {
+    let (public_id, _) = status(false)?;
+    if public_id != expected {
+        return Err("versioned sync server identity mismatch before authentication".into());
+    }
+    let (authenticated_id, session) = status(true)?;
+    if authenticated_id != expected || !session {
+        return Err("versioned sync server identity or authenticated session mismatch".into());
+    }
+    Ok(())
+}
+
+fn verify_server_link(agent: &ureq::Agent, cfg: &SyncConfigV1) -> Result<(), String> {
+    let Some(expected) = cfg.server_id else {
+        return Ok(());
+    };
+    verify_server_identity(expected, |authenticated| {
+        let url = format!(
+            "{}{}/status",
+            cfg.server_base_url.trim_end_matches('/'),
+            control_protocol::CONTROL_BASE
+        );
+        let mut request = agent.get(&url).set(control_protocol::CSRF_HEADER, "1");
+        if authenticated {
+            request = request.set("Authorization", &format!("Bearer {}", cfg.token));
+        }
+        let response = request.call().map_err(|e| redact(&e.to_string(), cfg))?;
+        if response.status() != 200 {
+            return Err("versioned sync server status refused".into());
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 64 * 1024 {
+            return Err("versioned sync server status exceeds limit".into());
+        }
+        let status: control_protocol::StatusResponse =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if status.v != 1 {
+            return Err("unsupported versioned sync server status".into());
+        }
+        Ok((status.server_id, status.session.is_some()))
+    })
 }
 
 fn bounded_agent() -> ureq::Agent {
@@ -874,6 +939,78 @@ fn bounded_get(
     Ok(bytes)
 }
 
+fn verify_legacy_binding(
+    dir: &Path,
+    epoch: &SyncStateV1,
+    mut get: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    if epoch.server_cursor > MAX_REPLAY_OPERATIONS {
+        return Err("legacy server binding exceeds exact continuity verification limit".into());
+    }
+    let mut hashes = Vec::new();
+    let mut sequences = std::collections::BTreeMap::new();
+    let mut operations = BTreeSet::new();
+    let scan = super::confirmed::scan_log(
+        &dir.join(super::CONFIRMED_LOG_FILE),
+        |seq, bytes| {
+            if seq != hashes.len() as u64 + 1 || seq > epoch.server_cursor {
+                return Err("legacy server binding requires complete retained history".into());
+            }
+            let env = SyncEnvelopeV1::parse(bytes).map_err(|e| e.to_string())?;
+            if env.library_id != epoch.library_id
+                || env.to_canonical_bytes().map_err(|e| e.to_string())? != bytes
+                || !operations.insert(env.operation_id)
+            {
+                return Err("legacy server binding has invalid retained operation".into());
+            }
+            let last = sequences.entry(env.replica_id).or_insert(0_u64);
+            if last.checked_add(1) != Some(env.client_seq) {
+                return Err("legacy server binding has a retained replica sequence gap".into());
+            }
+            *last = env.client_seq;
+            hashes.push(sha256_hex(bytes));
+            Ok(())
+        },
+    )?;
+    if scan.torn_tail
+        || hashes.len() as u64 != epoch.server_cursor
+        || sequences.get(&epoch.replica_id).copied().unwrap_or(0) != epoch.acked_client_seq
+    {
+        return Err("legacy server binding cannot prove complete retained history".into());
+    }
+    let root = format!("/v1/libraries/{}", epoch.library_id);
+    let mut after = 0;
+    while after < epoch.server_cursor {
+        let limit = PAGE_SIZE.min(epoch.server_cursor - after);
+        let path = format!("{root}/operations?protocol=2&after={after}&limit={limit}");
+        let raw = get(&path, MAX_REPLAY_BYTES)?;
+        if raw.len() > MAX_REPLAY_BYTES {
+            return Err("legacy server binding response exceeds limit".into());
+        }
+        let page: Tail<'_> = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if page.library_id != epoch.library_id
+            || page.head_server_seq < epoch.server_cursor
+            || page.operations.is_empty()
+            || page.operations.len() as u64 > limit
+        {
+            return Err("legacy server binding invalid ledger page".into());
+        }
+        for entry in page.operations {
+            if entry.server_seq != after + 1
+                || hashes.get(after as usize)
+                    != Some(&sha256_hex(entry.envelope.get().as_bytes()))
+            {
+                return Err("legacy server binding ledger differs from retained history".into());
+            }
+            after += 1;
+        }
+        if page.next_after != after {
+            return Err("legacy server binding cursor mismatch".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn migrate_verified(
     root: &Path,
     dir: &Path,
@@ -882,37 +1019,47 @@ pub fn migrate_verified(
     if !root.is_dir() || !dir.is_dir() || is_within(dir, root) || is_within(root, dir) {
         return Err("migration requires separate existing library and sync directories".into());
     }
-    let epoch: SyncStateV1 = read_json(&dir.join(super::STATE_FILE))?;
-    check_link(&epoch, cfg)?;
+    let agent = bounded_agent();
     if super::nested_migration::migration_present(root)? {
+        let epoch = super::nested_migration::migration_target_epoch(root)?;
+        check_link(&epoch, cfg)?;
+        verify_server_link(&agent, cfg)?;
         return super::nested_migration::resume_drained_migration(root, dir);
     }
-    if epoch.v != super::SYNC_STATE_VERSION {
-        return Err("migration requires a drained V1 epoch".into());
-    }
-    let agent = bounded_agent();
-    let verified = fetch(&epoch, |path, limit| bounded_get(&agent, cfg, path, limit))?;
-    let head = verified.checkpoint.verified().head();
-    if head.snapshot_version != 1
-        || head.through_server_seq != epoch.server_cursor
-        || !verified.accept_nested_folders
-    {
-        return Err("migration requires an enabled, fully caught-up flat server head".into());
-    }
-    let head = super::nested_migration::VerifiedFlatHead {
-        library_id: epoch.library_id,
-        server_base_url: epoch
-            .server_base_url
-            .clone()
-            .ok_or("missing bound endpoint")?,
-        server_id: epoch.server_id,
-        genesis_sha256: head.genesis_sha256.clone(),
-        snapshot_sha256: head.snapshot_sha256.clone(),
-        through_server_seq: head.through_server_seq,
-        accept_nested_folders: true,
-    };
-    drop(verified);
-    super::nested_migration::migrate_drained_epoch(root, dir, &head)
+    super::nested_migration::migrate_authenticated(root, dir, |epoch| {
+        let binding = epoch.server_id.is_none() && cfg.server_id.is_some();
+        if binding {
+            check_config(cfg)?;
+        } else {
+            check_link(epoch, cfg)?;
+        }
+        verify_server_link(&agent, cfg)?;
+        let path = format!("/v1/libraries/{}?protocol=2", epoch.library_id);
+        let raw = bounded_get(&agent, cfg, &path, 64 * 1024)?;
+        let head: Head = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        validate_head_identity(epoch, &head)?;
+        if head.snapshot_version != 1
+            || head.head_server_seq != epoch.server_cursor
+            || !head.accept_nested_folders
+        {
+            return Err("migration requires an enabled, fully caught-up flat server head".into());
+        }
+        if binding {
+            verify_legacy_binding(dir, epoch, |path, limit| {
+                bounded_get(&agent, cfg, path, limit)
+            })?;
+        }
+        verify_server_link(&agent, cfg)?;
+        Ok(super::nested_migration::VerifiedFlatHead {
+            library_id: epoch.library_id,
+            server_base_url: cfg.server_base_url.clone(),
+            server_id: cfg.server_id,
+            genesis_sha256: head.genesis_sha256,
+            snapshot_sha256: head.snapshot_sha256,
+            through_server_seq: head.head_server_seq,
+            accept_nested_folders: true,
+        })
+    })
 }
 
 pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<VersionedCatchUp, String> {
@@ -922,6 +1069,7 @@ pub fn catch_up(root: &Path, dir: &Path, cfg: &SyncConfigV1) -> Result<Versioned
     }
     check_link(journal.epoch(), cfg)?;
     let agent = bounded_agent();
+    verify_server_link(&agent, cfg)?;
     let verified = fetch_with_cache(journal.epoch(), Some(dir), |path, remaining| {
         bounded_get(&agent, cfg, path, remaining)
     })?;
@@ -1069,6 +1217,7 @@ fn preflight_backgrounds(
     cfg: Option<&SyncConfigV1>,
 ) -> Result<(), String> {
     let agent = cfg.map(|_| bounded_agent());
+    let mut endpoint_verified = false;
     for page in target.notebooks.iter().flat_map(|nb| &nb.pages) {
         profile_for(&page.render)?;
         if let BackgroundRef::Blob {
@@ -1093,6 +1242,10 @@ fn preflight_backgrounds(
                 let (Some(agent), Some(cfg)) = (&agent, cfg) else {
                     return Err(format!("verified background {sha256} unavailable"));
                 };
+                if !endpoint_verified {
+                    verify_server_link(agent, cfg)?;
+                    endpoint_verified = true;
+                }
                 let bytes = bounded_get(agent, cfg, &format!("/v1/blobs/{sha256}"), size)?;
                 if bytes.len() != size || sha256_hex(&bytes) != *sha256 {
                     return Err("versioned background verification failed".into());
@@ -1417,6 +1570,7 @@ pub fn probe_home_sync(dir: &Path, cfg: &SyncConfigV1) -> Result<bool, String> {
     let epoch: SyncStateV1 = read_json(&dir.join(super::STATE_FILE))?;
     check_link(&epoch, cfg)?;
     let agent = bounded_agent();
+    verify_server_link(&agent, cfg)?;
     let path = format!("/v1/libraries/{}?protocol=2", epoch.library_id);
     let raw = bounded_get(&agent, cfg, &path, 64 * 1024)?;
     let head: Head = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
@@ -1445,6 +1599,7 @@ pub fn synchronize_cancellable(
     let mut journal = open_migrated(root, dir)?;
     check_link(journal.epoch(), cfg)?;
     let agent = bounded_agent();
+    verify_server_link(&agent, cfg)?;
     synchronize_locked(
         root,
         dir,
@@ -1532,6 +1687,7 @@ pub fn author_folder(
     check_link(journal.epoch(), cfg)?;
     resume_apply(root, dir, device, Some(cfg), &journal)?;
     let agent = bounded_agent();
+    verify_server_link(&agent, cfg)?;
     let verified = fetch_with_cache(journal.epoch(), Some(dir), |path, limit| {
         bounded_get(&agent, cfg, path, limit)
     })?;
