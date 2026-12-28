@@ -6,8 +6,8 @@ use control_protocol::ServerId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sync_protocol::{
-    snapshot_sha256, snapshot_v2_sha256, LibraryId, ReplicaStateV1, Sha256Hex,
-    SyncSnapshotV2, REPLICA_STATE_FILE,
+    snapshot_sha256, snapshot_v2_sha256, LibraryId, ReplicaStateV1, Sha256Hex, SyncSnapshotV2,
+    REPLICA_STATE_FILE,
 };
 
 use super::{
@@ -128,8 +128,7 @@ pub(crate) fn initial_local_hash(
     let (state, through) = read_confirmed_state(dir, epoch.library_id)?;
     if through != intent.head.through_server_seq
         || state.snapshot.library_id != epoch.library_id
-        || snapshot_sha256(&state.snapshot).map_err(|e| e.to_string())?
-            != intent.head.snapshot_sha256
+        || snapshot_sha256(&state.snapshot).map_err(|e| e.to_string())? != intent.head.snapshot_sha256
     {
         return Err("migrated baseline no longer matches the confirmed state".into());
     }
@@ -155,7 +154,8 @@ fn endpoint_matches(epoch: &SyncStateV1, head: &VerifiedFlatHead) -> bool {
     match (epoch.server_id, head.server_id) {
         (Some(old), Some(new)) => old == new,
         (None, None) => epoch.server_base_url.as_deref().is_some_and(|url| {
-            !url.is_empty() && url.trim_end_matches('/') == head.server_base_url.trim_end_matches('/')
+            !url.is_empty()
+                && url.trim_end_matches('/') == head.server_base_url.trim_end_matches('/')
         }),
         _ => false,
     }
@@ -573,6 +573,71 @@ mod tests {
             read_json::<SyncStateV1>(&f.dir.join(STATE_FILE)).unwrap(),
             f.epoch
         );
+    }
+
+    #[test]
+    fn adopted_epoch_with_no_url_and_address_change_preserve_identity() {
+        for old_url in [None, Some("http://127.0.0.1:1".to_owned())] {
+            let mut f = Fixture::new();
+            let server = ServerId::from_parts(1, &[1; 10]);
+            f.epoch.server_id = Some(server);
+            f.epoch.server_base_url = old_url;
+            write_json(&f.dir, STATE_FILE, &f.epoch).unwrap();
+            f.head.server_id = Some(server);
+            f.head.server_base_url = "http://127.0.0.1:2".into();
+            let mut wrong = f.head.clone();
+            wrong.server_id = Some(ServerId::from_parts(1, &[2; 10]));
+            assert!(migrate_drained_epoch(&f.root, &f.dir, &wrong).is_err());
+            wrong.server_id = None;
+            assert!(migrate_drained_epoch(&f.root, &f.dir, &wrong).is_err());
+            assert!(!migration_present(&f.root).unwrap());
+            let migrated = f.migrate().unwrap();
+            assert_eq!(migrated.server_id, Some(server));
+            assert_eq!(migrated.server_base_url.as_deref(), Some("http://127.0.0.1:2"));
+            assert_eq!(migrated.replica_id, f.epoch.replica_id);
+            assert_eq!(migrated.library_id, f.epoch.library_id);
+            assert_eq!(migrated.genesis_sha256, f.epoch.genesis_sha256);
+            verify_epoch_binding(&f.root, &migrated).unwrap();
+            assert_eq!(f.migrate().unwrap(), migrated);
+            let journal = VersionedJournal::open(&f.dir).unwrap();
+            assert_eq!(journal.next_client_seq(), Some(1));
+        }
+    }
+
+    #[test]
+    fn new_server_binding_requires_verified_admission_and_survives_each_boundary() {
+        for point in ["after_intent", "after_folders", "after_epoch"] {
+            let f = Fixture::new();
+            let mut head = f.head.clone();
+            head.server_id = Some(ServerId::from_parts(1, &[3; 10]));
+            head.server_base_url = "http://127.0.0.1:2".into();
+            assert!(migrate_drained_epoch(&f.root, &f.dir, &head).is_err());
+            assert!(!migration_present(&f.root).unwrap());
+            let lock = migration_lock(&f.root, &f.dir).unwrap();
+            let hook = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(migrate_locked(&f.root, &f.dir, &head, true, &hook).is_err());
+            drop(lock);
+            let intended = migration_target_epoch(&f.root).unwrap();
+            assert_eq!(intended.server_id, head.server_id);
+            assert_eq!(intended.replica_id, f.epoch.replica_id);
+            if point != "after_epoch" {
+                assert_eq!(
+                    read_json::<SyncStateV1>(&f.dir.join(STATE_FILE)).unwrap(),
+                    f.epoch
+                );
+            }
+            let actual = resume_drained_migration(&f.root, &f.dir).unwrap();
+            assert_eq!(actual, intended);
+            verify_epoch_binding(&f.root, &actual).unwrap();
+            assert_eq!(actual.acked_client_seq, f.epoch.acked_client_seq);
+            assert_eq!(actual.next_client_seq, f.epoch.next_client_seq);
+        }
     }
 
     #[test]

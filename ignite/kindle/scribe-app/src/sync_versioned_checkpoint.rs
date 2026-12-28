@@ -1011,6 +1011,29 @@ fn verify_legacy_binding(
     Ok(())
 }
 
+fn migration_flat_head(
+    epoch: &SyncStateV1,
+    cfg: &SyncConfigV1,
+    head: Head,
+) -> Result<super::nested_migration::VerifiedFlatHead, String> {
+    validate_head_identity(epoch, &head)?;
+    if head.snapshot_version != 1
+        || head.head_server_seq != epoch.server_cursor
+        || !head.accept_nested_folders
+    {
+        return Err("migration requires an enabled, fully caught-up flat server head".into());
+    }
+    Ok(super::nested_migration::VerifiedFlatHead {
+        library_id: epoch.library_id,
+        server_base_url: cfg.server_base_url.clone(),
+        server_id: cfg.server_id,
+        genesis_sha256: head.genesis_sha256,
+        snapshot_sha256: head.snapshot_sha256,
+        through_server_seq: head.head_server_seq,
+        accept_nested_folders: true,
+    })
+}
+
 pub fn migrate_verified(
     root: &Path,
     dir: &Path,
@@ -1037,28 +1060,14 @@ pub fn migrate_verified(
         let path = format!("/v1/libraries/{}?protocol=2", epoch.library_id);
         let raw = bounded_get(&agent, cfg, &path, 64 * 1024)?;
         let head: Head = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        validate_head_identity(epoch, &head)?;
-        if head.snapshot_version != 1
-            || head.head_server_seq != epoch.server_cursor
-            || !head.accept_nested_folders
-        {
-            return Err("migration requires an enabled, fully caught-up flat server head".into());
-        }
+        let verified = migration_flat_head(epoch, cfg, head)?;
         if binding {
             verify_legacy_binding(dir, epoch, |path, limit| {
                 bounded_get(&agent, cfg, path, limit)
             })?;
         }
         verify_server_link(&agent, cfg)?;
-        Ok(super::nested_migration::VerifiedFlatHead {
-            library_id: epoch.library_id,
-            server_base_url: cfg.server_base_url.clone(),
-            server_id: cfg.server_id,
-            genesis_sha256: head.genesis_sha256,
-            snapshot_sha256: head.snapshot_sha256,
-            through_server_seq: head.head_server_seq,
-            accept_nested_folders: true,
-        })
+        Ok(verified)
     })
 }
 
@@ -4644,5 +4653,109 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(verified.checkpoint.verified().head().through_server_seq, 0);
         assert!(!f.dir.join(BOOTSTRAP_DIR).exists());
+    }
+
+    #[test]
+    fn server_identity_preflight_never_authenticates_a_known_mismatch() {
+        let expected = control_protocol::ServerId::from_parts(1, &[1; 10]);
+        let other = control_protocol::ServerId::from_parts(1, &[2; 10]);
+        let mut requests = Vec::new();
+        assert!(verify_server_identity(expected, |authenticated| {
+            requests.push(authenticated);
+            Ok((other, false))
+        })
+        .is_err());
+        assert_eq!(requests, vec![false]);
+        for (server, session) in [(other, true), (expected, false), (expected, true)] {
+            let mut requests = Vec::new();
+            let result = verify_server_identity(expected, |authenticated| {
+                requests.push(authenticated);
+                if authenticated {
+                    Ok((server, session))
+                } else {
+                    Ok((expected, false))
+                }
+            });
+            assert_eq!(result.is_ok(), server == expected && session);
+            assert_eq!(requests, vec![false, true]);
+        }
+    }
+
+    #[test]
+    fn legacy_binding_requires_complete_exact_history_not_just_matching_state() {
+        let f = Fixture::new();
+        let mut epoch = f.epoch.clone();
+        epoch.server_cursor = 1;
+        epoch.acked_client_seq = 1;
+        epoch.next_client_seq = 2;
+        let mut author = Author::new(epoch.replica_id);
+        let env = author.env(SyncOperationV1::CreateFolder {
+            folder_id: fd(1),
+            title: "Parent".into(),
+        });
+        let bytes = env.to_canonical_bytes().unwrap();
+        let path = f.dir.join(super::super::CONFIRMED_LOG_FILE);
+        fs::write(&path, super::super::confirmed::frame(1, &bytes)).unwrap();
+        let response = |envelope: &[u8]| {
+            format!(
+                r#"{{"library_id":"{}","head_server_seq":1,"operations":[{{"server_seq":1,"envelope":{}}}],"next_after":1}}"#,
+                epoch.library_id,
+                std::str::from_utf8(envelope).unwrap()
+            )
+            .into_bytes()
+        };
+        verify_legacy_binding(&f.dir, &epoch, |path, _| {
+            assert!(path.ends_with("/operations?protocol=2&after=0&limit=1"));
+            Ok(response(&bytes))
+        })
+        .unwrap();
+        let mut different = env;
+        different.operation_id = Author::new(replica(2)).op_id(1);
+        assert!(verify_legacy_binding(&f.dir, &epoch, |_, _| {
+            Ok(response(&different.to_canonical_bytes().unwrap()))
+        })
+        .is_err());
+        fs::write(&path, b"").unwrap();
+        assert!(verify_legacy_binding(&f.dir, &epoch, |_, _| {
+            panic!("compacted history must refuse before requesting ledger")
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn migration_head_is_independent_of_bootstrap_lifetime_ceiling() {
+        let f = Fixture::new();
+        let mut epoch = f.epoch.clone();
+        epoch.server_cursor = MAX_REPLAY_OPERATIONS + 1;
+        epoch.server_id = Some(control_protocol::ServerId::from_parts(1, &[1; 10]));
+        let mut cfg = SyncConfigV1 {
+            v: 1,
+            server_base_url: "http://127.0.0.1:2".into(),
+            token: "test".into(),
+            debug_drop_first_ack: false,
+            debug_crash_point: None,
+            server_id: epoch.server_id,
+        };
+        assert!(check_link(&epoch, &cfg).is_ok());
+        cfg.server_id = None;
+        assert!(check_link(&epoch, &cfg).is_err());
+        cfg.server_id = epoch.server_id;
+        let head = Head {
+            library_id: epoch.library_id,
+            genesis_sha256: epoch.genesis_sha256.clone(),
+            head_server_seq: epoch.server_cursor,
+            snapshot_sha256: f.snapshot_hash.clone(),
+            protocol_version: 2,
+            snapshot_version: 1,
+            nested_folders_active: false,
+            accept_nested_folders: true,
+            accept_set_page_background: false,
+            accept_replace_stroke_lineages: false,
+        };
+        assert!(validate_head(&epoch, &head).is_err());
+        assert_eq!(
+            migration_flat_head(&epoch, &cfg, head).unwrap().through_server_seq,
+            epoch.server_cursor
+        );
     }
 }
