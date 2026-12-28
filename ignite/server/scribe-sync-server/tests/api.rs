@@ -1210,3 +1210,87 @@ fn replace_stroke_lineages_is_not_accepted_on_this_server() {
     let (through, _, _) = http.snapshot();
     assert_eq!(through, 0, "head must not advance");
 }
+
+#[test]
+fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges() {
+    use sync_protocol::genesis_transfer::{
+        GenesisTransferCapability, GenesisTransferInfo, GenesisTransferManifest, GENESIS_CHUNK_BYTES,
+    };
+    use sync_protocol::{sha256_hex, BackgroundRef};
+
+    let dir = tmp("chunked-genesis");
+    let server = start(&dir);
+    let http = Http::of(&server);
+    let mut snapshot = genesis();
+    for notebook in &mut snapshot.notebooks {
+        for page in &mut notebook.pages {
+            page.background = BackgroundRef::Blank;
+        }
+    }
+    let page = &mut snapshot.notebooks[0].pages[0];
+    for i in 0..24 {
+        let id = sk(10_000 + i);
+        page.strokes.push(line(id, id, (10.0, 20.0), (900.0, 2000.0), 10_000, true));
+    }
+    let raw = snapshot.to_canonical_bytes().unwrap();
+    assert!(raw.len() > 4 * 1024 * 1024);
+    let lib = snapshot.library_id.to_string();
+    let (status, capability) = http.call("GET", "/v1/genesis-transfer", None);
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<GenesisTransferCapability>(&capability).unwrap(),
+        GenesisTransferCapability::default()
+    );
+    let manifest = GenesisTransferManifest {
+        info: GenesisTransferInfo {
+            v: 1,
+            library_id: snapshot.library_id,
+            genesis_sha256: sha256_hex(&raw),
+            byte_len: raw.len(),
+        },
+        chunks: raw.chunks(GENESIS_CHUNK_BYTES).map(sha256_hex).collect(),
+    };
+    let publish = |manifest: &GenesisTransferManifest| {
+        http.call("POST", "/v1/genesis-transfer", Some(&serde_json::to_vec(manifest).unwrap())).0
+    };
+    let root = format!("/v1/libraries/{lib}/genesis-transfer");
+    assert_eq!(http.call("POST", "/v1/libraries", Some(&raw)).0, 413);
+    assert_eq!(publish(&manifest), 422);
+    assert_eq!(http.call("GET", &root, None).0, 404);
+    for (chunk, digest) in raw.chunks(GENESIS_CHUNK_BYTES).zip(&manifest.chunks) {
+        let path = format!("/v1/blobs/{digest}");
+        assert!(matches!(http.call("PUT", &path, Some(chunk)).0, 200 | 201));
+        assert_eq!(http.call("PUT", &path, Some(chunk)).0, 200);
+    }
+    let mut wrong = manifest.clone();
+    wrong.chunks.swap(0, 1);
+    assert_eq!(publish(&wrong), 400);
+    wrong = manifest.clone();
+    wrong.chunks.pop();
+    assert_eq!(publish(&wrong), 400);
+    wrong = manifest.clone();
+    wrong.info.genesis_sha256 = sha256_hex(b"wrong");
+    assert_eq!(publish(&wrong), 400);
+    assert_eq!(http.call("GET", &root, None).0, 404);
+    assert_eq!(publish(&manifest), 201);
+    assert_eq!(publish(&manifest), 200);
+    let (status, metadata) = http.call("GET", &root, None);
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_slice::<GenesisTransferInfo>(&metadata).unwrap(), manifest.info);
+    let mut reconstructed = Vec::new();
+    for (index, expected) in raw.chunks(GENESIS_CHUNK_BYTES).enumerate() {
+        let path = format!("{root}/{index}?sha256={}", manifest.info.genesis_sha256);
+        let (status, bytes) = http.call("GET", &path, None);
+        assert_eq!(status, 200);
+        assert_eq!(bytes, expected);
+        assert!(bytes.len() <= GENESIS_CHUNK_BYTES);
+        reconstructed.extend(bytes);
+    }
+    assert_eq!(reconstructed, raw);
+    let out_of_range = format!("{root}/{}?sha256={}", manifest.chunks.len(), manifest.info.genesis_sha256);
+    assert_eq!(http.call("GET", &out_of_range, None).0, 400);
+    assert_eq!(http.call("GET", &format!("{root}/0?sha256={}", sha256_hex(b"wrong")), None).0, 409);
+    assert!(server.store.verify_replay(&lib).unwrap());
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}

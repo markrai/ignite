@@ -63,6 +63,11 @@ use std::time::{Duration, Instant};
 
 use control_protocol::ServerId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sync_protocol::genesis_transfer::{
+    GenesisTransferCapability, GenesisTransferInfo, GenesisTransferManifest, GENESIS_CHUNK_BYTES,
+    GENESIS_TRANSFER_MAX_BYTES,
+};
 use sync_engine::{HistoryV1, LibraryState};
 use sync_protocol::{
     from_json, sha256_hex, to_canonical_json, BackgroundRef, FolderId, IdentityFileV1, LibraryId,
@@ -4422,6 +4427,104 @@ fn read_legacy_genesis(path: &Path) -> Result<Vec<u8>, PushError> {
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+struct GenesisBackgrounds {
+    notebooks: Vec<GenesisNotebookBackgrounds>,
+}
+
+#[derive(Deserialize)]
+struct GenesisNotebookBackgrounds {
+    pages: Vec<GenesisPageBackground>,
+}
+
+#[derive(Deserialize)]
+struct GenesisPageBackground {
+    background: BackgroundRef,
+}
+
+fn publish_large_genesis(
+    shared: &Arc<Mutex<Shared>>,
+    agent: &ureq::Agent,
+    cfg: &SyncConfigV1,
+    dir: &Path,
+    epoch: &SyncStateV1,
+) -> Result<u16, PushError> {
+    let path = dir.join(GENESIS_FILE);
+    let mut file = File::open(&path).map_err(|e| PushError::Fatal(e.to_string()))?;
+    let len = file.metadata().map_err(|e| PushError::Fatal(e.to_string()))?.len();
+    let byte_len = usize::try_from(len)
+        .map_err(|_| PushError::Fatal("genesis exceeds supported transfer size".into()))?;
+    let info = GenesisTransferInfo {
+        v: 1,
+        library_id: epoch.library_id,
+        genesis_sha256: epoch.genesis_sha256.clone(),
+        byte_len,
+    };
+    let count = info.chunk_count().map_err(PushError::Fatal)?;
+    let (status, response) = send(agent, cfg, "GET", "/v1/genesis-transfer", b"")?;
+    if status == 404 || status == 405 {
+        return Err(PushError::Fatal(
+            "Initial library snapshot exceeds 4 MiB; upgrade the server to support large-library bootstrap. Local notebooks are unchanged.".into(),
+        ));
+    }
+    if status != 200 {
+        return Err(classify(status, &response, "genesis transfer capability"));
+    }
+    let capability: GenesisTransferCapability = serde_json::from_slice(&response)
+        .map_err(|e| PushError::Fatal(format!("invalid genesis transfer capability: {e}")))?;
+    if capability.v != 1 || capability.chunk_bytes != GENESIS_CHUNK_BYTES
+        || capability.max_bytes < byte_len || byte_len > GENESIS_TRANSFER_MAX_BYTES
+    {
+        return Err(PushError::Fatal("server does not support this genesis transfer".into()));
+    }
+    let backgrounds: GenesisBackgrounds = serde_json::from_reader(std::io::BufReader::new(
+        (&mut file).take(len.saturating_add(1)),
+    )).map_err(|e| PushError::Fatal(format!("read genesis backgrounds: {e}")))?;
+    for notebook in backgrounds.notebooks {
+        for page in notebook.pages {
+            put_blob_ref(shared, agent, cfg, dir, &page.background)?;
+        }
+    }
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).map_err(|e| PushError::Fatal(e.to_string()))?;
+    let mut chunks = Vec::with_capacity(count);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; GENESIS_CHUNK_BYTES];
+    for index in 0..count {
+        let size = info.chunk_len(index).map_err(PushError::Fatal)?;
+        let bytes = &mut buffer[..size];
+        file.read_exact(bytes).map_err(|e| PushError::Fatal(e.to_string()))?;
+        hash.update(&*bytes);
+        let digest = sha256_hex(bytes);
+        let (status, response) = send(agent, cfg, "PUT", &format!("/v1/blobs/{digest}"), bytes)?;
+        if status != 200 && status != 201 {
+            return Err(classify(status, &response, "genesis chunk"));
+        }
+        chunks.push(digest);
+    }
+    let digest: [u8; 32] = hash.finalize().into();
+    if file.read(&mut [0]).map_err(|e| PushError::Fatal(e.to_string()))? != 0
+        || Sha256Hex::from_digest(&digest) != info.genesis_sha256
+    {
+        return Err(PushError::Fatal("genesis changed during transfer; local data retained".into()));
+    }
+    let manifest = GenesisTransferManifest { info, chunks };
+    let raw = serde_json::to_vec(&manifest).map_err(|e| PushError::Fatal(e.to_string()))?;
+    let (status, body) = send(agent, cfg, "POST", "/v1/genesis-transfer", &raw)?;
+    if status != 200 && status != 201 {
+        return Err(classify(status, &body, "genesis transfer publication"));
+    }
+    let ack: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| PushError::Retry(format!("invalid genesis transfer ACK: {e}")))?;
+    if ack["library_id"].as_str() != Some(&epoch.library_id.to_string())
+        || ack["genesis_sha256"].as_str() != Some(epoch.genesis_sha256.as_str())
+        || ack["head_server_seq"].as_u64().is_none()
+    {
+        return Err(PushError::Fatal("genesis transfer ACK identity mismatch".into()));
+    }
+    Ok(status)
+}
+
 fn select_upload_batch(
     acked: u64,
     committed: &VecDeque<PendingOp>,
@@ -4466,12 +4569,20 @@ fn push_once(
         (g.dir.clone(), g.state.genesis_uploaded, g.state.library_id)
     };
     if !genesis_uploaded {
-        let genesis = read_legacy_genesis(&dir.join(GENESIS_FILE))?;
-        let snap = SyncSnapshotV1::parse(&genesis).map_err(|e| PushError::Fatal(e.to_string()))?;
-        for page in snap.notebooks.iter().flat_map(|n| &n.pages) {
-            put_blob_for(shared, agent, cfg, &dir, page)?;
-        }
-        let (status, body) = send(agent, cfg, "POST", "/v1/libraries", &genesis)?;
+        let len = fs::metadata(dir.join(GENESIS_FILE))
+            .map_err(|e| PushError::Fatal(e.to_string()))?
+            .len();
+        let (status, body) = if len > LEGACY_GENESIS_MAX_BYTES as u64 {
+            let epoch = shared.lock().unwrap().state.clone();
+            (publish_large_genesis(shared, agent, cfg, &dir, &epoch)?, Vec::new())
+        } else {
+            let genesis = read_legacy_genesis(&dir.join(GENESIS_FILE))?;
+            let snap = SyncSnapshotV1::parse(&genesis).map_err(|e| PushError::Fatal(e.to_string()))?;
+            for page in snap.notebooks.iter().flat_map(|n| &n.pages) {
+                put_blob_for(shared, agent, cfg, &dir, page)?;
+            }
+            send(agent, cfg, "POST", "/v1/libraries", &genesis)?
+        };
         match status {
             200 | 201 => {
                 let mut state = shared.lock().unwrap().state.clone();

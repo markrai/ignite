@@ -439,16 +439,16 @@ impl Store {
     ) -> R<(LibraryInfo, bool)> {
         let mut conn = self.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(Vec<u8>, i64)> = tx
+        let existing: Option<(bool, i64)> = tx
             .query_row(
-                "SELECT genesis_bytes, head_server_seq FROM libraries WHERE library_id = ?1",
-                [&lib],
+                "SELECT genesis_bytes = ?2, head_server_seq FROM libraries WHERE library_id = ?1",
+                params![lib, raw],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((bytes, head)) = existing {
+        if let Some((same, head)) = existing {
             require_flat(&tx, &lib)?;
-            if bytes != raw {
+            if !same {
                 return Err(StoreError::conflict(
                     "genesis_conflict",
                     format!("library {lib} already has a different genesis"),
@@ -1633,6 +1633,7 @@ fn prepare_genesis(raw: &[u8]) -> R<PreparedGenesis> {
             "genesis must be the canonical SyncSnapshotV1 bytes",
         ));
     }
+    drop(canonical);
     let state =
         LibraryState::genesis(snap).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
     let history = state
