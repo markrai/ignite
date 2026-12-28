@@ -203,3 +203,29 @@ or materialization/projection allocations. The previous cumulative replay
 limits are retained. Browser monolithic persistence, durable provisional
 bootstrap, large-genesis transfer and representative-scale qualification
 are still outstanding.
+
+### NF.5S.1B Web authoritative generation persistence
+
+Versioned browser storage advances to schema 4. For new generation-backed
+publications, the replica record retains checkpoint metadata and exact
+own receipts, not duplicate canonical snapshot and history strings.
+The WASM restore request verifies the local manifest, referenced chunks,
+identity indexes and receipts before reconstructing the projection payload.
+Read-only views capture replica, queue and generation rows together;
+authoring restores and checks the generation within the same transaction
+that allocates the next sequence and queues the exact envelope.
+
+Legacy schema 2/3 records are preserved during upgrade. A legacy duplicate
+payload is checked against the generation on restoration and removed at
+verified publication. Same-cursor generation changes and downgrades to a
+legacy payload are refused. The chunk and checkpoint publication remains
+atomic; malformed or corrupt generation publication cannot retire queued
+operations. Older versioned clients cannot open the newer schema.
+
+This removes duplicate durable payloads on both clients, but does not
+bound transient WASM memory, aggregate receipts or live reducer state.
+Browser authoring and display still reconstruct the full snapshot/history,
+and publication still replaces all generation chunk rows. Durable
+provisional replay, incremental bounded WASM transfer, large-genesis
+onboarding and representative-scale qualification remain outstanding.
+Existing cumulative replay limits and production activation remain fenced.

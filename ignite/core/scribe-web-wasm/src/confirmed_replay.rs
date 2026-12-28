@@ -93,7 +93,7 @@ struct Generation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Previous {
+pub(crate) struct Previous {
     library_id: LibraryId,
     genesis_sha256: Sha256Hex,
     confirmed_through: String,
@@ -342,4 +342,22 @@ pub(crate) fn verify_generation(request: GenerationRequest) -> Result<String, St
         generation,
     })
     .map_err(|e| e.to_string())
+}
+
+pub(crate) fn restore_generation(previous: Previous) -> Result<String, String> {
+    let replica = previous.replica.as_ref().map(|proof| proof.replica_id);
+    let target = ConfirmedHead {
+        library_id: previous.library_id,
+        genesis_sha256: previous.genesis_sha256.clone(),
+        through_server_seq: sequence(&previous.confirmed_through)?,
+        snapshot_version: previous.snapshot_version,
+        snapshot_sha256: previous.snapshot_sha256.clone(),
+    };
+    let (replay, operations) = restore_previous(previous, replica, target)?;
+    let checkpoint = replay.finish_resumable().map_err(|e| e.to_string())?;
+    let proof = replica.map(|replica_id| ReplicaProof {
+        replica_id,
+        operations,
+    });
+    serde_json::to_string(&display_checkpoint(&checkpoint, proof)?).map_err(|e| e.to_string())
 }

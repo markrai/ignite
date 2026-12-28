@@ -652,6 +652,10 @@ describe("durable replay generation cache", () => {
     expect(cached?.confirmed_through).toBe("1");
     expect(cached?.replica?.operations[0]?.envelope).toBe(row.envelope);
     expect(cached?.generation.chunks.length).toBeGreaterThan(0);
+    const stored = (await store.replica(LIB))?.verified_checkpoint;
+    expect(stored?.snapshot).toBeUndefined();
+    expect(stored?.history).toBeUndefined();
+    expect((await store.readVerifiedView(LIB, b)).checkpoint).toEqual(verified(b, rec.replica_id, [row]).checkpoint);
     await first.close();
     store.close();
     const reopened = await ReplicaStore.openVersioned(idb);
@@ -785,11 +789,111 @@ describe("replay generation upgrade and atomic publication", () => {
       ...result.generation,
       chunks: [...result.generation.chunks, result.generation.chunks[0]!],
     };
-    await expect(store.publishVerifiedCheckpoint(LIB, target.head, result.checkpoint, true, broken))
+    await expect(store.publishVerifiedCheckpoint(LIB, target.head, result.checkpoint, true, broken, b))
+      .rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    const damaged = {
+      ...result.generation,
+      chunks: result.generation.chunks.map((chunk, i) => i === 0 ? { ...chunk, bytes: chunk.bytes + " " } : chunk),
+    };
+    await expect(store.publishVerifiedCheckpoint(LIB, target.head, result.checkpoint, true, damaged, b))
       .rejects.toMatchObject({ code: "checkpoint_mismatch" });
     expect(await store.versionedRows(LIB)).toEqual(original);
     expect(await store.readReplayGeneration(LIB)).toEqual(base);
     expect((await store.versionedRows(LIB)).outbox).toEqual([row]);
+    await session.close();
+    store.close();
+  });
+});
+
+describe("authoritative browser checkpoint generation", () => {
+  it("upgrades a schema 3 duplicate payload without changing queued bytes or replica identity", async () => {
+    const { b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const make = (storage: ReplicaStore) => new VersionedSyncSession({
+      store: storage, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    const session = make(store);
+    await session.synchronize();
+    const row = await session.commit(nested);
+    const original = await store.versionedRows(LIB);
+    const base = (await store.readReplayGeneration(LIB))!;
+    const checkpoint = (await store.readVerifiedView(LIB, b)).checkpoint!;
+    await session.close();
+    store.close();
+
+    const idb = freshIdb();
+    const open = idb.open(DB_NAME, 3);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      db.createObjectStore("replica", { keyPath: "library_id" });
+      db.createObjectStore("outbox", { keyPath: ["library_id", "client_seq"] });
+      db.createObjectStore("accepted", { keyPath: ["library_id", "client_seq"] });
+      db.createObjectStore("replay_chunks", { keyPath: ["library_id", "sha256"] });
+    };
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction(["replica", "outbox", "replay_chunks"], "readwrite");
+    tx.objectStore("replica").add({ ...original.replica!, verified_checkpoint: checkpoint });
+    tx.objectStore("outbox").add(row);
+    for (const chunk of base.generation.chunks) {
+      tx.objectStore("replay_chunks").add({ library_id: LIB, ...chunk });
+    }
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+
+    const upgraded = await ReplicaStore.openVersioned(idb);
+    const legacy = await upgraded.readVerifiedView(LIB, b);
+    expect(legacy.checkpoint).toEqual(checkpoint);
+    expect(legacy.outbox).toEqual([row]);
+    expect(await upgraded.readReplayGeneration(LIB)).toEqual(base);
+    const initial = verified(b, rec.replica_id);
+    await upgraded.publishVerifiedCheckpoint(LIB, initial.head, checkpoint, true, base.generation, b);
+    const migrated = await upgraded.versionedRows(LIB);
+    expect(migrated.replica).toEqual(original.replica);
+    expect(migrated.outbox).toEqual(original.outbox);
+    expect((await upgraded.readVerifiedView(LIB, b)).checkpoint).toEqual(checkpoint);
+    await expect(upgraded.publishVerifiedCheckpoint(LIB, initial.head, checkpoint, true))
+      .rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    expect(await upgraded.versionedRows(LIB)).toEqual(migrated);
+    const old = idb.open(DB_NAME, 3);
+    await expect(new Promise((resolve, reject) => {
+      old.onsuccess = () => { old.result.close(); resolve(old.result); };
+      old.onerror = () => reject(old.error);
+    })).rejects.toMatchObject({ name: "VersionError" });
+    upgraded.close();
+  });
+
+  it("refuses corrupted chunks during both display and authoring without consuming a sequence", async () => {
+    const { idb, b, rec, store, nested } = await setup();
+    const server = sessionServer(b, rec.replica_id);
+    const session = new VersionedSyncSession({
+      store, bridge: b, libraryId: LIB, token: null, requestActivation: true, fetchFn: server.fetchFn,
+    });
+    await session.synchronize();
+    const original = await store.versionedRows(LIB);
+    const generation = (await store.readReplayGeneration(LIB))!.generation;
+    const chunk = generation.chunks[0]!;
+    const open = idb.open(DB_NAME);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction("replay_chunks", "readwrite");
+    tx.objectStore("replay_chunks").delete([LIB, chunk.sha256]);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    await expect(session.currentView()).rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    await expect(session.commit(nested)).rejects.toMatchObject({ code: "checkpoint_mismatch" });
+    expect(await store.versionedRows(LIB)).toEqual(original);
+    expect(server.posts).toEqual([]);
     await session.close();
     store.close();
   });
