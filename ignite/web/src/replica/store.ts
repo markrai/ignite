@@ -323,7 +323,11 @@ function previousGeneration(
   lib: string,
 ): PreviousReplayGeneration | undefined {
   if (!rec?.replay_generation) {
-    if (chunks.length) throw new StoreError("checkpoint_mismatch", "Unbound replay generation chunks.");
+    if (chunks.length || (rec?.verified_checkpoint &&
+        (typeof rec.verified_checkpoint.snapshot !== "string" ||
+         typeof rec.verified_checkpoint.history !== "string"))) {
+      throw new StoreError("checkpoint_mismatch", "Missing or unbound replay generation.");
+    }
     return undefined;
   }
   const checkpoint = rec.verified_checkpoint;
@@ -639,6 +643,10 @@ export class ReplicaStore {
         requireMode(rec, 2);
       }
       const previous = rec.verified_checkpoint;
+      if (previous && !rec.replay_generation &&
+          (typeof previous.snapshot !== "string" || typeof previous.history !== "string")) {
+        refuse("Previous checkpoint has no generation or legacy payload.");
+      }
       if (previous && (
         previous.genesis_sha256 !== checkpoint.genesis_sha256 ||
         through < fromSeq20(previous.confirmed_through) ||
