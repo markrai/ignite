@@ -225,6 +225,10 @@ fn snapshot_bytes(state: &ProjectionState) -> Result<Vec<u8>, SemanticError> {
 }
 
 impl ResumableCheckpoint {
+    pub fn into_verified(self) -> VerifiedCheckpoint {
+        self.verified
+    }
+
     pub fn verified(&self) -> &VerifiedCheckpoint {
         &self.verified
     }

@@ -101,8 +101,12 @@ struct DurableCheckpoint {
     through: u64,
     snapshot_version: u32,
     snapshot_sha256: Sha256Hex,
-    snapshot: String,
-    history: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation_sha256: Option<Sha256Hex>,
     receipts: Vec<Receipt>,
 }
 
@@ -204,36 +208,44 @@ fn prune_generation_chunks(dir: &Path, retained: &BTreeSet<Sha256Hex>) -> Result
     sync_directory(&chunks)
 }
 
-fn restore_replay_cache(
-    dir: &Path,
+fn validate_checkpoint_record(
     epoch: &SyncStateV1,
-) -> Result<Option<(ResumableCheckpoint, Vec<Receipt>)>, String> {
-    let cached: CachedAuthoring = match fs::symlink_metadata(dir.join(AUTHORING_FILE)) {
-        Ok(_) => read_json(&dir.join(AUTHORING_FILE))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+    record: &DurableCheckpoint,
+) -> Result<(), String> {
+    let format_ok = match record.v {
+        1 => {
+            record.snapshot.is_some()
+                && record.history.is_some()
+                && record.generation_sha256.is_none()
+        }
+        2 => {
+            record.snapshot.is_none()
+                && record.history.is_none()
+                && record.generation_sha256.is_some()
+        }
+        _ => false,
     };
-    let Some(hash) = cached.generation_sha256 else {
-        return Ok(None);
-    };
-    let raw = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
-    if cached.v != 1 || sha256_hex(&raw) != cached.checkpoint_sha256 {
-        return Err("replay generation is not bound to the published checkpoint".into());
-    }
-    let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    if record.v != 1
+    if !format_ok
         || record.library_id != epoch.library_id
         || record.replica_id != epoch.replica_id
         || record.genesis_sha256 != epoch.genesis_sha256
         || record.through < epoch.server_cursor
+        || !matches!(record.snapshot_version, 1 | 2)
     {
-        return Err("replay generation epoch mismatch".into());
+        return Err("versioned checkpoint identity or format mismatch".into());
     }
-    drop(raw);
-    drop(record.snapshot);
-    drop(record.history);
-    let manifest = read_generation_chunk(dir, &hash, GENERATION_LIMIT)?;
-    let checkpoint = ResumableCheckpoint::restore_generation(&manifest, &hash, |hash, limit| {
+    Ok(())
+}
+
+fn restore_bound_generation(
+    dir: &Path,
+    epoch: &SyncStateV1,
+    record: &DurableCheckpoint,
+    hash: &Sha256Hex,
+) -> Result<ResumableCheckpoint, String> {
+    validate_checkpoint_record(epoch, record)?;
+    let manifest = read_generation_chunk(dir, hash, GENERATION_LIMIT)?;
+    let checkpoint = ResumableCheckpoint::restore_generation(&manifest, hash, |hash, limit| {
         read_generation_chunk(dir, hash, limit)
     })
     .map_err(|e| e.to_string())?;
@@ -255,6 +267,46 @@ fn restore_replay_cache(
     {
         return Err("replay generation does not match published checkpoint metadata".into());
     }
+    Ok(checkpoint)
+}
+
+fn restore_replay_cache(
+    dir: &Path,
+    epoch: &SyncStateV1,
+) -> Result<Option<(ResumableCheckpoint, Vec<Receipt>)>, String> {
+    let raw = match fs::read(dir.join(CHECKPOINT_FILE)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(dir.join(AUTHORING_FILE)) {
+                Ok(_) => Err("published replay checkpoint is missing".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.to_string()),
+            };
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    validate_checkpoint_record(epoch, &record)?;
+    let cached: Option<CachedAuthoring> = match fs::symlink_metadata(dir.join(AUTHORING_FILE)) {
+        Ok(_) => Some(read_json(&dir.join(AUTHORING_FILE))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(cached) = &cached {
+        if !capabilities_bound(cached, &record, &raw) {
+            return Err("replay generation is not bound to the published checkpoint".into());
+        }
+    }
+    drop(raw);
+    let hash = record.generation_sha256.as_ref().or_else(|| {
+        cached
+            .as_ref()
+            .and_then(|value| value.generation_sha256.as_ref())
+    });
+    let Some(hash) = hash else {
+        return Ok(None);
+    };
+    let checkpoint = restore_bound_generation(dir, epoch, &record, hash)?;
     Ok(Some((checkpoint, record.receipts)))
 }
 
@@ -427,6 +479,15 @@ fn publish(
     journal: &mut VersionedJournal,
     verified: Verified,
 ) -> Result<VersionedCatchUp, String> {
+    publish_with_hook(dir, journal, verified, &no_hook)
+}
+
+fn publish_with_hook(
+    dir: &Path,
+    journal: &mut VersionedJournal,
+    verified: Verified,
+    hook: Hook<'_>,
+) -> Result<VersionedCatchUp, String> {
     let head = verified.checkpoint.verified().head();
     let epoch = journal.epoch();
     if head.library_id != epoch.library_id
@@ -436,51 +497,62 @@ fn publish(
         return Err("checkpoint does not match migrated epoch".into());
     }
     let recovered = validate_receipts(journal, head.through_server_seq, &verified.receipts)?;
-    let record = DurableCheckpoint {
-        v: 1,
+    let mut record = DurableCheckpoint {
+        v: 2,
         library_id: epoch.library_id,
         replica_id: epoch.replica_id,
         genesis_sha256: epoch.genesis_sha256.clone(),
         through: head.through_server_seq,
         snapshot_version: head.snapshot_version,
         snapshot_sha256: head.snapshot_sha256.clone(),
-        snapshot: String::from_utf8(
-            verified
-                .checkpoint
-                .verified()
-                .snapshot_bytes()
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?,
-        history: String::from_utf8(
-            verified
-                .checkpoint
-                .verified()
-                .history_bytes()
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?,
+        snapshot: None,
+        history: None,
+        generation_sha256: None,
         receipts: verified.receipts,
     };
     let path = dir.join(CHECKPOINT_FILE);
-    match fs::symlink_metadata(&path) {
+    let old_generation = match fs::symlink_metadata(&path) {
         Ok(_) => {
             let old: DurableCheckpoint = read_json(&path)?;
-            if old.v != 1
-                || old.library_id != record.library_id
-                || old.replica_id != record.replica_id
-                || old.genesis_sha256 != record.genesis_sha256
-                || old.through > record.through
+            validate_checkpoint_record(epoch, &old)?;
+            if old.through > record.through
                 || old.snapshot_version > record.snapshot_version
                 || !record.receipts.starts_with(&old.receipts)
-                || (old.through == record.through && old != record)
+                || (old.through == record.through
+                    && (old.snapshot_version != record.snapshot_version
+                        || old.snapshot_sha256 != record.snapshot_sha256
+                        || old.receipts != record.receipts))
             {
                 return Err("versioned checkpoint regressed or changed".into());
             }
+            if old.through == record.through && old.v == 1 {
+                let old_snapshot = old.snapshot.as_deref().ok_or("missing legacy snapshot")?;
+                let old_history = old.history.as_deref().ok_or("missing legacy history")?;
+                if old_snapshot.as_bytes()
+                    != verified
+                        .checkpoint
+                        .verified()
+                        .snapshot_bytes()
+                        .map_err(|e| e.to_string())?
+                    || old_history.as_bytes()
+                        != verified
+                            .checkpoint
+                            .verified()
+                            .history_bytes()
+                            .map_err(|e| e.to_string())?
+                {
+                    return Err("legacy checkpoint differs at the same cursor".into());
+                }
+            }
+            if old.through == record.through {
+                old.generation_sha256
+            } else {
+                None
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
-    }
+    };
     let mut retained = BTreeSet::new();
     let manifest = verified
         .checkpoint
@@ -491,10 +563,18 @@ fn publish(
         })
         .map_err(|e| e.to_string())?;
     let generation_sha256 = sha256_hex(&manifest);
+    if old_generation
+        .as_ref()
+        .is_some_and(|old| *old != generation_sha256)
+    {
+        return Err("verified replay generation changed at the same cursor".into());
+    }
+    record.generation_sha256 = Some(generation_sha256.clone());
     write_generation_chunk(dir, &generation_sha256, &manifest)?;
     retained.insert(generation_sha256.clone());
     sync_directory(&dir.join(GENERATION_DIR))?;
     sync_directory(dir)?;
+    hook("after_checkpoint_chunks")?;
     match fs::remove_file(dir.join(AUTHORING_FILE)) {
         Ok(()) => sync_directory(dir)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -503,12 +583,14 @@ fn publish(
     for (client, op, server) in recovered {
         journal.acknowledge(client, op, server)?;
     }
+    hook("after_checkpoint_acks")?;
     let projection = journal.project(verified.checkpoint.verified().state(), record.through)?;
     write_json(dir, CHECKPOINT_FILE, &record)?;
     #[cfg(unix)]
     fs::File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
+    hook("after_checkpoint_publish")?;
     let cached = CachedAuthoring {
         v: 1,
         checkpoint_sha256: sha256_hex(&fs::read(&path).map_err(|e| e.to_string())?),
@@ -519,6 +601,7 @@ fn publish(
     };
     write_json(dir, AUTHORING_FILE, &cached)?;
     sync_directory(dir)?;
+    hook("after_checkpoint_capabilities")?;
     if let Err(e) = prune_generation_chunks(dir, &retained) {
         eprintln!("versioned replay chunk cleanup deferred: {e}");
     }
@@ -716,30 +799,41 @@ fn journal_hash(dir: &Path) -> Result<String, String> {
 }
 
 fn confirmed_from_checkpoint(
+    dir: &Path,
     journal: &VersionedJournal,
     record: &DurableCheckpoint,
 ) -> Result<ProjectionState, String> {
     let epoch = journal.epoch();
-    if record.v != 1
-        || record.library_id != epoch.library_id
-        || record.replica_id != epoch.replica_id
-        || record.genesis_sha256 != epoch.genesis_sha256
-        || record.through < epoch.server_cursor
-        || sha256_hex(record.snapshot.as_bytes()) != record.snapshot_sha256
-    {
+    validate_checkpoint_record(epoch, record)?;
+    if !validate_receipts(journal, record.through, &record.receipts)?.is_empty() {
+        return Err("checkpoint requires verified ACK recovery before materialization".into());
+    }
+    if let Some(hash) = &record.generation_sha256 {
+        return Ok(restore_bound_generation(dir, epoch, record, hash)?
+            .into_verified()
+            .into_state());
+    }
+    let snapshot_bytes = record
+        .snapshot
+        .as_deref()
+        .ok_or("missing legacy snapshot")?
+        .as_bytes();
+    let history_bytes = record
+        .history
+        .as_deref()
+        .ok_or("missing legacy history")?
+        .as_bytes();
+    if sha256_hex(snapshot_bytes) != record.snapshot_sha256 {
         return Err("versioned checkpoint identity or digest mismatch".into());
     }
-    let history = HistoryV1::parse(record.history.as_bytes()).map_err(|e| e.to_string())?;
-    if history.to_canonical_bytes().map_err(|e| e.to_string())? != record.history.as_bytes() {
+    let history = HistoryV1::parse(history_bytes).map_err(|e| e.to_string())?;
+    if history.to_canonical_bytes().map_err(|e| e.to_string())? != history_bytes {
         return Err("noncanonical versioned checkpoint history".into());
     }
     let state = match record.snapshot_version {
         1 => {
-            let snapshot =
-                SyncSnapshotV1::parse(record.snapshot.as_bytes()).map_err(|e| e.to_string())?;
-            if snapshot.to_canonical_bytes().map_err(|e| e.to_string())?
-                != record.snapshot.as_bytes()
-            {
+            let snapshot = SyncSnapshotV1::parse(snapshot_bytes).map_err(|e| e.to_string())?;
+            if snapshot.to_canonical_bytes().map_err(|e| e.to_string())? != snapshot_bytes {
                 return Err("noncanonical flat checkpoint".into());
             }
             let state = LibraryState { snapshot, history };
@@ -747,11 +841,8 @@ fn confirmed_from_checkpoint(
             ProjectionState::V1(state)
         }
         2 => {
-            let snapshot =
-                SyncSnapshotV2::parse(record.snapshot.as_bytes()).map_err(|e| e.to_string())?;
-            if snapshot.to_canonical_bytes().map_err(|e| e.to_string())?
-                != record.snapshot.as_bytes()
-            {
+            let snapshot = SyncSnapshotV2::parse(snapshot_bytes).map_err(|e| e.to_string())?;
+            if snapshot.to_canonical_bytes().map_err(|e| e.to_string())? != snapshot_bytes {
                 return Err("noncanonical nested checkpoint".into());
             }
             ProjectionState::V2(
@@ -760,10 +851,8 @@ fn confirmed_from_checkpoint(
         }
         _ => return Err("unsupported checkpoint snapshot version".into()),
     };
-    if state.library_id() != epoch.library_id
-        || !validate_receipts(journal, record.through, &record.receipts)?.is_empty()
-    {
-        return Err("checkpoint requires verified ACK recovery before materialization".into());
+    if state.library_id() != epoch.library_id {
+        return Err("checkpoint library mismatch before materialization".into());
     }
     Ok(state)
 }
@@ -773,25 +862,23 @@ fn projection_snapshot(state: ProjectionState) -> Result<SyncSnapshotV2, String>
         ProjectionState::V1(state) => {
             SyncSnapshotV2::from_v1(state.snapshot).map_err(|e| e.to_string())
         }
-        ProjectionState::V2(state) => state.snapshot().map_err(|e| e.to_string()),
+        ProjectionState::V2(state) => state.into_snapshot().map_err(|e| e.to_string()),
     }
 }
 
 fn projected_target(
+    dir: &Path,
     journal: &VersionedJournal,
     record: &DurableCheckpoint,
 ) -> Result<SyncSnapshotV2, String> {
-    let confirmed = confirmed_from_checkpoint(journal, record)?;
+    let confirmed = confirmed_from_checkpoint(dir, journal, record)?;
     projection_snapshot(journal.project(&confirmed, record.through)?.state)
 }
 
 fn actual_hash(root: &Path) -> Result<Sha256Hex, String> {
     let identity = crate::sync_local::read_identity(root)?.ok_or("missing library identity")?;
     let snapshot = crate::sync_local::build_snapshot_v2_read_only(root, &identity)?;
-    snapshot
-        .to_canonical_bytes()
-        .map(|bytes| sha256_hex(&bytes))
-        .map_err(|e| e.to_string())
+    snapshot_hash(&snapshot)
 }
 
 fn preflight_backgrounds(
@@ -875,15 +962,14 @@ fn apply_locked(
     let bytes = fs::read(dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
     let checkpoint: DurableCheckpoint =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let target = projected_target(journal, &checkpoint)?;
-    let target_bytes = target.to_canonical_bytes().map_err(|e| e.to_string())?;
+    let target = projected_target(dir, journal, &checkpoint)?;
     let mut record = ApplyRecord {
         v: 1,
         library_id: epoch.library_id,
         replica_id: epoch.replica_id,
         through: checkpoint.through,
         checkpoint_sha256: sha256_hex(&bytes),
-        target_sha256: sha256_hex(&target_bytes),
+        target_sha256: snapshot_hash(&target)?,
         journal_sha256: journal_hash(dir)?,
         next_client_seq: journal.next_client_seq(),
         acked_client_seq: journal.acked_client_seq(),
@@ -892,7 +978,6 @@ fn apply_locked(
     };
     drop(bytes);
     drop(checkpoint);
-    drop(target_bytes);
     let prior = read_apply(dir)?;
     if let Some(previous) = &prior {
         if previous.v != 1
@@ -1124,15 +1209,14 @@ fn head_needs_sync(dir: &Path, epoch: &SyncStateV1, head: &Head) -> Result<bool,
     };
     let digest = sha256_hex(&raw);
     if applied.v != 1
-        || checkpoint.v != 1
-        || cached.v != 1
+        || validate_checkpoint_record(epoch, &checkpoint).is_err()
+        || !capabilities_bound(&cached, &checkpoint, &raw)
         || applied.library_id != epoch.library_id
         || applied.replica_id != epoch.replica_id
         || checkpoint.library_id != epoch.library_id
         || checkpoint.replica_id != epoch.replica_id
         || checkpoint.genesis_sha256 != epoch.genesis_sha256
         || applied.checkpoint_sha256 != digest
-        || cached.checkpoint_sha256 != digest
         || applied.through != checkpoint.through
         || head.head_server_seq != checkpoint.through
         || head.snapshot_version != checkpoint.snapshot_version
@@ -1288,16 +1372,20 @@ pub enum OfflineAuthorResult {
     JournaledNeedsRecovery(String),
 }
 
+fn capabilities_bound(cached: &CachedAuthoring, record: &DurableCheckpoint, bytes: &[u8]) -> bool {
+    cached.v == 1
+        && cached.checkpoint_sha256 == sha256_hex(bytes)
+        && (record.v != 2 || cached.generation_sha256 == record.generation_sha256)
+}
+
 fn cached_authoring(
     dir: &Path,
+    record: &DurableCheckpoint,
     checkpoint_bytes: &[u8],
     operation: &SyncOperationV2,
 ) -> Result<CachedAuthoring, String> {
     let cached: CachedAuthoring = read_json(&dir.join(AUTHORING_FILE))?;
-    if cached.v != 1
-        || cached.checkpoint_sha256 != sha256_hex(checkpoint_bytes)
-        || !cached.accept_nested_folders
-    {
+    if !capabilities_bound(&cached, record, checkpoint_bytes) || !cached.accept_nested_folders {
         return Err("offline authoring requires a matching enabled verified head".into());
     }
     if let SyncOperationV2::Legacy { operation } = operation {
@@ -1357,8 +1445,8 @@ fn author_offline_with_hook(
     if record.snapshot_version != 2 {
         return Err("offline authoring requires confirmed V2 activation".into());
     }
-    cached_authoring(dir, &raw, &operation)?;
-    let confirmed = confirmed_from_checkpoint(&journal, &record)?;
+    cached_authoring(dir, &record, &raw, &operation)?;
+    let confirmed = confirmed_from_checkpoint(dir, &journal, &record)?;
     let head = AuthoringHead {
         protocol_version: 2,
         snapshot_version: 2,
@@ -1375,10 +1463,10 @@ fn author_offline_with_hook(
     };
     let envelope = SyncEnvelopeV2::parse(&bytes).map_err(|e| e.to_string())?;
     let target = projected
-        .apply(&envelope)
+        .apply_owned(&envelope)
         .map_err(|e| e.to_string())?
         .0
-        .snapshot()
+        .into_snapshot()
         .map_err(|e| e.to_string())?;
     let blobs = dir.join(BLOB_DIR);
     let materializer = LocalMaterializer {
@@ -1461,10 +1549,7 @@ fn read_capture(dir: &Path) -> Result<Option<CaptureIntent>, String> {
 }
 
 fn snapshot_hash(snapshot: &SyncSnapshotV2) -> Result<Sha256Hex, String> {
-    snapshot
-        .to_canonical_bytes()
-        .map(|bytes| sha256_hex(&bytes))
-        .map_err(|e| e.to_string())
+    sync_protocol::snapshot_v2_sha256(snapshot).map_err(|e| e.to_string())
 }
 
 fn capture_page<'a>(
@@ -1531,7 +1616,7 @@ fn recover_capture(
     if record.through != base.through {
         return Err("page capture cursor changed".into());
     }
-    let confirmed = confirmed_from_checkpoint(journal, &record)?;
+    let confirmed = confirmed_from_checkpoint(dir, journal, &record)?;
     let mut baseline = projection_snapshot(
         journal
             .project_before(&confirmed, record.through, start)?
@@ -1673,13 +1758,10 @@ impl VersionedPageCapture {
             return Err("page capture requires confirmed V2 activation".into());
         }
         let cached: CachedAuthoring = read_json(&dir.join(AUTHORING_FILE))?;
-        if cached.v != 1
-            || cached.checkpoint_sha256 != sha256_hex(&raw)
-            || !cached.accept_nested_folders
-        {
+        if !capabilities_bound(&cached, &record, &raw) || !cached.accept_nested_folders {
             return Err("page capture requires matching enabled capabilities".into());
         }
-        let confirmed = confirmed_from_checkpoint(&journal, &record)?;
+        let confirmed = confirmed_from_checkpoint(dir, &journal, &record)?;
         let ProjectionState::V2(projected) = journal.project(&confirmed, record.through)?.state
         else {
             return Err("page capture requires V2 projection".into());
@@ -1957,7 +2039,7 @@ impl VersionedPageCapture {
         };
         let raw = fs::read(self.dir.join(CHECKPOINT_FILE)).map_err(|e| e.to_string())?;
         let record: DurableCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        let confirmed = confirmed_from_checkpoint(&self.journal, &record)?;
+        let confirmed = confirmed_from_checkpoint(&self.dir, &self.journal, &record)?;
         let ProjectionState::V2(projected) =
             self.journal.project(&confirmed, record.through)?.state
         else {
@@ -3876,7 +3958,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(
             verified.checkpoint.verified().snapshot_bytes().unwrap(),
-            record.snapshot.as_bytes()
+            checkpoint.verified().snapshot_bytes().unwrap()
         );
         assert_eq!(verified.receipts, record.receipts);
 
@@ -3930,6 +4012,129 @@ mod tests {
         fs::write(&path, original).unwrap();
         assert!(restore_replay_cache(&f.dir, &f.epoch).unwrap().is_some());
         fs::remove_file(f.dir.join(AUTHORING_FILE)).unwrap();
-        assert!(restore_replay_cache(&f.dir, &f.epoch).unwrap().is_none());
+        assert!(restore_replay_cache(&f.dir, &f.epoch).unwrap().is_some());
+    }
+
+    #[test]
+    fn legacy_checkpoint_upgrades_at_the_same_verified_cursor() {
+        let f = ApplyFixture::new();
+        let target = f.stage();
+        let mut journal = open_migrated(&f.root, &f.dir).unwrap();
+        let path = f.dir.join(CHECKPOINT_FILE);
+        let record: DurableCheckpoint = read_json(&path).unwrap();
+        assert_eq!(record.v, 2);
+        assert!(record.snapshot.is_none() && record.history.is_none());
+        let expected = verified_with_local(&f, None, true);
+        let mut legacy = record;
+        legacy.v = 1;
+        legacy.snapshot = Some(
+            String::from_utf8(expected.checkpoint.verified().snapshot_bytes().unwrap()).unwrap(),
+        );
+        legacy.history = Some(
+            String::from_utf8(expected.checkpoint.verified().history_bytes().unwrap()).unwrap(),
+        );
+        legacy.generation_sha256 = None;
+        write_json(&f.dir, CHECKPOINT_FILE, &legacy).unwrap();
+        let mut cached: CachedAuthoring = read_json(&f.dir.join(AUTHORING_FILE)).unwrap();
+        cached.checkpoint_sha256 = sha256_hex(&fs::read(&path).unwrap());
+        write_json(&f.dir, AUTHORING_FILE, &cached).unwrap();
+        assert_eq!(projected_target(&f.dir, &journal, &legacy).unwrap(), target);
+        assert!(restore_replay_cache(&f.dir, &f.epoch).unwrap().is_some());
+        let journal_before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        publish(&f.dir, &mut journal, expected).unwrap();
+        let upgraded: DurableCheckpoint = read_json(&path).unwrap();
+        assert_eq!(upgraded.v, 2);
+        assert!(upgraded.snapshot.is_none() && upgraded.history.is_none());
+        assert!(upgraded.generation_sha256.is_some());
+        assert_eq!(
+            projected_target(&f.dir, &journal, &upgraded).unwrap(),
+            target
+        );
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
+        drop(journal);
+        apply_checkpoint(&f.root, &f.dir, f.device(), None).unwrap();
+        assert_eq!(f.actual(), target);
+    }
+
+    #[test]
+    fn interrupted_generation_publication_retains_authority_and_exact_receipts() {
+        for point in [
+            "after_checkpoint_chunks",
+            "after_checkpoint_acks",
+            "after_checkpoint_publish",
+            "after_checkpoint_capabilities",
+        ] {
+            let f = Fixture::new();
+            let mut journal = VersionedJournal::initialize(&f.dir).unwrap();
+            publish(&f.dir, &mut journal, f.replay(0, false).unwrap()).unwrap();
+            let bytes = f.env.to_canonical_bytes().unwrap();
+            journal.append_operation(&bytes, false).unwrap();
+            let old: DurableCheckpoint = read_json(&f.dir.join(CHECKPOINT_FILE)).unwrap();
+            let old_hash = old.generation_sha256.unwrap();
+            let fail = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(
+                publish_with_hook(&f.dir, &mut journal, f.replay(1, false).unwrap(), &fail,)
+                    .is_err()
+            );
+            assert!(f.dir.join(GENERATION_DIR).join(old_hash.as_str()).exists());
+            drop(journal);
+            let mut journal = VersionedJournal::open(&f.dir).unwrap();
+            let raw = fs::read(f.dir.join(CHECKPOINT_FILE)).unwrap();
+            let record: DurableCheckpoint = serde_json::from_slice(&raw).unwrap();
+            let published = matches!(
+                point,
+                "after_checkpoint_publish" | "after_checkpoint_capabilities"
+            );
+            assert_eq!(record.through, u64::from(published));
+            let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch).unwrap().unwrap();
+            assert_eq!(
+                checkpoint.verified().head().through_server_seq,
+                record.through
+            );
+            assert_eq!(receipts, record.receipts);
+            assert!(confirmed_from_checkpoint(&f.dir, &journal, &record).is_ok());
+            let can_author = cached_authoring(&f.dir, &record, &raw, &f.env.operation).is_ok();
+            assert_eq!(
+                can_author,
+                matches!(
+                    point,
+                    "after_checkpoint_chunks" | "after_checkpoint_capabilities"
+                )
+            );
+            publish(&f.dir, &mut journal, f.replay(1, false).unwrap()).unwrap();
+            assert_eq!(journal.acked_client_seq(), 1);
+            assert!(journal.pending().is_empty());
+            assert_eq!(journal.accepted()[0].op.bytes, bytes);
+            assert!(!f.dir.join(GENERATION_DIR).join(old_hash.as_str()).exists());
+            let (checkpoint, receipts) = restore_replay_cache(&f.dir, &f.epoch).unwrap().unwrap();
+            assert_eq!(checkpoint.verified().head().through_server_seq, 1);
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].envelope.as_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn corrupt_authoritative_generation_refuses_before_local_materialization() {
+        let f = ApplyFixture::new();
+        f.stage();
+        let record: DurableCheckpoint = read_json(&f.dir.join(CHECKPOINT_FILE)).unwrap();
+        let manifest = record.generation_sha256.unwrap();
+        let path = f.dir.join(GENERATION_DIR).join(manifest.as_str());
+        let original = fs::read(&path).unwrap();
+        let before = f.actual();
+        let journal = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+        fs::write(&path, b"damaged manifest").unwrap();
+        assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_err());
+        assert_eq!(f.actual(), before);
+        assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal);
+        assert!(!f.dir.join(VERSIONED_APPLY_FILE).exists());
+        fs::write(&path, original).unwrap();
+        assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_ok());
     }
 }
