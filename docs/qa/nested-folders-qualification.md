@@ -260,3 +260,36 @@ speculative paged reducers and browser bootstrap persistence unless the
 measured workload warrants them. Next prioritize migration reuse of the
 existing V1 verified baseline, large-genesis transfer and actual memory
 measurements. Device and production activation remain blocked.
+
+### NF.5S.1C migration baseline and endpoint binding
+
+A drained V1 epoch already verified and materialized by the V1 engine can
+use its locally confirmed baseline and a matching negotiated flat head
+to authorize folder metadata conversion. The migration no longer fetches
+genesis and replays the entire remote ledger merely to compare the same
+canonical snapshot. The existing drained-journal, confirmed-log, genesis,
+local snapshot, capability and maintenance checks remain under the sync
+lock. Genesis and snapshot digest checks stream their input. This change
+does not manufacture an exact replay index from a compacted V1 checkpoint;
+the first V2 catch-up still requires verified replay and retains its
+existing resource ceilings.
+
+Paired epochs use the stable server ID rather than an old address; a
+restored epoch without a URL can migrate and the final epoch records the
+verified endpoint. A public status check precedes credential use, followed
+by authenticated status and an identity recheck during migration. This
+uses the existing trusted-LAN control protocol, not cryptographic server
+authentication. URL-only QA/developer epochs still require the original
+URL. Legacy epochs acquiring a new server ID require complete retained
+canonical V1 history, contiguous per-replica sequences and matching
+remote envelope digests. A compacted history cannot prove that binding
+and refuses safely. The original epoch is retained until the final
+durable migration write; interrupted migration resumes the recorded
+binding. No production activation is introduced.
+
+This is partial NF.5S.1C: the conversion avoids the former remote replay
+ceiling, but local live-state memory and first V2 bootstrap remain
+unqualified. Existing production-paired unbound epochs with compacted
+history need a separately reviewed continuity or re-adoption path.
+Representative migration and subsequent synchronization, large genesis
+upload/download and B1–B6 performance qualification remain outstanding.

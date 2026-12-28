@@ -1,10 +1,13 @@
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use control_protocol::ServerId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sync_protocol::{
-    sha256_hex, LibraryId, ReplicaStateV1, Sha256Hex, SyncSnapshotV2, REPLICA_STATE_FILE,
+    snapshot_sha256, snapshot_v2_sha256, LibraryId, ReplicaStateV1, Sha256Hex, SyncSnapshotV2,
+    REPLICA_STATE_FILE,
 };
 
 use super::{
@@ -92,14 +95,24 @@ pub(crate) fn resume_drained_migration(root: &Path, dir: &Path) -> Result<SyncSt
     migrate_drained_epoch(root, dir, &intent.head)
 }
 
-pub(crate) fn verify_epoch_binding(root: &Path, epoch: &SyncStateV1) -> Result<(), String> {
+fn migrated_epoch(intent: &Intent) -> SyncStateV1 {
+    let mut expected = intent.epoch.clone();
+    expected.v = VERSIONED_EPOCH;
+    expected.server_id = intent.head.server_id;
+    expected.server_base_url = Some(intent.head.server_base_url.clone());
+    expected
+}
+
+pub(crate) fn migration_target_epoch(root: &Path) -> Result<SyncStateV1, String> {
     let intent: Intent = read_json(&marker(root))?;
-    let mut expected = intent.epoch;
-    if intent.v != 1 || expected.v != SYNC_STATE_VERSION {
+    if intent.v != 1 || intent.epoch.v != SYNC_STATE_VERSION {
         return Err("invalid versioned migration intent".into());
     }
-    expected.v = VERSIONED_EPOCH;
-    if &expected != epoch {
+    Ok(migrated_epoch(&intent))
+}
+
+pub(crate) fn verify_epoch_binding(root: &Path, epoch: &SyncStateV1) -> Result<(), String> {
+    if &migration_target_epoch(root)? != epoch {
         return Err("versioned epoch does not match migration intent".into());
     }
     Ok(())
@@ -115,20 +128,38 @@ pub(crate) fn initial_local_hash(
     let (state, through) = read_confirmed_state(dir, epoch.library_id)?;
     if through != intent.head.through_server_seq
         || state.snapshot.library_id != epoch.library_id
-        || sha256_hex(
-            &state
-                .snapshot
-                .to_canonical_bytes()
-                .map_err(|e| e.to_string())?,
-        ) != intent.head.snapshot_sha256
+        || snapshot_sha256(&state.snapshot).map_err(|e| e.to_string())?
+            != intent.head.snapshot_sha256
     {
         return Err("migrated baseline no longer matches the confirmed state".into());
     }
     let snapshot = SyncSnapshotV2::from_v1(state.snapshot).map_err(|e| e.to_string())?;
-    snapshot
-        .to_canonical_bytes()
-        .map(|bytes| sha256_hex(&bytes))
-        .map_err(|e| e.to_string())
+    snapshot_v2_sha256(&snapshot).map_err(|e| e.to_string())
+}
+
+pub(crate) fn genesis_digest(path: &Path) -> Result<Sha256Hex, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Sha256Hex::parse(&format!("{:x}", hash.finalize())).map_err(|e| e.to_string())
+}
+
+fn endpoint_matches(epoch: &SyncStateV1, head: &VerifiedFlatHead) -> bool {
+    match (epoch.server_id, head.server_id) {
+        (Some(old), Some(new)) => old == new,
+        (None, None) => epoch.server_base_url.as_deref().is_some_and(|url| {
+            !url.is_empty()
+                && url.trim_end_matches('/') == head.server_base_url.trim_end_matches('/')
+        }),
+        _ => false,
+    }
 }
 
 fn durable_dir(dir: &Path) -> Result<(), String> {
@@ -153,8 +184,11 @@ fn require_empty(dir: &Path, name: &str) -> Result<(), String> {
 fn verify_baseline(root: &Path, dir: &Path, intent: &Intent) -> Result<SyncStateV1, String> {
     let epoch: SyncStateV1 = read_json(&dir.join(STATE_FILE))?;
     let head = &intent.head;
-    let mut expected_epoch = intent.epoch.clone();
-    expected_epoch.v = epoch.v;
+    let expected_epoch = if epoch.v == VERSIONED_EPOCH {
+        migrated_epoch(intent)
+    } else {
+        intent.epoch.clone()
+    };
     if intent.v != 1
         || intent.epoch.v != SYNC_STATE_VERSION
         || !matches!(epoch.v, SYNC_STATE_VERSION | VERSIONED_EPOCH)
@@ -165,8 +199,9 @@ fn verify_baseline(root: &Path, dir: &Path, intent: &Intent) -> Result<SyncState
         || epoch.library_id != head.library_id
         || epoch.server_cursor != head.through_server_seq
         || epoch.genesis_sha256 != head.genesis_sha256
-        || epoch.server_id != head.server_id
-        || epoch.server_base_url.as_deref() != Some(head.server_base_url.as_str())
+        || head.server_base_url.is_empty()
+        || !(endpoint_matches(&intent.epoch, head)
+            || (intent.epoch.server_id.is_none() && head.server_id.is_some()))
         || !head.accept_nested_folders
     {
         return Err("migration requires the exact drained V1 epoch and verified flat head".into());
@@ -194,8 +229,7 @@ fn verify_baseline(root: &Path, dir: &Path, intent: &Intent) -> Result<SyncState
     if replica.replica_id != epoch.replica_id || identity.library_id != epoch.library_id {
         return Err("migration replica or library identity mismatch".into());
     }
-    let genesis = fs::read(dir.join(GENESIS_FILE)).map_err(|e| e.to_string())?;
-    if sha256_hex(&genesis) != epoch.genesis_sha256 {
+    if genesis_digest(&dir.join(GENESIS_FILE))? != epoch.genesis_sha256 {
         return Err("migration genesis hash mismatch".into());
     }
     if !dir.join(CONFIRMED_LOG_FILE).is_file() {
@@ -209,12 +243,7 @@ fn verify_baseline(root: &Path, dir: &Path, intent: &Intent) -> Result<SyncState
     confirmed.validate().map_err(|e| e.to_string())?;
     if through != epoch.server_cursor
         || confirmed.snapshot.library_id != epoch.library_id
-        || sha256_hex(
-            &confirmed
-                .snapshot
-                .to_canonical_bytes()
-                .map_err(|e| e.to_string())?,
-        ) != head.snapshot_sha256
+        || snapshot_sha256(&confirmed.snapshot).map_err(|e| e.to_string())? != head.snapshot_sha256
     {
         return Err("migration confirmed state does not match verified head".into());
     }
@@ -245,12 +274,7 @@ pub fn migrate_drained_epoch(
     migrate_with_hook(root, dir, head, &|_| Ok(()))
 }
 
-fn migrate_with_hook(
-    root: &Path,
-    dir: &Path,
-    head: &VerifiedFlatHead,
-    hook: &dyn Fn(&str) -> Result<(), String>,
-) -> Result<SyncStateV1, String> {
+fn migration_lock(root: &Path, dir: &Path) -> Result<File, String> {
     if !root.is_dir() || !dir.is_dir() || is_within(dir, root) || is_within(root, dir) {
         return Err("migration requires separate existing library and sync directories".into());
     }
@@ -262,6 +286,43 @@ fn migrate_with_hook(
         .open(dir.join(LOCK_FILE))
         .map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+pub(crate) fn migrate_authenticated(
+    root: &Path,
+    dir: &Path,
+    verify: impl FnOnce(&SyncStateV1) -> Result<VerifiedFlatHead, String>,
+) -> Result<SyncStateV1, String> {
+    let _lock = migration_lock(root, dir)?;
+    if migration_present(root)? {
+        return Err("resume existing migration before starting verification".into());
+    }
+    let epoch: SyncStateV1 = read_json(&dir.join(STATE_FILE))?;
+    if epoch.v != SYNC_STATE_VERSION {
+        return Err("migration requires a V1 sync epoch".into());
+    }
+    let head = verify(&epoch)?;
+    migrate_locked(root, dir, &head, true, &|_| Ok(()))
+}
+
+fn migrate_with_hook(
+    root: &Path,
+    dir: &Path,
+    head: &VerifiedFlatHead,
+    hook: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<SyncStateV1, String> {
+    let _lock = migration_lock(root, dir)?;
+    migrate_locked(root, dir, head, false, hook)
+}
+
+fn migrate_locked(
+    root: &Path,
+    dir: &Path,
+    head: &VerifiedFlatHead,
+    verified_binding: bool,
+    hook: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<SyncStateV1, String> {
     let intent = if migration_present(root)? {
         let intent: Intent = read_json(&marker(root))?;
         if &intent.head != head {
@@ -272,6 +333,11 @@ fn migrate_with_hook(
         let epoch: SyncStateV1 = read_json(&dir.join(STATE_FILE))?;
         if epoch.v != SYNC_STATE_VERSION {
             return Err("migration requires a V1 sync epoch".into());
+        }
+        if !endpoint_matches(&epoch, head)
+            && !(verified_binding && epoch.server_id.is_none() && head.server_id.is_some())
+        {
+            return Err("migration endpoint binding has not been verified".into());
         }
         let LocalFolders::V1(folders) = read_local(root, epoch.library_id)? else {
             return Err("migration refuses independently converted folder metadata".into());
@@ -292,7 +358,7 @@ fn migrate_with_hook(
     durable_dir(&root.join(SYNC_DIR))?;
     durable_dir(root)?;
     let hold = sync_verified::hold_authoring_for_maintenance(root)?;
-    let mut epoch = verify_baseline(root, dir, &intent)?;
+    let epoch = verify_baseline(root, dir, &intent)?;
     drop(hold);
     if epoch.v == VERSIONED_EPOCH {
         durable_dir(&root.join(FOLDERS_DIR))?;
@@ -306,7 +372,7 @@ fn migrate_with_hook(
     durable_dir(root)?;
     hook("after_folders")?;
     verify_baseline(root, dir, &intent)?;
-    epoch.v = VERSIONED_EPOCH;
+    let epoch = migrated_epoch(&intent);
     write_json(dir, STATE_FILE, &epoch)?;
     durable_dir(dir)?;
     hook("after_epoch")?;
@@ -318,6 +384,7 @@ mod tests {
     use std::time::Duration;
 
     use sync_engine::LibraryState;
+    use sync_protocol::sha256_hex;
 
     use super::*;
     use crate::folders::{read_folders, FolderStore};
@@ -506,6 +573,74 @@ mod tests {
             read_json::<SyncStateV1>(&f.dir.join(STATE_FILE)).unwrap(),
             f.epoch
         );
+    }
+
+    #[test]
+    fn adopted_epoch_with_no_url_and_address_change_preserve_identity() {
+        for old_url in [None, Some("http://127.0.0.1:1".to_owned())] {
+            let mut f = Fixture::new();
+            let server = ServerId::from_parts(1, &[1; 10]);
+            f.epoch.server_id = Some(server);
+            f.epoch.server_base_url = old_url;
+            write_json(&f.dir, STATE_FILE, &f.epoch).unwrap();
+            f.head.server_id = Some(server);
+            f.head.server_base_url = "http://127.0.0.1:2".into();
+            let mut wrong = f.head.clone();
+            wrong.server_id = Some(ServerId::from_parts(1, &[2; 10]));
+            assert!(migrate_drained_epoch(&f.root, &f.dir, &wrong).is_err());
+            wrong.server_id = None;
+            assert!(migrate_drained_epoch(&f.root, &f.dir, &wrong).is_err());
+            assert!(!migration_present(&f.root).unwrap());
+            let migrated = f.migrate().unwrap();
+            assert_eq!(migrated.server_id, Some(server));
+            assert_eq!(
+                migrated.server_base_url.as_deref(),
+                Some("http://127.0.0.1:2")
+            );
+            assert_eq!(migrated.replica_id, f.epoch.replica_id);
+            assert_eq!(migrated.library_id, f.epoch.library_id);
+            assert_eq!(migrated.genesis_sha256, f.epoch.genesis_sha256);
+            verify_epoch_binding(&f.root, &migrated).unwrap();
+            assert_eq!(f.migrate().unwrap(), migrated);
+            let journal = VersionedJournal::open(&f.dir).unwrap();
+            assert_eq!(journal.next_client_seq(), Some(1));
+        }
+    }
+
+    #[test]
+    fn new_server_binding_requires_verified_admission_and_survives_each_boundary() {
+        for point in ["after_intent", "after_folders", "after_epoch"] {
+            let f = Fixture::new();
+            let mut head = f.head.clone();
+            head.server_id = Some(ServerId::from_parts(1, &[3; 10]));
+            head.server_base_url = "http://127.0.0.1:2".into();
+            assert!(migrate_drained_epoch(&f.root, &f.dir, &head).is_err());
+            assert!(!migration_present(&f.root).unwrap());
+            let lock = migration_lock(&f.root, &f.dir).unwrap();
+            let hook = |at: &str| {
+                if at == point {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(migrate_locked(&f.root, &f.dir, &head, true, &hook).is_err());
+            drop(lock);
+            let intended = migration_target_epoch(&f.root).unwrap();
+            assert_eq!(intended.server_id, head.server_id);
+            assert_eq!(intended.replica_id, f.epoch.replica_id);
+            if point != "after_epoch" {
+                assert_eq!(
+                    read_json::<SyncStateV1>(&f.dir.join(STATE_FILE)).unwrap(),
+                    f.epoch
+                );
+            }
+            let actual = resume_drained_migration(&f.root, &f.dir).unwrap();
+            assert_eq!(actual, intended);
+            verify_epoch_binding(&f.root, &actual).unwrap();
+            assert_eq!(actual.acked_client_seq, f.epoch.acked_client_seq);
+            assert_eq!(actual.next_client_seq, f.epoch.next_client_seq);
+        }
     }
 
     #[test]
