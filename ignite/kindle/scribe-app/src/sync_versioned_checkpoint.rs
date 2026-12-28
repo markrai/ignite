@@ -4328,12 +4328,11 @@ mod tests {
             let first = f.env.to_canonical_bytes().unwrap();
             journal.append_operation(&first, false).unwrap();
             let journal_before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
-            let second = SyncEnvelopeV2::from_v1(Author::new(replica(2)).env(
-                SyncOperationV1::RenameFolder {
-                    folder_id: fd(1),
-                    title: "Remote rename".into(),
-                },
-            ))
+            let mut remote = Author::new(replica(2));
+            let second = SyncEnvelopeV2::from_v1(remote.env(SyncOperationV1::RenameFolder {
+                folder_id: fd(1),
+                title: "Remote rename".into(),
+            }))
             .unwrap();
             let flat = SyncSnapshotV1::parse(&f.genesis).unwrap();
             let final_state = LibraryStateV2::from_v1(LibraryState::genesis(flat).unwrap())
