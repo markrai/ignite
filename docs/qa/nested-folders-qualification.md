@@ -229,3 +229,34 @@ and publication still replaces all generation chunk rows. Durable
 provisional replay, incremental bounded WASM transfer, large-genesis
 onboarding and representative-scale qualification remain outstanding.
 Existing cumulative replay limits and production activation remain fenced.
+
+### NF.5S.1B native bootstrap staging and scope review
+
+For a held native epoch without a published checkpoint, initial replay
+can now persist provisional progress using the existing generation format.
+Only one staging generation is retained, in a separate disposable directory;
+the journal, verified checkpoint, authoring capabilities and apply records
+are not altered by staging. Save progress at coarse intervals (4,096
+operations or 16 MiB of replay traffic after the last save), not on each
+response. A restart resumes from the saved cursor for the identical
+authenticated target and epoch. Changed targets or corrupt provisional
+data restart verification from genesis; no authoritative state is discarded.
+The remaining cumulative replay byte budget survives restart. Promotion
+still requires final canonical verification and exact journal receipts.
+After successful publication, provisional components are removed.
+
+This is deliberately restricted to initial native catch-up under the
+existing journal lock. Normal suffix catch-up and the pre-migration V1
+verification path are unchanged. The original 32 MiB and 50,000 operation
+ceilings remain. The browser still needs bounded streaming WASM transfer;
+adding a second browser staging implementation before measuring that
+boundary would add persistence complexity without solving memory pressure.
+
+Reassess remaining work against the representative fixture rather than
+the number of intermediate format changes. Verified state, exact receipts,
+resource admission and safe first sync are release requirements. Avoid
+additional cache formats, per-operation checkpoints, Merkle redesign,
+speculative paged reducers and browser bootstrap persistence unless the
+measured workload warrants them. Next prioritize migration reuse of the
+existing V1 verified baseline, large-genesis transfer and actual memory
+measurements. Device and production activation remain blocked.

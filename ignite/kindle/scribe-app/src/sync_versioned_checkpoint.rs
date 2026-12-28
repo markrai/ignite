@@ -123,8 +123,8 @@ const GENERATION_DIR: &str = "versioned-replay-chunks";
 const GENERATION_LIMIT: usize = 16 * 1024 * 1024;
 const BOOTSTRAP_DIR: &str = "versioned-replay-staging";
 const BOOTSTRAP_FILE: &str = "progress.json";
-const BOOTSTRAP_INTERVAL: u64 = 1024;
-const BOOTSTRAP_BYTES: usize = 8 * 1024 * 1024;
+const BOOTSTRAP_INTERVAL: u64 = 4096;
+const BOOTSTRAP_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -366,13 +366,11 @@ fn restore_bootstrap(
         }
         let hash = &record.generation_sha256;
         let manifest = read_generation_chunk(&stage, hash, GENERATION_LIMIT)?;
-        let replay = ConfirmedReplay::restore_staging_generation(
-            &manifest,
-            hash,
-            target,
-            |hash, limit| read_generation_chunk(&stage, hash, limit),
-        )
-        .map_err(|e| e.to_string())?;
+        let replay =
+            ConfirmedReplay::restore_staging_generation(&manifest, hash, target, |hash, limit| {
+                read_generation_chunk(&stage, hash, limit)
+            })
+            .map_err(|e| e.to_string())?;
         if replay.through() != record.through {
             return Err("bootstrap staging cursor mismatch".into());
         }
@@ -452,11 +450,9 @@ fn fetch_with_bootstrap(
             .ok_or("versioned replay byte limit exceeded")?;
         Ok::<_, String>(bytes)
     };
-    let head: Head = serde_json::from_slice(&read(
-        &format!("{root}?protocol=2"),
-        &mut remaining,
-    )?)
-    .map_err(|e| e.to_string())?;
+    let raw = read(&format!("{root}?protocol=2"), &mut remaining)?;
+    let head: Head = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    drop(raw);
     validate_head(epoch, &head)?;
     let target = ConfirmedHead {
         library_id: head.library_id,
@@ -4322,5 +4318,176 @@ mod tests {
         assert!(!f.dir.join(VERSIONED_APPLY_FILE).exists());
         fs::write(&path, original).unwrap();
         assert!(apply_checkpoint(&f.root, &f.dir, f.device(), None).is_ok());
+    }
+
+    #[test]
+    fn interrupted_bootstrap_resumes_or_rebuilds_without_publishing_provisional_state() {
+        for corrupt in [false, true] {
+            let f = Fixture::new();
+            let mut journal = VersionedJournal::initialize(&f.dir).unwrap();
+            let first = f.env.to_canonical_bytes().unwrap();
+            journal.append_operation(&first, false).unwrap();
+            let journal_before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
+            let second = SyncEnvelopeV2::from_v1(Author::new(replica(2)).env(
+                SyncOperationV1::RenameFolder {
+                    folder_id: fd(1),
+                    title: "Remote rename".into(),
+                },
+            ))
+            .unwrap();
+            let flat = SyncSnapshotV1::parse(&f.genesis).unwrap();
+            let final_state = LibraryStateV2::from_v1(LibraryState::genesis(flat).unwrap())
+                .unwrap()
+                .apply(&f.env)
+                .unwrap()
+                .0
+                .apply(&second)
+                .unwrap()
+                .0;
+            let snapshot = final_state.snapshot().unwrap();
+            let id = f.epoch.library_id;
+            let root = format!("/v1/libraries/{id}");
+            let genesis_hash = &f.epoch.genesis_sha256;
+            let head = serde_json::to_vec(&serde_json::json!({
+                "library_id": id,
+                "genesis_sha256": genesis_hash,
+                "head_server_seq": 2,
+                "snapshot_sha256": snapshot_hash(&snapshot).unwrap(),
+                "protocol_version": 2,
+                "snapshot_version": 2,
+                "nested_folders_active": true,
+                "accept_nested_folders": true,
+                "accept_set_page_background": false,
+                "accept_replace_stroke_lineages": false
+            }))
+            .unwrap();
+            let genesis = format!(
+                r#"{{"library_id":"{id}","genesis_sha256":"{genesis_hash}","snapshot":{}}}"#,
+                std::str::from_utf8(&f.genesis).unwrap()
+            )
+            .into_bytes();
+            let tail = |seq: u64, envelope: &[u8]| {
+                format!(
+                    r#"{{"library_id":"{id}","head_server_seq":2,"operations":[{{"server_seq":{seq},"envelope":{}}}],"next_after":{seq}}}"#,
+                    std::str::from_utf8(envelope).unwrap()
+                )
+                .into_bytes()
+            };
+            let page_one = tail(1, &first);
+            let page_two = tail(2, &second.to_canonical_bytes().unwrap());
+            let first_path = format!("{root}/operations?protocol=2&after=0&limit=2");
+            let second_path = format!("{root}/operations?protocol=2&after=1&limit=1");
+            let head_path = format!("{root}?protocol=2");
+            let genesis_path = format!("{root}/genesis?protocol=2");
+            let interrupted = fetch_with_bootstrap(&f.epoch, Some(&f.dir), 1, |path, _| {
+                if path == head_path {
+                    Ok(head.clone())
+                } else if path == genesis_path {
+                    Ok(genesis.clone())
+                } else if path == first_path {
+                    Ok(page_one.clone())
+                } else {
+                    Err("interrupted".into())
+                }
+            });
+            assert!(interrupted.is_err());
+            assert!(!f.dir.join(CHECKPOINT_FILE).exists());
+            assert!(!f.dir.join(AUTHORING_FILE).exists());
+            assert!(restore_replay_cache(&f.dir, &f.epoch).unwrap().is_none());
+            assert_eq!(journal.acked_client_seq(), 0);
+            assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
+
+            let stage = f.dir.join(BOOTSTRAP_DIR);
+            let progress: BootstrapProgress = read_json(&stage.join(BOOTSTRAP_FILE)).unwrap();
+            assert_eq!(progress.through, 1);
+            assert_eq!(progress.receipts.len(), 1);
+            assert_eq!(progress.receipts[0].envelope.as_bytes(), first);
+            assert_eq!(
+                progress.remaining,
+                MAX_REPLAY_BYTES - head.len() - genesis.len() - page_one.len()
+            );
+            if corrupt {
+                fs::write(
+                    stage
+                        .join(GENERATION_DIR)
+                        .join(progress.generation_sha256.as_str()),
+                    b"corrupted staging manifest",
+                )
+                .unwrap();
+            }
+            drop(journal);
+            let mut journal = VersionedJournal::open(&f.dir).unwrap();
+            let mut requests = Vec::new();
+            let verified = fetch_with_bootstrap(&f.epoch, Some(&f.dir), 1, |path, limit| {
+                requests.push(path.to_owned());
+                if path == head_path {
+                    Ok(head.clone())
+                } else if path == genesis_path && corrupt {
+                    Ok(genesis.clone())
+                } else if path == first_path && corrupt {
+                    Ok(page_one.clone())
+                } else if path == second_path {
+                    if !corrupt {
+                        assert_eq!(limit, progress.remaining - head.len());
+                    }
+                    Ok(page_two.clone())
+                } else {
+                    Err("unexpected replay request".into())
+                }
+            })
+            .unwrap();
+            assert_eq!(requests.len(), if corrupt { 4 } else { 2 });
+            assert_eq!(verified.receipts, progress.receipts);
+            assert_eq!(
+                verified.checkpoint.verified().snapshot_bytes().unwrap(),
+                snapshot.to_canonical_bytes().unwrap()
+            );
+            assert_eq!(fs::read(f.dir.join(OUTBOX_FILE)).unwrap(), journal_before);
+            assert!(!f.dir.join(CHECKPOINT_FILE).exists());
+            publish(&f.dir, &mut journal, verified).unwrap();
+            assert_eq!(journal.acked_client_seq(), 1);
+            assert!(journal.pending().is_empty());
+            assert_eq!(journal.accepted()[0].op.bytes, first);
+            assert!(!stage.exists());
+            let (checkpoint, _) = restore_replay_cache(&f.dir, &f.epoch).unwrap().unwrap();
+            assert_eq!(checkpoint.verified().head().through_server_seq, 2);
+        }
+    }
+
+    #[test]
+    fn short_bootstrap_never_persists_provisional_generation() {
+        let f = Fixture::new();
+        let mut requests = Vec::new();
+        let head = serde_json::to_vec(&serde_json::json!({
+            "library_id": f.epoch.library_id,
+            "genesis_sha256": f.epoch.genesis_sha256,
+            "head_server_seq": 0,
+            "snapshot_sha256": f.epoch.genesis_sha256,
+            "protocol_version": 2,
+            "snapshot_version": 1,
+            "nested_folders_active": false,
+            "accept_nested_folders": true,
+            "accept_set_page_background": false,
+            "accept_replace_stroke_lineages": false
+        }))
+        .unwrap();
+        let verified = fetch_with_cache(&f.epoch, Some(&f.dir), |path, _| {
+            requests.push(path.to_owned());
+            if path.ends_with("/genesis?protocol=2") {
+                Ok(format!(
+                    r#"{{"library_id":"{}","genesis_sha256":"{}","snapshot":{}}}"#,
+                    f.epoch.library_id,
+                    f.epoch.genesis_sha256,
+                    std::str::from_utf8(&f.genesis).unwrap()
+                )
+                .into_bytes())
+            } else {
+                Ok(head.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(verified.checkpoint.verified().head().through_server_seq, 0);
+        assert!(!f.dir.join(BOOTSTRAP_DIR).exists());
     }
 }
