@@ -328,8 +328,17 @@ function sessionServer(b: ProtocolBridge, replicaId: string) {
         ...current.head, head_server_seq: rows.length, accept_nested_folders: gate,
       }));
     }
+    if (path === `${root}/genesis-transfer?protocol=2`) {
+      return new Response(JSON.stringify({
+        v: 1, library_id: LIB, genesis_sha256: initial.head.genesis_sha256,
+        byte_len: new TextEncoder().encode(initial.checkpoint.snapshot).byteLength,
+      }));
+    }
+    if (path === `${root}/genesis-transfer/0?protocol=2&sha256=${initial.head.genesis_sha256}`) {
+      return new Response(new TextEncoder().encode(initial.checkpoint.snapshot));
+    }
     if (path === `${root}/genesis?protocol=2`) {
-      return new Response(`{"library_id":"${LIB}","genesis_sha256":"${initial.head.genesis_sha256}","snapshot":${initial.checkpoint.snapshot}}`);
+      throw new Error("indexed genesis should be used");
     }
     if (init.method === "GET" && path.startsWith(`${root}/operations?protocol=2&`)) {
       const params = new URLSearchParams(path.split("?")[1]);
