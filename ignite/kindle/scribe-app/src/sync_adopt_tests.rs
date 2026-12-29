@@ -1744,7 +1744,14 @@ fn indexed_genesis_download_checks_identity_length_and_exact_digest() {
         byte_len: raw.len(),
     };
     let root = format!("/v1/libraries/{lib}/genesis-transfer");
-    for mode in ["valid", "truncated", "corrupt", "oversized", "wrong", "unauthorized"] {
+    for mode in [
+        "valid",
+        "truncated",
+        "corrupt",
+        "oversized",
+        "wrong",
+        "unauthorized",
+    ] {
         let mut requests = Vec::new();
         let result = download_genesis(&info, lib, |path, limit| {
             requests.push(path.to_owned());

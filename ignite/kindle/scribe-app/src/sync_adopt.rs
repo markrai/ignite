@@ -471,7 +471,10 @@ fn download_genesis(
 ) -> Result<Vec<u8>, AdoptError> {
     use AdoptErrorKind as K;
     if info.library_id != lib {
-        return Err(AdoptError::new(K::LibraryMismatch, "selected library mismatch"));
+        return Err(AdoptError::new(
+            K::LibraryMismatch,
+            "selected library mismatch",
+        ));
     }
     let root = format!("/v1/libraries/{lib}/genesis-transfer");
     let response = fetch(&root, MAX_SMALL_RESPONSE)?;
