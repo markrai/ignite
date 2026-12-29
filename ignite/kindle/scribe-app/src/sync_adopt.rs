@@ -61,6 +61,7 @@ use control_protocol::ServerId;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sync_engine::LibraryState;
+use sync_protocol::genesis_transfer::GenesisTransferInfo;
 use sync_protocol::{
     sha256_hex, snapshot_sha256, BackgroundRef, IdentityFileV1, LibraryId, PageId, Reconciled,
     ReplicaId, ReplicaStateV1, Sha256Hex, SyncSnapshotV1, IDENTITY_FILE_VERSION,
@@ -463,6 +464,81 @@ fn authenticated_server(endpoint: &str, credential: &str) -> Result<ServerId, Ad
     }
 }
 
+fn download_genesis(
+    info: &ServerLibraryInfo,
+    lib: LibraryId,
+    mut fetch: impl FnMut(&str, u64) -> Result<(u16, Vec<u8>), AdoptError>,
+) -> Result<Vec<u8>, AdoptError> {
+    use AdoptErrorKind as K;
+    if info.library_id != lib {
+        return Err(AdoptError::new(K::LibraryMismatch, "selected library mismatch"));
+    }
+    let root = format!("/v1/libraries/{lib}/genesis-transfer");
+    let response = fetch(&root, MAX_SMALL_RESPONSE)?;
+    if !matches!(response.0, 404 | 405) {
+        let raw = expect_ok(&root, response)?;
+        let meta: GenesisTransferInfo = serde_json::from_slice(&raw)
+            .map_err(|e| AdoptError::new(K::InvalidSnapshot, e.to_string()))?;
+        if meta.library_id != lib || meta.genesis_sha256 != info.genesis_sha256 {
+            return Err(AdoptError::new(K::GenesisMismatch, "genesis transfer identity mismatch"));
+        }
+        let count = meta.chunk_count()
+            .map_err(|e| AdoptError::new(K::Unsupported, e))?;
+        if meta.byte_len as u64 > MAX_GENESIS_RESPONSE - MAX_SMALL_RESPONSE {
+            return Err(AdoptError::new(K::Unsupported, "genesis exceeds adoption size limit"));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(meta.byte_len)
+            .map_err(|e| AdoptError::new(K::Unsupported, e.to_string()))?;
+        for index in 0..count {
+            let len = meta.chunk_len(index)
+                .map_err(|e| AdoptError::new(K::Unsupported, e))?;
+            let path = format!("{root}/{index}?sha256={}", meta.genesis_sha256);
+            let chunk = expect_ok(&path, fetch(&path, len as u64)?)?;
+            if chunk.len() != len {
+                return Err(AdoptError::new(K::InvalidSnapshot, "genesis chunk length mismatch"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if sha256_hex(&bytes) != info.genesis_sha256 {
+            return Err(AdoptError::new(K::GenesisMismatch, "genesis transfer digest mismatch"));
+        }
+        return Ok(bytes);
+    }
+    #[derive(Deserialize)]
+    struct GenesisDoc<'a> {
+        library_id: LibraryId,
+        genesis_sha256: Sha256Hex,
+        #[serde(borrow)]
+        snapshot: &'a RawValue,
+    }
+    let path = format!("/v1/libraries/{lib}/genesis");
+    let mut raw = expect_ok(
+        &path,
+        fetch(&path, MAX_GENESIS_RESPONSE)?,
+    )?;
+    let (genesis_library_id, genesis_sha256, range) = {
+        let doc: GenesisDoc<'_> = serde_json::from_slice(&raw).map_err(|e| {
+            AdoptError::new(AdoptErrorKind::InvalidSnapshot, format!("{path}: {e}"))
+        })?;
+        let inner = doc.snapshot.get().as_bytes();
+        let start = inner.as_ptr() as usize - raw.as_ptr() as usize;
+        (
+            doc.library_id,
+            doc.genesis_sha256,
+            start..start + inner.len(),
+        )
+    };
+    // The snapshot's exact bytes, cut out of the response buffer in place (no second copy).
+    raw.truncate(range.end);
+    raw.drain(..range.start);
+    if genesis_library_id != lib || genesis_sha256 != info.genesis_sha256 {
+        return Err(AdoptError::new(K::GenesisMismatch, "legacy genesis identity mismatch"));
+    }
+    Ok(raw)
+}
+
+
 /// Fetch and verify everything adoption needs from the paired server at `endpoint`. The server
 /// identity is checked before and after the downloads (the same credential, the same server).
 pub fn fetch_adoption_source(
@@ -485,41 +561,16 @@ pub fn fetch_adoption_source(
     let raw = expect_ok(&path, get(endpoint, credential, &path, MAX_SMALL_RESPONSE)?)?;
     let info: ServerLibraryInfo = serde_json::from_slice(&raw)
         .map_err(|e| AdoptError::new(AdoptErrorKind::Unreachable, format!("{path}: {e}")))?;
-    #[derive(Deserialize)]
-    struct GenesisDoc<'a> {
-        library_id: LibraryId,
-        genesis_sha256: Sha256Hex,
-        #[serde(borrow)]
-        snapshot: &'a RawValue,
-    }
-    let path = format!("/v1/libraries/{lib}/genesis");
-    let mut raw = expect_ok(
-        &path,
-        get(endpoint, credential, &path, MAX_GENESIS_RESPONSE)?,
-    )?;
-    let (genesis_library_id, genesis_sha256, range) = {
-        let doc: GenesisDoc<'_> = serde_json::from_slice(&raw).map_err(|e| {
-            AdoptError::new(AdoptErrorKind::InvalidSnapshot, format!("{path}: {e}"))
-        })?;
-        let inner = doc.snapshot.get().as_bytes();
-        let start = inner.as_ptr() as usize - raw.as_ptr() as usize;
-        (
-            doc.library_id,
-            doc.genesis_sha256,
-            start..start + inner.len(),
-        )
-    };
-    // The snapshot's exact bytes, cut out of the response buffer in place (no second copy).
-    raw.truncate(range.end);
-    raw.drain(..range.start);
-    let snapshot_bytes = raw;
+    let snapshot_bytes = download_genesis(&info, target.library_id, |path, max| {
+        get(endpoint, credential, path, max)
+    })?;
     let mut blob_error = None;
     let verified = VerifiedGenesis::verify_with(
         target,
         first,
         &info,
-        genesis_library_id,
-        &genesis_sha256,
+        info.library_id,
+        &info.genesis_sha256,
         snapshot_bytes,
         &mut |sha| {
             let path = format!("/v1/blobs/{sha}");

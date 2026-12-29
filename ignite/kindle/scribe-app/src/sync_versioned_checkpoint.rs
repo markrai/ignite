@@ -499,19 +499,39 @@ fn fetch_with_bootstrap(
             (replay, record.receipts, record.legacy_client)
         }
         (None, None) => {
-            let raw = read(&format!("{root}/genesis?protocol=2"), &mut remaining)?;
-            let genesis: Genesis<'_> = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-            if genesis.library_id != epoch.library_id
-                || genesis.genesis_sha256 != epoch.genesis_sha256
-            {
-                return Err("versioned genesis identity mismatch".into());
-            }
-            (
-                ConfirmedReplay::new(target.clone(), genesis.snapshot.get().as_bytes())
-                    .map_err(|e| e.to_string())?,
-                Vec::new(),
-                0,
-            )
+            let local = dir.map(|dir| dir.join(GENESIS_FILE));
+            let replay = match local.as_deref().map(fs::symlink_metadata) {
+                Some(Ok(metadata)) => {
+                    if !metadata.is_file() || metadata.len() > remaining as u64 {
+                        return Err("local genesis exceeds replay budget or is not a file".into());
+                    }
+                    let mut bytes = Vec::new();
+                    fs::File::open(local.as_ref().unwrap())
+                        .map_err(|e| e.to_string())?
+                        .take(remaining as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| e.to_string())?;
+                    remaining = remaining.checked_sub(bytes.len())
+                        .ok_or("versioned replay byte limit exceeded")?;
+                    ConfirmedReplay::new(target.clone(), &bytes).map_err(|e| e.to_string())?
+                }
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e.to_string());
+                }
+                _ => {
+                    let raw = read(&format!("{root}/genesis?protocol=2"), &mut remaining)?;
+                    let genesis: Genesis<'_> =
+                        serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                    if genesis.library_id != epoch.library_id
+                        || genesis.genesis_sha256 != epoch.genesis_sha256
+                    {
+                        return Err("versioned genesis identity mismatch".into());
+                    }
+                    ConfirmedReplay::new(target.clone(), genesis.snapshot.get().as_bytes())
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            (replay, Vec::new(), 0)
         }
     };
     let mut staged_through = replay.through();
