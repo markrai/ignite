@@ -1214,7 +1214,8 @@ fn replace_stroke_lineages_is_not_accepted_on_this_server() {
 #[test]
 fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges() {
     use sync_protocol::genesis_transfer::{
-        GenesisTransferCapability, GenesisTransferInfo, GenesisTransferManifest, GENESIS_CHUNK_BYTES,
+        GenesisTransferCapability, GenesisTransferInfo, GenesisTransferManifest,
+        GENESIS_CHUNK_BYTES,
     };
     use sync_protocol::{sha256_hex, BackgroundRef};
 
@@ -1230,7 +1231,8 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
     let page = &mut snapshot.notebooks[0].pages[0];
     for i in 0..24 {
         let id = sk(10_000 + i);
-        page.strokes.push(line(id, id, (10.0, 20.0), (900.0, 2000.0), 10_000, true));
+        page.strokes
+            .push(line(id, id, (10.0, 20.0), (900.0, 2000.0), 10_000, true));
     }
     let raw = snapshot.to_canonical_bytes().unwrap();
     assert!(raw.len() > 4 * 1024 * 1024);
@@ -1251,7 +1253,12 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
         chunks: raw.chunks(GENESIS_CHUNK_BYTES).map(sha256_hex).collect(),
     };
     let publish = |manifest: &GenesisTransferManifest| {
-        http.call("POST", "/v1/genesis-transfer", Some(&serde_json::to_vec(manifest).unwrap())).0
+        http.call(
+            "POST",
+            "/v1/genesis-transfer",
+            Some(&serde_json::to_vec(manifest).unwrap()),
+        )
+        .0
     };
     let root = format!("/v1/libraries/{lib}/genesis-transfer");
     assert_eq!(publish(&manifest), 422);
@@ -1271,14 +1278,18 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
     wrong.info.genesis_sha256 = sha256_hex(b"wrong");
     assert_eq!(publish(&wrong), 400);
     wrong = manifest.clone();
-    wrong.info.library_id = sync_protocol::LibraryId::parse("00000000-0000-7000-8000-000000000001").unwrap();
+    wrong.info.library_id =
+        sync_protocol::LibraryId::parse("00000000-0000-7000-8000-000000000001").unwrap();
     assert_eq!(publish(&wrong), 400);
     assert_eq!(http.call("GET", &root, None).0, 404);
     assert_eq!(publish(&manifest), 201);
     assert_eq!(publish(&manifest), 200);
     let (status, metadata) = http.call("GET", &root, None);
     assert_eq!(status, 200);
-    assert_eq!(serde_json::from_slice::<GenesisTransferInfo>(&metadata).unwrap(), manifest.info);
+    assert_eq!(
+        serde_json::from_slice::<GenesisTransferInfo>(&metadata).unwrap(),
+        manifest.info
+    );
     let mut reconstructed = Vec::new();
     for (index, expected) in raw.chunks(GENESIS_CHUNK_BYTES).enumerate() {
         let path = format!("{root}/{index}?sha256={}", manifest.info.genesis_sha256);
@@ -1289,9 +1300,21 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
         reconstructed.extend(bytes);
     }
     assert_eq!(reconstructed, raw);
-    let out_of_range = format!("{root}/{}?sha256={}", manifest.chunks.len(), manifest.info.genesis_sha256);
+    let out_of_range = format!(
+        "{root}/{}?sha256={}",
+        manifest.chunks.len(),
+        manifest.info.genesis_sha256
+    );
     assert_eq!(http.call("GET", &out_of_range, None).0, 400);
-    assert_eq!(http.call("GET", &format!("{root}/0?sha256={}", sha256_hex(b"wrong")), None).0, 409);
+    assert_eq!(
+        http.call(
+            "GET",
+            &format!("{root}/0?sha256={}", sha256_hex(b"wrong")),
+            None
+        )
+        .0,
+        409
+    );
     assert!(server.store.verify_replay(&lib).unwrap());
     drop(server);
     let _ = std::fs::remove_dir_all(dir);

@@ -921,46 +921,64 @@ impl Store {
         read_genesis(&self.conn()?, lib)
     }
 
-    pub fn bootstrap_transfer(
-        &self,
-        manifest: &GenesisTransferManifest,
-    ) -> R<(LibraryInfo, bool)> {
-        manifest.validate().map_err(|e| StoreError::bad("invalid_transfer", e))?;
-        let _transfer = self.genesis_transfer.lock().map_err(|_| {
-            StoreError::Internal("genesis transfer lock poisoned".into())
-        })?;
+    pub fn bootstrap_transfer(&self, manifest: &GenesisTransferManifest) -> R<(LibraryInfo, bool)> {
+        manifest
+            .validate()
+            .map_err(|e| StoreError::bad("invalid_transfer", e))?;
+        let _transfer = self
+            .genesis_transfer
+            .lock()
+            .map_err(|_| StoreError::Internal("genesis transfer lock poisoned".into()))?;
         let mut raw = Vec::new();
         raw.try_reserve_exact(manifest.info.byte_len)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         for (index, hash) in manifest.chunks.iter().enumerate() {
-            let len = manifest.info.chunk_len(index)
+            let len = manifest
+                .info
+                .chunk_len(index)
                 .map_err(|e| StoreError::bad("invalid_transfer", e))?;
             let bytes = self.read_genesis_transfer_blob(hash, len)?;
             raw.extend_from_slice(&bytes);
         }
         if sha256_hex(&raw) != manifest.info.genesis_sha256 {
-            return Err(StoreError::bad("genesis_digest_mismatch", "assembled genesis digest mismatch"));
+            return Err(StoreError::bad(
+                "genesis_digest_mismatch",
+                "assembled genesis digest mismatch",
+            ));
         }
         let prepared = prepare_genesis(&raw)?;
         if prepared.snap.library_id != manifest.info.library_id {
-            return Err(StoreError::bad("wrong_library", "genesis transfer library mismatch"));
+            return Err(StoreError::bad(
+                "wrong_library",
+                "genesis transfer library mismatch",
+            ));
         }
         self.bootstrap_prepared(
-            &raw, prepared.snap, prepared.history, prepared.sha, prepared.lib,
+            &raw,
+            prepared.snap,
+            prepared.history,
+            prepared.sha,
+            prepared.lib,
         )
     }
 
     fn read_genesis_transfer_blob(&self, hash: &Sha256Hex, len: usize) -> R<Vec<u8>> {
-        let indexed: Option<i64> = self.conn()?.query_row(
-            "SELECT byte_len FROM blobs WHERE sha256 = ?1",
-            [hash.as_str()],
-            |row| row.get(0),
-        ).optional()?;
+        let indexed: Option<i64> = self
+            .conn()?
+            .query_row(
+                "SELECT byte_len FROM blobs WHERE sha256 = ?1",
+                [hash.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
         if indexed.is_none() {
             return Err(StoreError::MissingBlobs(vec![hash.to_string()]));
         }
         if indexed != Some(len as i64) {
-            return Err(StoreError::bad("invalid_transfer", "genesis chunk length mismatch"));
+            return Err(StoreError::bad(
+                "invalid_transfer",
+                "genesis chunk length mismatch",
+            ));
         }
         let path = self.blob_path(hash);
         let file = File::open(&path).map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -997,9 +1015,14 @@ impl Store {
         let tx = conn.transaction()?;
         let info = read_genesis_transfer_info(&tx, lib, versioned)?;
         if info.genesis_sha256 != *digest {
-            return Err(StoreError::conflict("genesis_conflict", "genesis transfer digest changed"));
+            return Err(StoreError::conflict(
+                "genesis_conflict",
+                "genesis transfer digest changed",
+            ));
         }
-        let len = info.chunk_len(index).map_err(|e| StoreError::bad("invalid_transfer", e))?;
+        let len = info
+            .chunk_len(index)
+            .map_err(|e| StoreError::bad("invalid_transfer", e))?;
         let offset = index * GENESIS_CHUNK_BYTES + 1;
         let bytes: Vec<u8> = tx.query_row(
             "SELECT substr(genesis_bytes, ?2, ?3) FROM libraries WHERE library_id = ?1",
@@ -1007,7 +1030,9 @@ impl Store {
             |row| row.get(0),
         )?;
         if bytes.len() != len {
-            return Err(StoreError::Internal("genesis transfer chunk length changed".into()));
+            return Err(StoreError::Internal(
+                "genesis transfer chunk length changed".into(),
+            ));
         }
         Ok(bytes)
     }
@@ -1638,7 +1663,10 @@ fn canonical_genesis_matches(snapshot: &SyncSnapshotV1, raw: &[u8]) -> R<bool> {
         }
     }
 
-    let mut compare = Compare { remaining: raw, equal: true };
+    let mut compare = Compare {
+        remaining: raw,
+        equal: true,
+    };
     serde_json::to_writer(&mut compare, snapshot)
         .map_err(|e| StoreError::Internal(e.to_string()))?;
     Ok(compare.equal && compare.remaining.is_empty())
@@ -1661,8 +1689,7 @@ fn prepare_genesis(raw: &[u8]) -> R<PreparedGenesis> {
             "genesis must be the canonical SyncSnapshotV1 bytes",
         ));
     }
-    let state =
-        LibraryState::genesis(snap).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
+    let state = LibraryState::genesis(snap).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
     let history = state
         .history
         .to_canonical_bytes()
@@ -2026,18 +2053,22 @@ fn read_genesis_transfer_info(
     if !versioned {
         require_flat(conn, &lib.to_string())?;
     }
-    let (sha, len): (String, i64) = conn.query_row(
-        "SELECT genesis_sha256, length(genesis_bytes) FROM libraries WHERE library_id = ?1",
-        [lib.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?.ok_or_else(|| StoreError::not_found("unknown_library", lib))?;
+    let (sha, len): (String, i64) = conn
+        .query_row(
+            "SELECT genesis_sha256, length(genesis_bytes) FROM libraries WHERE library_id = ?1",
+            [lib.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::not_found("unknown_library", lib))?;
     let info = GenesisTransferInfo {
         v: 1,
         library_id: lib,
-        genesis_sha256: Sha256Hex::parse(&sha).map_err(StoreError::Internal)?,
+        genesis_sha256: Sha256Hex::parse(&sha).map_err(|e| StoreError::Internal(e.to_string()))?,
         byte_len: usize::try_from(len).map_err(|e| StoreError::Internal(e.to_string()))?,
     };
-    info.chunk_count().map_err(|e| StoreError::bad("invalid_transfer", e))?;
+    info.chunk_count()
+        .map_err(|e| StoreError::bad("invalid_transfer", e))?;
     Ok(info)
 }
 
