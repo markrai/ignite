@@ -65,7 +65,7 @@ describe("negotiated confirmed catch-up", () => {
 
 describe("indexed genesis download", () => {
   const chunkSize = 1024 * 1024;
-  const raw = '{"v":1,"title":"' + "a".repeat(chunkSize - 16) + '🖋️"}';
+  const raw = '{"v":1,"title":"' + "a".repeat(chunkSize - 17) + '🖋️"}';
   const bytes = new TextEncoder().encode(raw);
 
   function indexed(mode: "valid" | "short" | "long" | "wrong" | "oversized" | "unauthorized") {

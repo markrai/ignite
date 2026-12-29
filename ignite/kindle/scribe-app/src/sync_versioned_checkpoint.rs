@@ -511,7 +511,8 @@ fn fetch_with_bootstrap(
                         .take(remaining as u64 + 1)
                         .read_to_end(&mut bytes)
                         .map_err(|e| e.to_string())?;
-                    remaining = remaining.checked_sub(bytes.len())
+                    remaining = remaining
+                        .checked_sub(bytes.len())
                         .ok_or("versioned replay byte limit exceeded")?;
                     ConfirmedReplay::new(target.clone(), &bytes).map_err(|e| e.to_string())?
                 }
@@ -4774,5 +4775,51 @@ mod tests {
                 .through_server_seq,
             epoch.server_cursor
         );
+    }
+
+    #[test]
+    fn retained_genesis_is_verified_locally_without_a_download() {
+        let f = Fixture::new();
+        let path = f.dir.join(GENESIS_FILE);
+        fs::write(&path, &f.genesis).unwrap();
+        let head = serde_json::to_vec(&serde_json::json!({
+            "library_id": f.epoch.library_id,
+            "genesis_sha256": f.epoch.genesis_sha256,
+            "head_server_seq": 0,
+            "snapshot_sha256": f.epoch.genesis_sha256,
+            "protocol_version": 2,
+            "snapshot_version": 1,
+            "nested_folders_active": false,
+            "accept_nested_folders": true,
+            "accept_set_page_background": false,
+            "accept_replace_stroke_lineages": false
+        }))
+        .unwrap();
+        let mut requests = Vec::new();
+        let verified = fetch_with_cache(&f.epoch, Some(&f.dir), |path, _| {
+            requests.push(path.to_owned());
+            assert_eq!(
+                path,
+                format!("/v1/libraries/{}?protocol=2", f.epoch.library_id)
+            );
+            Ok(head.clone())
+        })
+        .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            verified.checkpoint.verified().snapshot_bytes().unwrap(),
+            f.genesis
+        );
+        fs::write(&path, b"damaged genesis").unwrap();
+        assert!(fetch_with_cache(&f.epoch, Some(&f.dir), |path, _| {
+            assert_eq!(
+                path,
+                format!("/v1/libraries/{}?protocol=2", f.epoch.library_id)
+            );
+            Ok(head.clone())
+        })
+        .is_err());
+        assert!(!f.dir.join(CHECKPOINT_FILE).exists());
+        assert!(!f.dir.join(AUTHORING_FILE).exists());
     }
 }

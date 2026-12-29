@@ -323,3 +323,29 @@ but native restore and Web onboarding have not been wired to use them.
 Client live-state memory, lifetime operation ceilings, resumed download
 and representative-scale qualification remain outstanding. No production
 activation or device action is authorized.
+
+### NF.5S.1D indexed genesis download consumers
+
+Kindle V1 library adoption and Web V2 replica bootstrap consume the
+negotiated genesis metadata and digest-bound indexed download endpoints.
+Each response is bounded to its exact expected size; metadata identity,
+length and the existing canonical genesis verification must all match.
+Older servers may fall back to the original GET only on a missing or
+unsupported route (404/405), not on malformed metadata, authentication
+failure, corrupted bytes or a failed chunk request. Browser decoding
+preserves exact UTF-8 even when a code point crosses a chunk boundary.
+The existing Rust replay verifier remains the authority for the browser.
+
+Held native replay reuses the retained local genesis where available,
+checking its exact digest and canonical state using ConfirmedReplay.
+An invalid retained genesis is refused rather than silently replaced.
+Local genesis bytes still count against the existing replay byte budget.
+Normal verified suffix catch-up does not request genesis metadata or data.
+
+The existing adoption size limit (128 MiB raw for indexed downloads),
+Web and native replay budgets and lifetime operation ceilings are unchanged.
+Both fresh download consumers still assemble the complete genesis in
+memory before verification. This change does not establish a qualified
+maximum library size or implement persistent download resumption.
+Representative-scale measurement and replay ceiling remediation remain
+the next release blockers; no production activation is introduced.

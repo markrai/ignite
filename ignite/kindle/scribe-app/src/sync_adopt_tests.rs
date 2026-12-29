@@ -1728,3 +1728,92 @@ fn cancellation_and_low_storage_refuse_before_the_commit_and_remove_staging() {
 
 #[path = "restore_flow_tests.rs"]
 mod flow;
+
+#[test]
+fn indexed_genesis_download_checks_identity_length_and_exact_digest() {
+    use sync_protocol::genesis_transfer::GENESIS_CHUNK_BYTES;
+
+    let lib = new_library_id();
+    let raw = vec![b'a'; GENESIS_CHUNK_BYTES + 17];
+    let hash = sha256_hex(&raw);
+    let info = info_for(lib, &hash, 0);
+    let meta = GenesisTransferInfo {
+        v: 1,
+        library_id: lib,
+        genesis_sha256: hash.clone(),
+        byte_len: raw.len(),
+    };
+    let root = format!("/v1/libraries/{lib}/genesis-transfer");
+    for mode in ["valid", "truncated", "corrupt", "oversized", "wrong", "unauthorized"] {
+        let mut requests = Vec::new();
+        let result = download_genesis(&info, lib, |path, limit| {
+            requests.push(path.to_owned());
+            if path == root {
+                assert_eq!(limit, MAX_SMALL_RESPONSE);
+                if mode == "unauthorized" {
+                    return Ok((401, Vec::new()));
+                }
+                let mut metadata = meta.clone();
+                if mode == "wrong" {
+                    metadata.genesis_sha256 = sha256_hex(b"other");
+                }
+                if mode == "oversized" {
+                    metadata.byte_len = MAX_GENESIS_RESPONSE as usize + 1;
+                }
+                return Ok((200, serde_json::to_vec(&metadata).unwrap()));
+            }
+            let index = if path == format!("{root}/0?sha256={hash}") {
+                0
+            } else if path == format!("{root}/1?sha256={hash}") {
+                1
+            } else {
+                panic!("unexpected genesis request {path}");
+            };
+            let mut chunk = raw.chunks(GENESIS_CHUNK_BYTES).nth(index).unwrap().to_vec();
+            assert_eq!(limit, chunk.len() as u64);
+            if mode == "truncated" {
+                chunk.pop();
+            }
+            if mode == "corrupt" {
+                chunk[0] ^= 1;
+            }
+            Ok((200, chunk))
+        });
+        if mode == "valid" {
+            assert_eq!(result.unwrap(), raw);
+            assert_eq!(requests.len(), 3);
+        } else {
+            assert!(result.is_err(), "{mode}");
+            assert!(requests.iter().all(|path| path.starts_with(&root)));
+        }
+    }
+}
+
+#[test]
+fn old_server_genesis_fallback_preserves_the_exact_snapshot_bytes() {
+    let lib = new_library_id();
+    let (bytes, _) = synthetic_genesis(lib);
+    let hash = sha256_hex(&bytes);
+    let info = info_for(lib, &hash, 0);
+    let mut requests = Vec::new();
+    let actual = download_genesis(&info, lib, |path, limit| {
+        requests.push(path.to_owned());
+        if path.ends_with("/genesis-transfer") {
+            Ok((404, Vec::new()))
+        } else {
+            assert_eq!(path, format!("/v1/libraries/{lib}/genesis"));
+            assert_eq!(limit, MAX_GENESIS_RESPONSE);
+            Ok((
+                200,
+                format!(
+                    r#"{{"library_id":"{lib}","genesis_sha256":"{hash}","snapshot":{}}}"#,
+                    std::str::from_utf8(&bytes).unwrap()
+                )
+                .into_bytes(),
+            ))
+        }
+    })
+    .unwrap();
+    assert_eq!(actual, bytes);
+    assert_eq!(requests.len(), 2);
+}

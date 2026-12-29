@@ -480,28 +480,43 @@ fn download_genesis(
         let meta: GenesisTransferInfo = serde_json::from_slice(&raw)
             .map_err(|e| AdoptError::new(K::InvalidSnapshot, e.to_string()))?;
         if meta.library_id != lib || meta.genesis_sha256 != info.genesis_sha256 {
-            return Err(AdoptError::new(K::GenesisMismatch, "genesis transfer identity mismatch"));
+            return Err(AdoptError::new(
+                K::GenesisMismatch,
+                "genesis transfer identity mismatch",
+            ));
         }
-        let count = meta.chunk_count()
+        let count = meta
+            .chunk_count()
             .map_err(|e| AdoptError::new(K::Unsupported, e))?;
         if meta.byte_len as u64 > MAX_GENESIS_RESPONSE - MAX_SMALL_RESPONSE {
-            return Err(AdoptError::new(K::Unsupported, "genesis exceeds adoption size limit"));
+            return Err(AdoptError::new(
+                K::Unsupported,
+                "genesis exceeds adoption size limit",
+            ));
         }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(meta.byte_len)
+        bytes
+            .try_reserve_exact(meta.byte_len)
             .map_err(|e| AdoptError::new(K::Unsupported, e.to_string()))?;
         for index in 0..count {
-            let len = meta.chunk_len(index)
+            let len = meta
+                .chunk_len(index)
                 .map_err(|e| AdoptError::new(K::Unsupported, e))?;
             let path = format!("{root}/{index}?sha256={}", meta.genesis_sha256);
             let chunk = expect_ok(&path, fetch(&path, len as u64)?)?;
             if chunk.len() != len {
-                return Err(AdoptError::new(K::InvalidSnapshot, "genesis chunk length mismatch"));
+                return Err(AdoptError::new(
+                    K::InvalidSnapshot,
+                    "genesis chunk length mismatch",
+                ));
             }
             bytes.extend_from_slice(&chunk);
         }
         if sha256_hex(&bytes) != info.genesis_sha256 {
-            return Err(AdoptError::new(K::GenesisMismatch, "genesis transfer digest mismatch"));
+            return Err(AdoptError::new(
+                K::GenesisMismatch,
+                "genesis transfer digest mismatch",
+            ));
         }
         return Ok(bytes);
     }
@@ -513,10 +528,7 @@ fn download_genesis(
         snapshot: &'a RawValue,
     }
     let path = format!("/v1/libraries/{lib}/genesis");
-    let mut raw = expect_ok(
-        &path,
-        fetch(&path, MAX_GENESIS_RESPONSE)?,
-    )?;
+    let mut raw = expect_ok(&path, fetch(&path, MAX_GENESIS_RESPONSE)?)?;
     let (genesis_library_id, genesis_sha256, range) = {
         let doc: GenesisDoc<'_> = serde_json::from_slice(&raw).map_err(|e| {
             AdoptError::new(AdoptErrorKind::InvalidSnapshot, format!("{path}: {e}"))
@@ -533,11 +545,13 @@ fn download_genesis(
     raw.truncate(range.end);
     raw.drain(..range.start);
     if genesis_library_id != lib || genesis_sha256 != info.genesis_sha256 {
-        return Err(AdoptError::new(K::GenesisMismatch, "legacy genesis identity mismatch"));
+        return Err(AdoptError::new(
+            K::GenesisMismatch,
+            "legacy genesis identity mismatch",
+        ));
     }
     Ok(raw)
 }
-
 
 /// Fetch and verify everything adoption needs from the paired server at `endpoint`. The server
 /// identity is checked before and after the downloads (the same credential, the same server).
