@@ -1628,3 +1628,33 @@ fn upload_batch_limits_include_wrapper_and_never_silently_strand_an_operation() 
         Ok(batch) if batch.is_empty()
     ));
 }
+
+#[test]
+fn oversized_initial_library_uses_chunk_transfer_and_preserves_genesis_bytes() {
+    let srv = server("large-genesis");
+    let e = env("large-genesis");
+    let points: Vec<(f32, f32)> = (0..10_000)
+        .map(|i| (100.0 + i as f32 * 0.731, 150.0 + i as f32 * 0.617))
+        .collect();
+    for _ in 0..24 {
+        append_stroke(&e.lib, "notebook-1", "page-1", &points);
+    }
+    write_config(&e.sync, &srv.url(), &srv.token, false);
+    let s = OutboundSync::open(&e.lib, &e.sync).unwrap();
+    let lid = library_id(&e.sync);
+    let path = e.sync.join(GENESIS_FILE);
+    assert!(fs::metadata(&path).unwrap().len() > LEGACY_GENESIS_MAX_BYTES as u64);
+    let digest = sha256_hex(&fs::read(&path).unwrap());
+    s.kick();
+    wait_until("large genesis upload", Duration::from_secs(60), || {
+        s.state().genesis_uploaded || s.fault().is_some()
+    });
+    assert!(s.fault().is_none(), "{:?}", s.fault());
+    assert!(s.state().genesis_uploaded);
+    assert_eq!(srv.head_seq(&lid), 0);
+    assert_eq!(
+        sha256_hex(&srv.handle.store.genesis(&lid.to_string()).unwrap()),
+        digest
+    );
+    stop(s);
+}
