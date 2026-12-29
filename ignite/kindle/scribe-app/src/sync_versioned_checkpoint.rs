@@ -499,19 +499,40 @@ fn fetch_with_bootstrap(
             (replay, record.receipts, record.legacy_client)
         }
         (None, None) => {
-            let raw = read(&format!("{root}/genesis?protocol=2"), &mut remaining)?;
-            let genesis: Genesis<'_> = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-            if genesis.library_id != epoch.library_id
-                || genesis.genesis_sha256 != epoch.genesis_sha256
-            {
-                return Err("versioned genesis identity mismatch".into());
-            }
-            (
-                ConfirmedReplay::new(target.clone(), genesis.snapshot.get().as_bytes())
-                    .map_err(|e| e.to_string())?,
-                Vec::new(),
-                0,
-            )
+            let local = dir.map(|dir| dir.join(GENESIS_FILE));
+            let replay = match local.as_deref().map(fs::symlink_metadata) {
+                Some(Ok(metadata)) => {
+                    if !metadata.is_file() || metadata.len() > remaining as u64 {
+                        return Err("local genesis exceeds replay budget or is not a file".into());
+                    }
+                    let mut bytes = Vec::new();
+                    fs::File::open(local.as_ref().unwrap())
+                        .map_err(|e| e.to_string())?
+                        .take(remaining as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| e.to_string())?;
+                    remaining = remaining
+                        .checked_sub(bytes.len())
+                        .ok_or("versioned replay byte limit exceeded")?;
+                    ConfirmedReplay::new(target.clone(), &bytes).map_err(|e| e.to_string())?
+                }
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e.to_string());
+                }
+                _ => {
+                    let raw = read(&format!("{root}/genesis?protocol=2"), &mut remaining)?;
+                    let genesis: Genesis<'_> =
+                        serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                    if genesis.library_id != epoch.library_id
+                        || genesis.genesis_sha256 != epoch.genesis_sha256
+                    {
+                        return Err("versioned genesis identity mismatch".into());
+                    }
+                    ConfirmedReplay::new(target.clone(), genesis.snapshot.get().as_bytes())
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            (replay, Vec::new(), 0)
         }
     };
     let mut staged_through = replay.through();
@@ -4754,5 +4775,51 @@ mod tests {
                 .through_server_seq,
             epoch.server_cursor
         );
+    }
+
+    #[test]
+    fn retained_genesis_is_verified_locally_without_a_download() {
+        let f = Fixture::new();
+        let path = f.dir.join(GENESIS_FILE);
+        fs::write(&path, &f.genesis).unwrap();
+        let head = serde_json::to_vec(&serde_json::json!({
+            "library_id": f.epoch.library_id,
+            "genesis_sha256": f.epoch.genesis_sha256,
+            "head_server_seq": 0,
+            "snapshot_sha256": f.epoch.genesis_sha256,
+            "protocol_version": 2,
+            "snapshot_version": 1,
+            "nested_folders_active": false,
+            "accept_nested_folders": true,
+            "accept_set_page_background": false,
+            "accept_replace_stroke_lineages": false
+        }))
+        .unwrap();
+        let mut requests = Vec::new();
+        let verified = fetch_with_cache(&f.epoch, Some(&f.dir), |path, _| {
+            requests.push(path.to_owned());
+            assert_eq!(
+                path,
+                format!("/v1/libraries/{}?protocol=2", f.epoch.library_id)
+            );
+            Ok(head.clone())
+        })
+        .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            verified.checkpoint.verified().snapshot_bytes().unwrap(),
+            f.genesis
+        );
+        fs::write(&path, b"damaged genesis").unwrap();
+        assert!(fetch_with_cache(&f.epoch, Some(&f.dir), |path, _| {
+            assert_eq!(
+                path,
+                format!("/v1/libraries/{}?protocol=2", f.epoch.library_id)
+            );
+            Ok(head.clone())
+        })
+        .is_err());
+        assert!(!f.dir.join(CHECKPOINT_FILE).exists());
+        assert!(!f.dir.join(AUTHORING_FILE).exists());
     }
 }

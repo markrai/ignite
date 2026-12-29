@@ -163,6 +163,79 @@ async function boundedText(resp: Response, remaining: number): Promise<{ text: s
   }
 }
 
+const GENESIS_CHUNK_BYTES = 1024 * 1024;
+const GENESIS_METADATA_BYTES = 64 * 1024;
+
+async function readGenesisChunk(resp: Response, target: Uint8Array): Promise<void> {
+  const reader = resp.body?.getReader();
+  if (!reader) throw new ApiError(0, "Missing genesis chunk body");
+  let offset = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      if (part.value.byteLength > target.byteLength - offset) {
+        throw new ApiError(0, "Genesis chunk exceeds declared length");
+      }
+      target.set(part.value, offset);
+      offset += part.value.byteLength;
+    }
+    if (offset !== target.byteLength) throw new ApiError(0, "Truncated genesis chunk");
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error instanceof ApiError ? error : new ApiError(0, "Interrupted genesis chunk");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function downloadGenesis(
+  request: (path: string) => Promise<Response>,
+  root: string,
+  head: NegotiatedLibraryHead,
+  remaining: number,
+): Promise<{ text: string; bytes: number } | undefined> {
+  const path = `${root}/genesis-transfer`;
+  let response: Response;
+  try {
+    response = await request(`${path}?protocol=2`);
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 405)) return undefined;
+    throw error;
+  }
+  const metadata = await boundedText(response, Math.min(remaining, GENESIS_METADATA_BYTES));
+  let value: Record<string, unknown>;
+  try {
+    const parsed = parseLossless(metadata.text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error();
+    value = parsed as Record<string, unknown>;
+  } catch {
+    throw new ApiError(0, "Malformed genesis transfer metadata");
+  }
+  const length = value.byte_len;
+  if (value.v !== 1 || value.library_id !== head.library_id ||
+      value.genesis_sha256 !== head.genesis_sha256 ||
+      typeof length !== "number" || !Number.isSafeInteger(length) || length <= 0) {
+    throw new ApiError(0, "Genesis transfer metadata identity or size mismatch");
+  }
+  const prefix = `{"library_id":"${head.library_id}","genesis_sha256":"${head.genesis_sha256}","snapshot":`;
+  const overhead = prefix.length + 1 + metadata.bytes;
+  if (length > remaining - overhead) throw new ApiError(0, "Verified replay exceeds byte limit");
+  const bytes = new Uint8Array(length);
+  for (let offset = 0; offset < length; offset += GENESIS_CHUNK_BYTES) {
+    const index = offset / GENESIS_CHUNK_BYTES;
+    const chunk = bytes.subarray(offset, Math.min(offset + GENESIS_CHUNK_BYTES, length));
+    await readGenesisChunk(await request(`${path}/${index}?protocol=2&sha256=${head.genesis_sha256}`), chunk);
+  }
+  let snapshot: string;
+  try {
+    snapshot = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new ApiError(0, "Invalid genesis UTF-8");
+  }
+  return { text: prefix + snapshot + "}", bytes: length + overhead };
+}
+
 export async function fetchVerifiedCheckpoint(
   token: string | null,
   libraryId: string,
@@ -198,7 +271,16 @@ export async function fetchVerifiedCheckpoint(
       (previous && after === target && previous.snapshot_sha256 !== head.snapshot_sha256)) {
     throw new ApiError(0, "Replay generation conflicts with captured head");
   }
-  const genesis_response = previous ? "" : await read(`${root}/genesis?protocol=2`);
+  let genesis_response = "";
+  if (!previous) {
+    const transfer = await downloadGenesis((path) => get(fetchFn, token, path), root, head, remaining);
+    if (transfer) {
+      genesis_response = transfer.text;
+      remaining -= transfer.bytes;
+    } else {
+      genesis_response = await read(`${root}/genesis?protocol=2`);
+    }
+  }
   const tail_responses: string[] = [];
   while (after < target) {
     const limit = target - after < 100n ? target - after : 100n;

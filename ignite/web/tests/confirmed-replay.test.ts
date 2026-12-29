@@ -23,6 +23,7 @@ function fixture(target = 101, corrupt = false) {
       nested_folders_active: true, accept_nested_folders: true,
       accept_replace_stroke_lineages: false,
     }));
+    if (path === `${root}/genesis-transfer?protocol=2`) return new Response(null, { status: 404 });
     if (path === `${root}/genesis?protocol=2`) return new Response(genesis);
     if (path === `${root}/operations?protocol=2&after=0&limit=100`) return new Response(first);
     if (path === `${root}/operations?protocol=2&after=100&limit=1`) return new Response(last);
@@ -41,7 +42,7 @@ describe("negotiated confirmed catch-up", () => {
     const f = fixture();
     const result = await fetchVerifiedCheckpoint(token, id, f.bridge, f.fetchFn);
     expect(result.checkpoint.confirmed_through).toBe("101");
-    expect(f.paths).toHaveLength(4);
+    expect(f.paths).toHaveLength(5);
     expect(f.bridge.verifyConfirmedReplay).toHaveBeenCalledExactlyOnceWith({
       library_id: id, genesis_sha256: hash, through_server_seq: "101",
       snapshot_version: 2, snapshot_sha256: hash,
@@ -60,4 +61,58 @@ describe("negotiated confirmed catch-up", () => {
     await expect(fetchVerifiedCheckpoint(token, id, f.bridge, f.fetchFn)).rejects.toThrow("operation limit");
     expect(f.paths).toHaveLength(1);
   });
+});
+
+describe("indexed genesis download", () => {
+  const chunkSize = 1024 * 1024;
+  const raw = '{"v":1,"title":"' + "a".repeat(chunkSize - 17) + '🖋️"}';
+  const bytes = new TextEncoder().encode(raw);
+
+  function indexed(mode: "valid" | "short" | "long" | "wrong" | "oversized" | "unauthorized") {
+    const f = fixture(0);
+    const paths: string[] = [];
+    const fetchFn: FetchLike = async (path, init) => {
+      paths.push(path);
+      if (path === `${root}/genesis-transfer?protocol=2`) {
+        if (mode === "unauthorized") return new Response(null, { status: 401 });
+        return new Response(JSON.stringify({
+          v: 1, library_id: id, genesis_sha256: mode === "wrong" ? "0".repeat(64) : hash,
+          byte_len: mode === "oversized" ? 33 * chunkSize : bytes.length,
+        }));
+      }
+      if (path.startsWith(`${root}/genesis-transfer/`)) {
+        expect(init.method).toBe("GET");
+        const i = Number(path.split("/").at(-1)!.split("?")[0]);
+        const chunk = bytes.slice(i * chunkSize, (i + 1) * chunkSize);
+        if (mode === "short") return new Response(chunk.slice(0, -1));
+        if (mode === "long") return new Response(new Uint8Array(chunk.length + 1));
+        return new Response(chunk);
+      }
+      return f.fetchFn(path, init);
+    };
+    return { ...f, fetchFn, paths };
+  }
+
+  it("reassembles exact UTF-8 across chunk boundaries for the Rust verifier", async () => {
+    const f = indexed("valid");
+    await fetchVerifiedCheckpoint(token, id, f.bridge, f.fetchFn);
+    expect(f.paths).toEqual([
+      `${root}?protocol=2`,
+      `${root}/genesis-transfer?protocol=2`,
+      `${root}/genesis-transfer/0?protocol=2&sha256=${hash}`,
+      `${root}/genesis-transfer/1?protocol=2&sha256=${hash}`,
+    ]);
+    expect(f.bridge.verifyConfirmedReplay.mock.calls[0]![0].genesis_response)
+      .toBe(`{"library_id":"${id}","genesis_sha256":"${hash}","snapshot":${raw}}`);
+  });
+
+  it.each(["short", "long", "wrong", "oversized", "unauthorized"] as const)(
+    "refuses %s without legacy fallback or verification",
+    async (mode) => {
+      const f = indexed(mode);
+      await expect(fetchVerifiedCheckpoint(token, id, f.bridge, f.fetchFn)).rejects.toThrow();
+      expect(f.bridge.verifyConfirmedReplay).not.toHaveBeenCalled();
+      expect(f.paths).not.toContain(`${root}/genesis?protocol=2`);
+    },
+  );
 });
