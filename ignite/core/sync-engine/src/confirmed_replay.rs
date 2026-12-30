@@ -125,7 +125,9 @@ impl ConfirmedReplay {
             || head.snapshot_version < self.head.snapshot_version
             || (head.through_server_seq == self.head.through_server_seq && head != self.head)
         {
-            return Err(invalid("staging replay target conflicts with captured head"));
+            return Err(invalid(
+                "staging replay target conflicts with captured head",
+            ));
         }
         self.head = head;
         Ok(self)

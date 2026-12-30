@@ -362,7 +362,9 @@ fn restore_bootstrap(
             || &record.base_checkpoint_sha256 != base_checkpoint_sha256
             || record.through == 0
             || record.through >= record.target.through_server_seq
-            || record.remaining.is_some_and(|value| value > MAX_REPLAY_BYTES)
+            || record
+                .remaining
+                .is_some_and(|value| value > MAX_REPLAY_BYTES)
             || record.legacy_client > epoch.acked_client_seq
         {
             return Err("bootstrap staging binding changed".into());
@@ -4607,8 +4609,7 @@ mod tests {
             assert_eq!(progress.receipts[0].envelope.as_bytes(), first);
             assert!(progress.remaining.is_none());
             assert!(progress.base_checkpoint_sha256.is_none());
-            let mut old_record: serde_json::Value =
-                read_json(&stage.join(BOOTSTRAP_FILE)).unwrap();
+            let mut old_record: serde_json::Value = read_json(&stage.join(BOOTSTRAP_FILE)).unwrap();
             old_record["remaining"] = serde_json::json!(0);
             write_json(&stage, BOOTSTRAP_FILE, &old_record).unwrap();
             if corrupt {
