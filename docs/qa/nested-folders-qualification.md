@@ -349,3 +349,30 @@ memory before verification. This change does not establish a qualified
 maximum library size or implement persistent download resumption.
 Representative-scale measurement and replay ceiling remediation remain
 the next release blockers; no production activation is introduced.
+
+### NF.5S.3A native replay admission
+
+Native versioned replay now bounds each operations response to 32 MiB
+and at most 50 operations, reducing the requested page size if a response
+exceeds the byte limit. There is no cumulative ledger byte budget or
+50,000-operation lifetime ceiling for normal versioned synchronization.
+The separate exact legacy server-binding admission limit is retained.
+The existing 16 MiB/4,096-operation provisional save thresholds apply to
+both bootstrap and suffix catch-up; this is not a total sync wall-clock
+limit. The authenticated target is captured for each invocation.
+
+The disposable staging record binds the exact epoch and the digest of
+the authoritative checkpoint record, if present. A valid stage may be
+retargeted to an advancing head of the same library and genesis, without
+publishing intermediate state or acknowledging journal operations. A
+same-cursor conflict or regressing target is refused for staging reuse.
+The original staging target is checked against its manifest before
+retargeting. Old initial-bootstrap staging records remain readable; their
+saved byte budget is no longer used. The canonical final snapshot digest,
+exact sequence and operation identity checks, receipt reconciliation and
+atomic publication remain required.
+
+This slice does not change browser admission, genesis size caps, per-page
+generation size limits, exact legacy identity-binding admission, or
+production activation. The full native reducer and verified materialization
+still require representative-scale host and physical Kindle qualification.

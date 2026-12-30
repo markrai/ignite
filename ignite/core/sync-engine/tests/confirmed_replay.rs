@@ -136,3 +136,50 @@ fn restored_v2_genesis_requires_no_activation_operation() {
         .advance(1, &legacy.to_canonical_bytes().unwrap())
         .is_err());
 }
+
+#[test]
+fn staging_retarget_preserves_verification_and_rejects_conflicting_heads() {
+    let (head, raw, ops, state) = fixture();
+    let mut original = head.clone();
+    original.through_server_seq = 3;
+    original.snapshot_version = 1;
+    let partial = || {
+        ConfirmedReplay::new(original.clone(), &raw)
+            .unwrap()
+            .advance(1, &ops[0])
+            .unwrap()
+    };
+    let mut conflicting = original.clone();
+    conflicting.snapshot_sha256 = sha256_hex(b"conflict");
+    assert!(partial().retarget_staging(conflicting).is_err());
+    let mut regressed = original.clone();
+    regressed.through_server_seq = 2;
+    assert!(partial().retarget_staging(regressed).is_err());
+    let mut foreign = head.clone();
+    foreign.genesis_sha256 = sha256_hex(b"foreign genesis");
+    assert!(partial().retarget_staging(foreign).is_err());
+    assert!(partial()
+        .retarget_staging(head.clone())
+        .unwrap()
+        .advance(2, &ops[0])
+        .is_err());
+    let mut wrong = head.clone();
+    wrong.snapshot_sha256 = sha256_hex(b"wrong final digest");
+    for target in [head.clone(), wrong] {
+        let mut replay = partial().retarget_staging(target.clone()).unwrap();
+        for (index, bytes) in ops.iter().enumerate().skip(1) {
+            replay = replay.advance(index as u64 + 1, bytes).unwrap();
+        }
+        let result = replay.finish_resumable();
+        if target == head {
+            let checkpoint = result.unwrap();
+            assert_eq!(
+                checkpoint.verified().state(),
+                &ProjectionState::V2(state.clone())
+            );
+            assert_eq!(checkpoint.operation_ids().len(), 4);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
