@@ -134,8 +134,8 @@ struct BootstrapProgress {
     target: ConfirmedHead,
     through: u64,
     generation_sha256: Sha256Hex,
-    #[serde(default, rename = "remaining", skip_serializing)]
-    _remaining: Option<usize>,
+    #[serde(default, skip_serializing)]
+    remaining: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_checkpoint_sha256: Option<Sha256Hex>,
     legacy_client: u64,
@@ -362,19 +362,22 @@ fn restore_bootstrap(
             || &record.base_checkpoint_sha256 != base_checkpoint_sha256
             || record.through == 0
             || record.through >= record.target.through_server_seq
+            || record.remaining.is_some_and(|value| value > MAX_REPLAY_BYTES)
             || record.legacy_client > epoch.acked_client_seq
         {
             return Err("bootstrap staging binding changed".into());
         }
         let hash = &record.generation_sha256;
         let manifest = read_generation_chunk(&stage, hash, GENERATION_LIMIT)?;
-        let replay =
-            ConfirmedReplay::restore_staging_generation(&manifest, hash, &record.target, |h, limit| {
-                read_generation_chunk(&stage, h, limit)
-            })
-            .map_err(|e| e.to_string())?
-            .retarget_staging(target.clone())
-            .map_err(|e| e.to_string())?;
+        let replay = ConfirmedReplay::restore_staging_generation(
+            &manifest,
+            hash,
+            &record.target,
+            |h, limit| read_generation_chunk(&stage, h, limit),
+        )
+        .map_err(|e| e.to_string())?
+        .retarget_staging(target.clone())
+        .map_err(|e| e.to_string())?;
         if replay.through() != record.through {
             return Err("bootstrap staging cursor mismatch".into());
         }
@@ -544,9 +547,10 @@ fn fetch_with_bootstrap(
     };
     let mut staged_through = replay.through();
     let mut staged_bytes = 0_usize;
+    let mut page_size = PAGE_SIZE;
     while replay.through() < head.head_server_seq {
         let after = replay.through();
-        let mut limit = PAGE_SIZE.min(head.head_server_seq - after);
+        let mut limit = page_size.min(head.head_server_seq - after);
         let raw = loop {
             match read(
                 &format!("{root}/operations?protocol=2&after={after}&limit={limit}"),
@@ -554,6 +558,7 @@ fn fetch_with_bootstrap(
             ) {
                 Err(e) if e == "versioned response byte limit exceeded" && limit > 1 => {
                     limit /= 2;
+                    page_size = limit;
                 }
                 result => break result?,
             }
@@ -616,7 +621,7 @@ fn fetch_with_bootstrap(
                         target: target.clone(),
                         through: replay.through(),
                         generation_sha256: sha256_hex(b""),
-                        _remaining: None,
+                        remaining: None,
                         base_checkpoint_sha256: base_checkpoint_sha256.clone(),
                         legacy_client,
                         receipts: receipts.clone(),
@@ -4600,8 +4605,12 @@ mod tests {
             assert_eq!(progress.through, 1);
             assert_eq!(progress.receipts.len(), 1);
             assert_eq!(progress.receipts[0].envelope.as_bytes(), first);
-            assert!(progress._remaining.is_none());
+            assert!(progress.remaining.is_none());
             assert!(progress.base_checkpoint_sha256.is_none());
+            let mut old_record: serde_json::Value =
+                read_json(&stage.join(BOOTSTRAP_FILE)).unwrap();
+            old_record["remaining"] = serde_json::json!(0);
+            write_json(&stage, BOOTSTRAP_FILE, &old_record).unwrap();
             if corrupt {
                 fs::write(
                     stage
@@ -4709,6 +4718,8 @@ mod tests {
         let journal_before = fs::read(f.dir.join(OUTBOX_FILE)).unwrap();
         let interrupted = fetch_with_bootstrap(&f.epoch, Some(&f.dir), 1, |path, _| {
             if path.ends_with("/operations?protocol=2&after=0&limit=2") {
+                Err("versioned response byte limit exceeded".into())
+            } else if path.ends_with("/operations?protocol=2&after=0&limit=1") {
                 Ok(tail(2, 1, &first))
             } else if path.ends_with("/operations?protocol=2&after=1&limit=1") {
                 Err("interrupted".into())
@@ -4742,6 +4753,8 @@ mod tests {
         let verified = fetch_with_bootstrap(&f.epoch, Some(&f.dir), 1, |path, limit| {
             requests.push(path.to_owned());
             if path.ends_with("/operations?protocol=2&after=1&limit=2") {
+                Err("versioned response byte limit exceeded".into())
+            } else if path.ends_with("/operations?protocol=2&after=1&limit=1") {
                 assert_eq!(limit, MAX_REPLAY_BYTES);
                 Ok(tail(3, 2, &second.to_canonical_bytes().unwrap()))
             } else if path.ends_with("/operations?protocol=2&after=2&limit=1") {
@@ -4753,7 +4766,7 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(verified.receipts, progress.receipts);
         assert_eq!(
             verified.checkpoint.verified().snapshot_bytes().unwrap(),
