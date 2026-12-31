@@ -115,6 +115,24 @@ impl ConfirmedReplay {
         })
     }
 
+    pub fn retarget_staging(mut self, head: ConfirmedHead) -> Result<Self, SemanticError> {
+        if !matches!(
+            head.snapshot_version,
+            SNAPSHOT_VERSION | NESTED_SNAPSHOT_VERSION
+        ) || head.library_id != self.head.library_id
+            || head.genesis_sha256 != self.head.genesis_sha256
+            || head.through_server_seq < self.head.through_server_seq
+            || head.snapshot_version < self.head.snapshot_version
+            || (head.through_server_seq == self.head.through_server_seq && head != self.head)
+        {
+            return Err(invalid(
+                "staging replay target conflicts with captured head",
+            ));
+        }
+        self.head = head;
+        Ok(self)
+    }
+
     pub fn through(&self) -> u64 {
         self.through
     }
