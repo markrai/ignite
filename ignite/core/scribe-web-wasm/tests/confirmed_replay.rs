@@ -137,6 +137,7 @@ fn streamed_replay_matches_atomic_verification_and_discards_failed_sessions() {
         "fn": "verify_replay_generation",
         "request": {"replay": original}
     }));
+    assert!(expected["ok"].is_string());
     let mut replay = original.clone();
     let pages = replay["tail_responses"].as_array().unwrap().clone();
     replay["tail_responses"] = json!([]);
@@ -165,6 +166,16 @@ fn streamed_replay_matches_atomic_verification_and_discards_failed_sessions() {
     assert!(call(&json!({
         "fn": "advance_replay_stream", "stream_id": id, "tail_response": pages[1]
     }))["err"].is_string());
+    let start = call(&begin);
+    let id = start["ok"].as_str().unwrap();
+    assert!(call(&json!({
+        "fn": "advance_replay_stream",
+        "stream_id": id,
+        "tail_response": " ".repeat(8 * 1024 * 1024 + 1)
+    }))["err"]
+        .as_str()
+        .unwrap()
+        .contains("admission limit"));
     let start = call(&begin);
     let id = start["ok"].as_str().unwrap();
     assert!(call(&json!({"fn": "abort_replay_stream", "stream_id": id}))["ok"].is_string());

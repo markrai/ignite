@@ -71,8 +71,12 @@ export class ProtocolBridge {
     const bytes = this.enc.encode(JSON.stringify(request));
     const inPtr = this.x.swa_alloc(bytes.length);
     new Uint8Array(this.x.memory.buffer, inPtr, bytes.length).set(bytes);
-    const packed = this.x.swa_call(inPtr, bytes.length);
-    this.x.swa_free(inPtr, bytes.length);
+    let packed: bigint;
+    try {
+      packed = this.x.swa_call(inPtr, bytes.length);
+    } finally {
+      this.x.swa_free(inPtr, bytes.length);
+    }
     const outPtr = Number(packed >> 32n);
     const outLen = Number(packed & 0xffffffffn);
     const text = this.dec.decode(new Uint8Array(this.x.memory.buffer, outPtr, outLen).slice());
