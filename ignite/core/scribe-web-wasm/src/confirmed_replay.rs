@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -225,64 +226,91 @@ fn receipt_identity(bytes: &str) -> Result<(LibraryId, ReplicaId, OperationId, u
     }
 }
 
-fn replay(
-    request: ReplayRequest,
+fn start_replay(
+    request: &ReplayRequest,
     previous: Option<Previous>,
-) -> Result<(ResumableCheckpoint, Option<ReplicaProof>), String> {
+) -> Result<(ConfirmedReplay, Vec<Receipt>), String> {
     let through = sequence(&request.through_server_seq)?;
     let head = ConfirmedHead {
         library_id: request.library_id,
-        genesis_sha256: request.genesis_sha256,
+        genesis_sha256: request.genesis_sha256.clone(),
         through_server_seq: through,
         snapshot_version: request.snapshot_version,
-        snapshot_sha256: request.snapshot_sha256,
+        snapshot_sha256: request.snapshot_sha256.clone(),
     };
-    let (mut replay, mut receipts) = if let Some(previous) = previous {
+    if let Some(previous) = previous {
         if !request.genesis_response.is_empty() {
             return Err("resumed replay must not include genesis".into());
         }
-        restore_previous(previous, request.replica_id, head)?
+        restore_previous(previous, request.replica_id, head)
     } else {
         let genesis: Genesis<'_> =
             serde_json::from_str(&request.genesis_response).map_err(|e| e.to_string())?;
         if genesis.library_id != head.library_id || genesis.genesis_sha256 != head.genesis_sha256 {
             return Err("genesis response identity or hash mismatch".into());
         }
-        (
+        Ok((
             ConfirmedReplay::new(head, genesis.snapshot.get().as_bytes())
                 .map_err(|e| e.to_string())?,
             Vec::new(),
-        )
-    };
-    for raw in &request.tail_responses {
-        let tail: Tail<'_> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        if tail.library_id != request.library_id
-            || tail.head_server_seq < through
-            || tail.operations.is_empty()
-            || tail.operations.len() > 100
-        {
-            return Err("invalid confirmed tail page".into());
-        }
-        for entry in tail.operations {
-            replay = replay
-                .advance(entry.server_seq, entry.envelope.get().as_bytes())
-                .map_err(|e| e.to_string())?;
-            if let Some(replica) = request.replica_id {
-                let (_, replica_id, operation_id, client_seq) =
-                    receipt_identity(entry.envelope.get())?;
-                if replica_id == replica {
-                    receipts.push(Receipt {
-                        client_seq: client_seq.to_string(),
-                        server_seq: entry.server_seq.to_string(),
-                        operation_id,
-                        envelope: entry.envelope.get().to_owned(),
-                    });
-                }
+        ))
+    }
+}
+
+fn advance_tail(
+    mut replay: ConfirmedReplay,
+    receipts: &mut Vec<Receipt>,
+    library_id: LibraryId,
+    replica_id: Option<ReplicaId>,
+    through: u64,
+    raw: &str,
+) -> Result<ConfirmedReplay, String> {
+    let tail: Tail<'_> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if tail.library_id != library_id
+        || tail.head_server_seq < through
+        || tail.operations.is_empty()
+        || tail.operations.len() > 100
+    {
+        return Err("invalid confirmed tail page".into());
+    }
+    for entry in tail.operations {
+        replay = replay
+            .advance(entry.server_seq, entry.envelope.get().as_bytes())
+            .map_err(|e| e.to_string())?;
+        if let Some(replica) = replica_id {
+            let (_, replica_id, operation_id, client_seq) =
+                receipt_identity(entry.envelope.get())?;
+            if replica_id == replica {
+                receipts.push(Receipt {
+                    client_seq: client_seq.to_string(),
+                    server_seq: entry.server_seq.to_string(),
+                    operation_id,
+                    envelope: entry.envelope.get().to_owned(),
+                });
             }
         }
-        if tail.next_after != replay.through() {
-            return Err("confirmed tail cursor mismatch".into());
-        }
+    }
+    if tail.next_after != replay.through() {
+        return Err("confirmed tail cursor mismatch".into());
+    }
+    Ok(replay)
+}
+
+fn replay(
+    request: ReplayRequest,
+    previous: Option<Previous>,
+) -> Result<(ResumableCheckpoint, Option<ReplicaProof>), String> {
+    let through = sequence(&request.through_server_seq)?;
+    let (mut replay, mut receipts) = start_replay(&request, previous)?;
+    for raw in &request.tail_responses {
+        replay = advance_tail(
+            replay,
+            &mut receipts,
+            request.library_id,
+            request.replica_id,
+            through,
+            raw,
+        )?;
     }
     let checkpoint = replay.finish_resumable().map_err(|e| e.to_string())?;
     let proof = request.replica_id.map(|replica_id| ReplicaProof {
@@ -319,6 +347,13 @@ pub(crate) fn verify(request: ReplayRequest) -> Result<String, String> {
 
 pub(crate) fn verify_generation(request: GenerationRequest) -> Result<String, String> {
     let (checkpoint, proof) = replay(request.replay, request.previous)?;
+    generation_result(checkpoint, proof)
+}
+
+fn generation_result(
+    checkpoint: ResumableCheckpoint,
+    proof: Option<ReplicaProof>,
+) -> Result<String, String> {
     let mut chunks = BTreeMap::new();
     let manifest = checkpoint
         .write_generation(|hash, bytes| {
@@ -360,4 +395,155 @@ pub(crate) fn restore_generation(previous: Previous) -> Result<String, String> {
         operations,
     });
     serde_json::to_string(&display_checkpoint(&checkpoint, proof)?).map_err(|e| e.to_string())
+}
+
+const STREAM_STATE_BYTES: usize = 32 * 1024 * 1024;
+const STREAM_TAIL_BYTES: usize = 8 * 1024 * 1024;
+const STREAM_CHECK_OPERATIONS: u64 = 1024;
+
+struct ReplayStream {
+    id: u64,
+    replay: ConfirmedReplay,
+    receipts: Vec<Receipt>,
+    library_id: LibraryId,
+    replica_id: Option<ReplicaId>,
+    target: u64,
+    checked_through: u64,
+    unchecked_bytes: usize,
+}
+
+thread_local! {
+    static ACTIVE_STREAM: RefCell<Option<ReplayStream>> = const { RefCell::new(None) };
+    static STREAM_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+fn charge(remaining: &mut usize, size: usize) -> Result<(), String> {
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or("Browser replay state exceeds admission limit")?;
+    Ok(())
+}
+
+fn charge_receipts(remaining: &mut usize, receipts: &[Receipt]) -> Result<(), String> {
+    for receipt in receipts {
+        charge(remaining, receipt.envelope.len())?;
+        charge(remaining, 128)?;
+    }
+    Ok(())
+}
+
+fn check_stream_state(stream: &ReplayStream) -> Result<(), String> {
+    let mut remaining = STREAM_STATE_BYTES;
+    charge_receipts(&mut remaining, &stream.receipts)?;
+    let manifest = stream
+        .replay
+        .write_staging_generation(|_, bytes| charge(&mut remaining, bytes.len()))
+        .map_err(|e| e.to_string())?;
+    charge(&mut remaining, manifest.len())
+}
+
+pub(crate) fn begin_stream(request: GenerationRequest) -> Result<String, String> {
+    ACTIVE_STREAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return Err("Browser replay already in progress".into());
+        }
+        if !request.replay.tail_responses.is_empty() {
+            return Err("Streaming replay must start without tail pages".into());
+        }
+        let mut remaining = STREAM_STATE_BYTES;
+        charge(&mut remaining, request.replay.genesis_response.len())?;
+        if let Some(previous) = &request.previous {
+            charge(&mut remaining, previous.generation.manifest.len())?;
+            for chunk in &previous.generation.chunks {
+                charge(&mut remaining, chunk.bytes.len())?;
+            }
+            if let Some(proof) = &previous.replica {
+                charge_receipts(&mut remaining, &proof.operations)?;
+            }
+        }
+        let target = sequence(&request.replay.through_server_seq)?;
+        let (replay, receipts) = start_replay(&request.replay, request.previous)?;
+        let id = STREAM_ID.with(|id| {
+            let next = id
+                .get()
+                .checked_add(1)
+                .ok_or("Replay stream ID exhausted")?;
+            id.set(next);
+            Ok::<_, String>(next)
+        })?;
+        let stream = ReplayStream {
+            id,
+            checked_through: replay.through(),
+            replay,
+            receipts,
+            library_id: request.replay.library_id,
+            replica_id: request.replay.replica_id,
+            target,
+            unchecked_bytes: 0,
+        };
+        check_stream_state(&stream)?;
+        *slot = Some(stream);
+        Ok(id.to_string())
+    })
+}
+
+fn take_stream(id: &str) -> Result<ReplayStream, String> {
+    let id = sequence(id)?;
+    ACTIVE_STREAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|stream| stream.id) != Some(id) {
+            return Err("Unknown browser replay stream".into());
+        }
+        slot.take()
+            .ok_or_else(|| "Missing browser replay stream".into())
+    })
+}
+
+pub(crate) fn advance_stream(id: &str, raw: &str) -> Result<String, String> {
+    let mut stream = take_stream(id)?;
+    if raw.len() > STREAM_TAIL_BYTES {
+        return Err("Browser replay page exceeds admission limit".into());
+    }
+    stream.replay = advance_tail(
+        stream.replay,
+        &mut stream.receipts,
+        stream.library_id,
+        stream.replica_id,
+        stream.target,
+        raw,
+    )?;
+    stream.unchecked_bytes += raw.len();
+    let through = stream.replay.through();
+    if stream.unchecked_bytes >= STREAM_TAIL_BYTES
+        || through - stream.checked_through >= STREAM_CHECK_OPERATIONS
+    {
+        check_stream_state(&stream)?;
+        stream.unchecked_bytes = 0;
+        stream.checked_through = through;
+    }
+    ACTIVE_STREAM.with(|slot| *slot.borrow_mut() = Some(stream));
+    Ok(through.to_string())
+}
+
+pub(crate) fn finish_stream(id: &str) -> Result<String, String> {
+    let stream = take_stream(id)?;
+    check_stream_state(&stream)?;
+    let checkpoint = stream.replay.finish_resumable().map_err(|e| e.to_string())?;
+    let proof = stream.replica_id.map(|replica_id| ReplicaProof {
+        replica_id,
+        operations: stream.receipts,
+    });
+    generation_result(checkpoint, proof)
+}
+
+pub(crate) fn abort_stream(id: &str) -> Result<String, String> {
+    let id = sequence(id)?;
+    ACTIVE_STREAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().map(|stream| stream.id) == Some(id) {
+            *slot = None;
+        }
+    });
+    Ok(String::new())
 }

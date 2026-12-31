@@ -467,7 +467,7 @@ export function versionedAutoSyncDelay(state: {
 
 export interface VersionedSessionDeps {
   store: ReplicaStore;
-  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "verifyReplayGeneration" | "restoreReplayGeneration" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
+  bridge: Pick<ProtocolBridge, "verifyConfirmedReplay" | "beginReplayStream" | "restoreReplayGeneration" | "prepareReplicaOperation" | "projectReplicaPending" | "mintId">;
   libraryId: string;
   token: string | null;
   requestActivation: boolean;
