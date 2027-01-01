@@ -296,7 +296,6 @@ export async function fetchVerifiedCheckpoint(
   const stream = incremental?.bridge.beginReplayStream({ replay: request, ...(previous ? { previous } : {}) });
   if (stream) {
     request.genesis_response = "";
-    genesis_response = "";
   }
   let result: { checkpoint: VerifiedReplicaCheckpoint; generation?: ReplayGeneration };
   try {

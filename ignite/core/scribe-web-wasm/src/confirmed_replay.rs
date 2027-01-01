@@ -278,8 +278,7 @@ fn advance_tail(
             .advance(entry.server_seq, entry.envelope.get().as_bytes())
             .map_err(|e| e.to_string())?;
         if let Some(replica) = replica_id {
-            let (_, replica_id, operation_id, client_seq) =
-                receipt_identity(entry.envelope.get())?;
+            let (_, replica_id, operation_id, client_seq) = receipt_identity(entry.envelope.get())?;
             if replica_id == replica {
                 receipts.push(Receipt {
                     client_seq: client_seq.to_string(),
@@ -529,7 +528,10 @@ pub(crate) fn advance_stream(id: &str, raw: &str) -> Result<String, String> {
 pub(crate) fn finish_stream(id: &str) -> Result<String, String> {
     let stream = take_stream(id)?;
     check_stream_state(&stream)?;
-    let checkpoint = stream.replay.finish_resumable().map_err(|e| e.to_string())?;
+    let checkpoint = stream
+        .replay
+        .finish_resumable()
+        .map_err(|e| e.to_string())?;
     let proof = stream.replica_id.map(|replica_id| ReplicaProof {
         replica_id,
         operations: stream.receipts,

@@ -165,7 +165,8 @@ fn streamed_replay_matches_atomic_verification_and_discards_failed_sessions() {
     let id = start["ok"].as_str().unwrap();
     assert!(call(&json!({
         "fn": "advance_replay_stream", "stream_id": id, "tail_response": pages[1]
-    }))["err"].is_string());
+    }))["err"]
+        .is_string());
     let start = call(&begin);
     let id = start["ok"].as_str().unwrap();
     assert!(call(&json!({
