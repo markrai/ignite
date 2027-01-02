@@ -1268,11 +1268,9 @@ impl Store {
                     ),
                 });
             }
-            if outcome == Outcome::Applied {
-                if let Some(operation) = legacy {
-                    next.admit_page_change(operation, &mut page_sizes)
-                        .map_err(|error| StoreError::Semantic { index: i, error })?;
-                }
+            if let (Outcome::Applied, Some(operation)) = (&outcome, legacy) {
+                next.admit_page_change(operation, &mut page_sizes)
+                    .map_err(|error| StoreError::Semantic { index: i, error })?;
             }
             state = next;
             // 6. Sequence + persist.
@@ -2259,4 +2257,51 @@ fn read_snapshot(conn: &Connection, lib: LibraryId) -> R<CurrentSnapshot> {
     )
     .optional()?
     .ok_or_else(|| StoreError::not_found("unknown_library", lib))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use sync_engine::testkit::{genesis, line, nb, pg, replica, sk, Author};
+
+    #[test]
+    fn cached_append_size_matches_canonical_page_after_mutation() {
+        for nested in [false, true] {
+            let mut state = LedgerState::Flat(LibraryState::genesis(genesis()).unwrap());
+            let mut author = Author::new(replica(1));
+            let mut sizes = HashMap::new();
+            let append = |id| SyncOperationV1::AddStroke {
+                notebook_id: nb(1),
+                page_id: pg(2),
+                stroke: line(sk(id), sk(id), (10.0, 20.0), (800.0, 900.0), 15, true),
+            };
+            for operation in [
+                append(100),
+                append(101),
+                SyncOperationV1::DeleteStrokeLineage {
+                    notebook_id: nb(1),
+                    page_id: pg(2),
+                    root_id: sk(100),
+                },
+                append(102),
+                append(103),
+            ] {
+                let env = wrap_legacy(author.env(operation.clone()));
+                let (next, outcome) = state.apply(&env, nested).unwrap();
+                assert_eq!(outcome, Outcome::Applied);
+                next.admit_page_change(&operation, &mut sizes).unwrap();
+                let notebooks = match &next {
+                    LedgerState::Flat(state) => state.snapshot.notebooks.as_slice(),
+                    LedgerState::Nested(state) => state.notebooks(),
+                };
+                let page = &notebooks[0].pages[1];
+                if matches!(operation, SyncOperationV1::DeleteStrokeLineage { .. }) {
+                    assert!(!sizes.contains_key(&pg(2)));
+                } else {
+                    assert_eq!(sizes[&pg(2)], to_canonical_json(page).unwrap().len());
+                }
+                state = next;
+            }
+        }
+    }
 }
