@@ -1,5 +1,7 @@
 mod generation;
 
+pub use generation::CHECKPOINT_COMPONENT_MAX_BYTES;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use sync_protocol::{

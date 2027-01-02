@@ -28,15 +28,16 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sync_engine::{
     HistoryV1, LibraryState, LibraryStateV2, Outcome, SemanticError, SemanticErrorCode,
+    CHECKPOINT_COMPONENT_MAX_BYTES,
 };
 use sync_protocol::genesis_transfer::{
-    GenesisTransferInfo, GenesisTransferManifest, GENESIS_CHUNK_BYTES,
+    GenesisTransferInfo, GenesisTransferManifest, GENESIS_ADMISSION_MAX_BYTES, GENESIS_CHUNK_BYTES,
 };
 use sync_protocol::{
-    check_client_seq, from_json, sha256_hex, to_canonical_json, BackgroundRef, LibraryId,
-    Sha256Hex, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2, SyncSnapshotV1,
-    SyncSnapshotV2, ENVELOPE_VERSION, NESTED_ENVELOPE_VERSION, NESTED_SNAPSHOT_VERSION,
-    SNAPSHOT_VERSION,
+    check_client_seq, from_json, sha256_hex, to_canonical_json, BackgroundRef, LibraryId, PageId,
+    Sha256Hex, SnapshotNotebook, SyncEnvelopeV1, SyncEnvelopeV2, SyncOperationV1, SyncOperationV2,
+    SyncSnapshotV1, SyncSnapshotV2, ENVELOPE_VERSION, NESTED_ENVELOPE_VERSION,
+    NESTED_SNAPSHOT_VERSION, SNAPSHOT_VERSION,
 };
 
 /// v2: `client_seq` / `last_client_seq` stored as 20-digit decimal TEXT (full u64 range).
@@ -463,6 +464,8 @@ impl Store {
                 false,
             ));
         }
+        admit_genesis_size(raw.len())?;
+        admit_genesis_pages(&snap.notebooks)?;
         let missing = missing_blobs(&tx, referenced_blobs(&snap))?;
         if !missing.is_empty() {
             return Err(StoreError::MissingBlobs(missing));
@@ -929,6 +932,21 @@ impl Store {
             .genesis_transfer
             .lock()
             .map_err(|_| StoreError::Internal("genesis transfer lock poisoned".into()))?;
+        if manifest.info.byte_len > GENESIS_ADMISSION_MAX_BYTES {
+            let existing: bool = self.conn()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM libraries WHERE library_id = ?1
+                    AND genesis_sha256 = ?2 AND length(genesis_bytes) = ?3)",
+                params![
+                    manifest.info.library_id.to_string(),
+                    manifest.info.genesis_sha256.as_str(),
+                    manifest.info.byte_len as i64
+                ],
+                |row| row.get(0),
+            )?;
+            if !existing {
+                admit_genesis_size(manifest.info.byte_len)?;
+            }
+        }
         let mut raw = Vec::new();
         raw.try_reserve_exact(manifest.info.byte_len)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1138,6 +1156,7 @@ impl Store {
         drop(snap_bytes);
         drop(hist_bytes);
         let mut results = Vec::with_capacity(envs.len());
+        let mut page_sizes = HashMap::new();
 
         for (i, (env, raw)) in envs.iter().zip(raw_envelopes).enumerate() {
             let op_id = env.operation_id.to_string();
@@ -1248,6 +1267,12 @@ impl Store {
                         "ReplaceStrokeLineages cannot be newly accepted against a deleted page or notebook",
                     ),
                 });
+            }
+            if outcome == Outcome::Applied {
+                if let Some(operation) = legacy {
+                    next.admit_page_change(operation, &mut page_sizes)
+                        .map_err(|error| StoreError::Semantic { index: i, error })?;
+                }
             }
             state = next;
             // 6. Sequence + persist.
@@ -1703,6 +1728,57 @@ fn prepare_genesis(raw: &[u8]) -> R<PreparedGenesis> {
     })
 }
 
+fn admit_genesis_size(len: usize) -> R<()> {
+    if len > GENESIS_ADMISSION_MAX_BYTES {
+        return Err(StoreError::bad(
+            "genesis_size_limit",
+            "new genesis exceeds the 128 MiB native restore limit",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_len(value: &impl serde::Serialize) -> Result<usize, SemanticError> {
+    struct Count(usize);
+
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("canonical size overflow"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)
+        .map_err(|e| SemanticError::new(SemanticErrorCode::InvalidState, e))?;
+    Ok(count.0)
+}
+
+fn check_page_size(page: PageId, len: usize) -> Result<(), SemanticError> {
+    if len > CHECKPOINT_COMPONENT_MAX_BYTES {
+        return Err(SemanticError::new(
+            SemanticErrorCode::InvalidResult,
+            format!("page {page} exceeds the 16 MiB replay checkpoint component limit"),
+        ));
+    }
+    Ok(())
+}
+
+fn admit_genesis_pages(notebooks: &[SnapshotNotebook]) -> R<()> {
+    for page in notebooks.iter().flat_map(|notebook| &notebook.pages) {
+        let len = canonical_len(page).map_err(|e| StoreError::bad("invalid_snapshot", e))?;
+        check_page_size(page.page_id, len).map_err(|e| StoreError::bad("page_size_limit", e))?;
+    }
+    Ok(())
+}
+
 struct RestoreGenesis {
     library_id: LibraryId,
     history: Vec<u8>,
@@ -1721,6 +1797,7 @@ fn snapshot_version(raw: &[u8]) -> R<u32> {
 }
 
 fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesis> {
+    admit_genesis_size(raw.len())?;
     let version = if allow_versioned {
         snapshot_version(raw)?
     } else {
@@ -1728,6 +1805,7 @@ fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesi
     };
     if version == SNAPSHOT_VERSION {
         let prepared = prepare_genesis(raw)?;
+        admit_genesis_pages(&prepared.snap.notebooks)?;
         return Ok(RestoreGenesis {
             library_id: prepared.snap.library_id,
             refs: referenced_blobs(&prepared.snap),
@@ -1752,6 +1830,7 @@ fn prepare_restore_genesis(raw: &[u8], allow_versioned: bool) -> R<RestoreGenesi
             "genesis must be the canonical SyncSnapshotV2 bytes",
         ));
     }
+    admit_genesis_pages(&snap.notebooks)?;
     let library_id = snap.library_id;
     let refs = notebook_blobs(&snap.notebooks);
     let state =
@@ -1997,6 +2076,67 @@ impl LedgerState {
                 "V1 envelope after nested activation",
             )),
         }
+    }
+
+    fn admit_page_change(
+        &self,
+        operation: &SyncOperationV1,
+        sizes: &mut HashMap<PageId, usize>,
+    ) -> Result<(), SemanticError> {
+        let page_id = match operation {
+            SyncOperationV1::AddStroke { page_id, .. }
+            | SyncOperationV1::EraseRegion { page_id, .. }
+            | SyncOperationV1::ReplaceStrokeLineages { page_id, .. }
+            | SyncOperationV1::MoveStrokeLineages { page_id, .. }
+            | SyncOperationV1::AddText { page_id, .. }
+            | SyncOperationV1::UpdateText { page_id, .. }
+            | SyncOperationV1::SetPageBackground { page_id, .. }
+            | SyncOperationV1::AddPageLink { page_id, .. } => *page_id,
+            SyncOperationV1::CreateNotebook { first_page, .. } => first_page.page_id,
+            SyncOperationV1::CreatePage { page, .. } => page.page_id,
+            SyncOperationV1::DeleteStrokeLineage { page_id, .. }
+            | SyncOperationV1::DeleteText { page_id, .. }
+            | SyncOperationV1::DeletePageLink { page_id, .. } => {
+                sizes.remove(page_id);
+                return Ok(());
+            }
+            SyncOperationV1::DeleteNotebook { .. } | SyncOperationV1::DeletePage { .. } => {
+                sizes.clear();
+                return Ok(());
+            }
+            SyncOperationV1::RenameNotebook { .. }
+            | SyncOperationV1::MovePage { .. }
+            | SyncOperationV1::CreateFolder { .. }
+            | SyncOperationV1::RenameFolder { .. }
+            | SyncOperationV1::DeleteFolder { .. }
+            | SyncOperationV1::SetNotebookFolder { .. } => return Ok(()),
+        };
+        let notebooks = match self {
+            Self::Flat(state) => state.snapshot.notebooks.as_slice(),
+            Self::Nested(state) => state.notebooks(),
+        };
+        let page = notebooks
+            .iter()
+            .flat_map(|notebook| &notebook.pages)
+            .find(|page| page.page_id == page_id)
+            .ok_or_else(|| {
+                SemanticError::new(SemanticErrorCode::InvalidState, "applied page is missing")
+            })?;
+        let len = match (operation, sizes.get(&page_id)) {
+            (SyncOperationV1::AddStroke { stroke, .. }, Some(previous)) => {
+                let added = canonical_len(stroke)?;
+                previous
+                    .checked_add(added)
+                    .and_then(|len| len.checked_add(usize::from(page.strokes.len() > 1)))
+                    .ok_or_else(|| {
+                        SemanticError::new(SemanticErrorCode::InvalidState, "page size overflow")
+                    })?
+            }
+            _ => canonical_len(page)?,
+        };
+        check_page_size(page_id, len)?;
+        sizes.insert(page_id, len);
+        Ok(())
     }
 
     fn canonical_state(&self) -> R<(Vec<u8>, String, Vec<u8>)> {

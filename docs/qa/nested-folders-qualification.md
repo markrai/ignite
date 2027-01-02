@@ -404,3 +404,30 @@ or dependency change is introduced. A disrupted browser stream must restart
 from its previous verified generation or genesis. The representative
 231.8 MB snapshot is not admitted by this policy. Browser/WASM peak memory,
 latency, the admission threshold and real-device qualification remain open.
+
+### NF.5S.3C server resource admission
+
+New V1 and V2 operations that would produce a page whose canonical JSON
+exceeds the replay generation's 16 MiB component limit are refused within
+the existing atomic submit transaction, before sequence allocation. Page
+admission uses the same compact serde JSON serialization as generation
+persistence; the per-batch AddStroke size cache avoids reserializing the
+entire touched page for each append. Other page changes are measured
+exactly, and deletion invalidates affected cached sizes. Duplicate receipts
+and historical semantic replay are unchanged. New genesis publication and
+restore also check every page. No existing ledger is rewritten; oversized
+historical pages are not repaired by this change.
+
+The new-genesis admission limit is 128 MiB, matching native V1 adoption's
+raw snapshot ceiling. Transfer metadata still represents up to 256 MiB
+for existing libraries; the upload capability advertises the lower new
+publication limit. An exact existing transfer can still be verified as
+an idempotent retry. Oversized new transfer manifests are refused before
+chunk assembly. Existing genesis reads are not restricted further.
+
+The 128 MiB ceiling is not a memory qualification or a guarantee that
+every client can restore a library of that size. Native V2 replay's
+retained genesis cap and browser state admission remain stricter.
+The aggregate history/manifest component limits are also unchanged.
+Representative-scale server ingest overhead and physical memory need
+qualification. No production activation or storage format change.

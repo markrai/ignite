@@ -61,7 +61,7 @@ use control_protocol::ServerId;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sync_engine::LibraryState;
-use sync_protocol::genesis_transfer::GenesisTransferInfo;
+use sync_protocol::genesis_transfer::{GenesisTransferInfo, GENESIS_ADMISSION_MAX_BYTES};
 use sync_protocol::{
     sha256_hex, snapshot_sha256, BackgroundRef, IdentityFileV1, LibraryId, PageId, Reconciled,
     ReplicaId, ReplicaStateV1, Sha256Hex, SyncSnapshotV1, IDENTITY_FILE_VERSION,
@@ -85,7 +85,7 @@ const PLAN_VERSION: u32 = 1;
 /// Replica-local preferences kept in the sync directory (carried into the new epoch).
 const CARRIED_FILES: &[&str] = &[crate::prefs::PREFERENCES_FILE];
 /// Largest genesis document accepted (the restore's per-snapshot limit plus the envelope).
-const MAX_GENESIS_RESPONSE: u64 = (128 << 20) + (64 << 10);
+const MAX_GENESIS_RESPONSE: u64 = GENESIS_ADMISSION_MAX_BYTES as u64 + (64 << 10);
 /// Largest library/status document.
 const MAX_SMALL_RESPONSE: u64 = 64 << 10;
 /// Largest library list.

@@ -1215,7 +1215,7 @@ fn replace_stroke_lineages_is_not_accepted_on_this_server() {
 fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges() {
     use sync_protocol::genesis_transfer::{
         GenesisTransferCapability, GenesisTransferInfo, GenesisTransferManifest,
-        GENESIS_CHUNK_BYTES,
+        GENESIS_ADMISSION_MAX_BYTES, GENESIS_CHUNK_BYTES,
     };
     use sync_protocol::{sha256_hex, BackgroundRef};
 
@@ -1261,6 +1261,11 @@ fn chunked_genesis_transfer_publishes_exact_bytes_and_downloads_bounded_ranges()
         .0
     };
     let root = format!("/v1/libraries/{lib}/genesis-transfer");
+    let mut oversized = manifest.clone();
+    oversized.info.byte_len = GENESIS_ADMISSION_MAX_BYTES + 1;
+    oversized.chunks = vec![sha256_hex(b"missing"); oversized.info.chunk_count().unwrap()];
+    assert_eq!(publish(&oversized), 400);
+    assert_eq!(http.call("GET", &root, None).0, 404);
     assert_eq!(publish(&manifest), 422);
     assert_eq!(http.call("GET", &root, None).0, 404);
     for (chunk, digest) in raw.chunks(GENESIS_CHUNK_BYTES).zip(&manifest.chunks) {

@@ -168,6 +168,10 @@ impl LibraryStateV2 {
         self.base.snapshot.library_id
     }
 
+    pub fn notebooks(&self) -> &[SnapshotNotebook] {
+        &self.base.snapshot.notebooks
+    }
+
     pub fn history(&self) -> &HistoryV1 {
         &self.base.history
     }
