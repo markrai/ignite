@@ -464,3 +464,83 @@ fn metadata_heads_match_committed_snapshot_across_activation_and_retries() {
     assert_upgrade(store.head_v1(&lib));
     check(2);
 }
+
+#[test]
+fn oversized_page_refuses_new_operations_atomically_in_both_protocols() {
+    use sync_engine::CHECKPOINT_COMPONENT_MAX_BYTES;
+    use sync_protocol::{to_canonical_json, MAX_TEXT_CHARS};
+
+    for versioned in [false, true] {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let (blob, _) = testkit::blob_background();
+        store.put_blob(sha256_hex(&blob).as_str(), &blob).unwrap();
+        store.accept_nested_folders.store(true, Ordering::SeqCst);
+        let mut snapshot = genesis();
+        let lib = snapshot.library_id.to_string();
+        let content = "🖋".repeat(MAX_TEXT_CHARS);
+        let page = &mut snapshot.notebooks[0].pages[1];
+        let text = testkit::text_obj(1, &content);
+        page.texts.push(text.clone());
+        let one = to_canonical_json(page).unwrap().len();
+        let extra = to_canonical_json(&text).unwrap().len() + 1;
+        let count = 1 + (CHECKPOINT_COMPONENT_MAX_BYTES - one) / extra;
+        for i in 2..count {
+            page.texts.push(testkit::text_obj(i as u64, &content));
+        }
+        assert!(to_canonical_json(page).unwrap().len() + extra <= CHECKPOINT_COMPONENT_MAX_BYTES);
+        let raw = snapshot.to_canonical_bytes().unwrap();
+        store.bootstrap(&raw).unwrap();
+        let mut author = Author::new(replica(1));
+        let operation = |id| SyncOperationV1::AddText {
+            notebook_id: nb(1),
+            page_id: testkit::pg(2),
+            text: testkit::text_obj(id, &content),
+        };
+        let encode = if versioned { v2 } else { legacy };
+        let first = encode(&mut author, operation(count as u64));
+        let second = encode(&mut author, operation(count as u64 + 1));
+        let submit = |ops: &[Vec<u8>]| {
+            if versioned {
+                store.submit_v2(&lib, ops)
+            } else {
+                store.submit(&lib, ops)
+            }
+        };
+        assert!(matches!(
+            submit(&[first.clone(), second.clone()]),
+            Err(StoreError::Semantic { index: 1, .. })
+        ));
+        assert_eq!(store.snapshot(&lib).unwrap().snapshot_bytes, raw);
+        assert!(!store.nested_folders_active(&lib).unwrap());
+        assert_eq!(submit(std::slice::from_ref(&first)).unwrap().0, 1);
+        assert_eq!(submit(std::slice::from_ref(&first)).unwrap().0, 1);
+        assert!(matches!(
+            submit(&[second]),
+            Err(StoreError::Semantic { index: 0, .. })
+        ));
+        let current = if versioned {
+            store.snapshot_v2(&lib).unwrap()
+        } else {
+            store.snapshot(&lib).unwrap()
+        };
+        assert_eq!(current.through_server_seq, 1);
+        assert!(store.verify_replay(&lib).unwrap());
+
+        let page = &mut snapshot.notebooks[0].pages[1];
+        page.texts.push(testkit::text_obj(count as u64, &content));
+        page.texts
+            .push(testkit::text_obj(count as u64 + 1, &content));
+        let oversized = snapshot.to_canonical_bytes().unwrap();
+        let other = TempDir::new();
+        let empty = Store::open(&other.0).unwrap();
+        assert!(matches!(
+            empty.bootstrap(&oversized),
+            Err(StoreError::BadRequest {
+                code: "page_size_limit",
+                ..
+            })
+        ));
+        assert!(empty.library(&lib).is_err());
+    }
+}

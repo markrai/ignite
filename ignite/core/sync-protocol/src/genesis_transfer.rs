@@ -4,6 +4,7 @@ use crate::{LibraryId, Sha256Hex};
 
 pub const GENESIS_CHUNK_BYTES: usize = 1024 * 1024;
 pub const GENESIS_TRANSFER_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const GENESIS_ADMISSION_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +19,7 @@ impl Default for GenesisTransferCapability {
         Self {
             v: 1,
             chunk_bytes: GENESIS_CHUNK_BYTES,
-            max_bytes: GENESIS_TRANSFER_MAX_BYTES,
+            max_bytes: GENESIS_ADMISSION_MAX_BYTES,
         }
     }
 }

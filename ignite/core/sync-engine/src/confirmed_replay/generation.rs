@@ -7,7 +7,8 @@ use sync_protocol::{
 use super::*;
 use crate::HistoryV1;
 
-const CHUNK_LIMIT: usize = 16 * 1024 * 1024;
+pub const CHECKPOINT_COMPONENT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CHUNK_LIMIT: usize = CHECKPOINT_COMPONENT_MAX_BYTES;
 const INDEX_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
