@@ -529,7 +529,8 @@ fn oversized_page_refuses_new_operations_atomically_in_both_protocols() {
 
         let page = &mut snapshot.notebooks[0].pages[1];
         page.texts.push(testkit::text_obj(count as u64, &content));
-        page.texts.push(testkit::text_obj(count as u64 + 1, &content));
+        page.texts
+            .push(testkit::text_obj(count as u64 + 1, &content));
         let oversized = snapshot.to_canonical_bytes().unwrap();
         let other = TempDir::new();
         let empty = Store::open(&other.0).unwrap();
