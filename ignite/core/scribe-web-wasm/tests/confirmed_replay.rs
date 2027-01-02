@@ -127,3 +127,57 @@ fn replica_proof_contains_only_exact_verified_own_receipts() {
     let checkpoint: Value = serde_json::from_str(result["ok"].as_str().unwrap()).unwrap();
     assert_eq!(checkpoint["replica"]["operations"], json!([]));
 }
+
+#[test]
+fn streamed_replay_matches_atomic_verification_and_discards_failed_sessions() {
+    let (mut request, _) = fixture();
+    request["request"]["replica_id"] = json!(replica(1));
+    let original = request["request"].clone();
+    let expected = call(&json!({
+        "fn": "verify_replay_generation",
+        "request": {"replay": original}
+    }));
+    assert!(expected["ok"].is_string());
+    let mut replay = original.clone();
+    let pages = replay["tail_responses"].as_array().unwrap().clone();
+    replay["tail_responses"] = json!([]);
+    let begin = json!({
+        "fn": "begin_replay_stream",
+        "request": {"replay": replay}
+    });
+    let start = call(&begin);
+    let id = start["ok"].as_str().unwrap();
+    assert!(call(&begin)["err"].is_string());
+    for (i, page) in pages.iter().enumerate() {
+        let response = call(&json!({
+            "fn": "advance_replay_stream", "stream_id": id, "tail_response": page
+        }));
+        assert_eq!(response["ok"], (i + 1).to_string());
+    }
+    let finish = json!({"fn": "finish_replay_stream", "stream_id": id});
+    assert_eq!(call(&finish), expected);
+    assert!(call(&finish)["err"].is_string());
+
+    let start = call(&begin);
+    let id = start["ok"].as_str().unwrap();
+    assert!(call(&json!({"fn": "finish_replay_stream", "stream_id": id}))["err"].is_string());
+    let start = call(&begin);
+    let id = start["ok"].as_str().unwrap();
+    assert!(call(&json!({
+        "fn": "advance_replay_stream", "stream_id": id, "tail_response": pages[1]
+    }))["err"]
+        .is_string());
+    let start = call(&begin);
+    let id = start["ok"].as_str().unwrap();
+    assert!(call(&json!({
+        "fn": "advance_replay_stream",
+        "stream_id": id,
+        "tail_response": " ".repeat(8 * 1024 * 1024 + 1)
+    }))["err"]
+        .as_str()
+        .unwrap()
+        .contains("admission limit"));
+    let start = call(&begin);
+    let id = start["ok"].as_str().unwrap();
+    assert!(call(&json!({"fn": "abort_replay_stream", "stream_id": id}))["ok"].is_string());
+}

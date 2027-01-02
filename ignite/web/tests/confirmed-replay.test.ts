@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { fetchVerifiedCheckpoint, MAX_REPLAY_OPERATIONS, type FetchLike } from "../src/api/readOnlyApi";
-import type { ConfirmedReplayRequest } from "../src/wasm/bridge";
+import type { ConfirmedReplayRequest, ReplayGenerationRequest } from "../src/wasm/bridge";
 import { manifest } from "./fixtures";
 
 const id = manifest.library_id;
@@ -115,4 +115,92 @@ describe("indexed genesis download", () => {
       expect(f.paths).not.toContain(`${root}/genesis?protocol=2`);
     },
   );
+});
+
+describe("streamed generation replay", () => {
+  it("streams more than 32 MiB of tail traffic and shrinks oversized pages", async () => {
+    const f = fixture(6);
+    const mib = 1024 * 1024;
+    let through = 0;
+    let total = 0;
+    let oversized = false;
+    const abort = vi.fn();
+    const finish = vi.fn(() => ({
+      checkpoint: {
+        library_id: id, genesis_sha256: hash, confirmed_through: "6",
+        snapshot_version: 2 as const, snapshot_sha256: hash,
+        snapshot: "verified", history: "history",
+      },
+      generation: { manifest_sha256: hash, manifest: "manifest", chunks: [] },
+    }));
+    const beginReplayStream = vi.fn((req: ReplayGenerationRequest) => {
+      expect(req.replay.tail_responses).toEqual([]);
+      expect(req.replay.genesis_response).toBe(f.genesis);
+      return {
+        advance(raw: string) {
+          expect(raw.length).toBeLessThanOrEqual(8 * mib);
+          total += raw.length;
+          through++;
+          expect(raw.startsWith(`{"next_after":${through}}`)).toBe(true);
+          return String(through);
+        },
+        finish,
+        abort,
+      };
+    });
+    const fetchFn: FetchLike = async (path, init) => {
+      if (!path.includes("/operations?")) return f.fetchFn(path, init);
+      const params = new URLSearchParams(path.split("?")[1]);
+      expect(Number(params.get("after"))).toBe(through);
+      if (!oversized) {
+        oversized = true;
+        expect(params.get("limit")).toBe("6");
+        return new Response(" ".repeat(9 * mib));
+      }
+      expect(Number(params.get("limit"))).toBeLessThanOrEqual(3);
+      return new Response(`{"next_after":${through + 1}}` + " ".repeat(6 * mib));
+    };
+    const result = await fetchVerifiedCheckpoint(token, id, f.bridge, fetchFn, undefined, {
+      bridge: { beginReplayStream },
+    });
+    expect(total).toBeGreaterThan(32 * mib);
+    expect(result.checkpoint.confirmed_through).toBe("6");
+    expect(through).toBe(6);
+    expect(beginReplayStream).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(f.bridge.verifyConfirmedReplay).not.toHaveBeenCalled();
+  });
+
+  it("admits a high lifetime cursor and aborts a failed suffix without finishing", async () => {
+    const target = MAX_REPLAY_OPERATIONS + 1n;
+    const f = fixture(Number(target));
+    const abort = vi.fn();
+    const finish = vi.fn(() => { throw new Error("must not finish"); });
+    const beginReplayStream = vi.fn(() => ({
+      advance() { throw new Error("invalid tail"); },
+      finish,
+      abort,
+    }));
+    const previous = {
+      library_id: id, genesis_sha256: hash,
+      confirmed_through: MAX_REPLAY_OPERATIONS.toString(),
+      snapshot_version: 2 as const, snapshot_sha256: hash,
+      generation: { manifest_sha256: hash, manifest: "manifest", chunks: [] },
+    };
+    const fetchFn: FetchLike = async (path, init) => {
+      if (path.includes("/operations?")) {
+        expect(path).toContain(`after=${MAX_REPLAY_OPERATIONS}&limit=1`);
+        return new Response("invalid");
+      }
+      return f.fetchFn(path, init);
+    };
+    await expect(fetchVerifiedCheckpoint(token, id, f.bridge, fetchFn, undefined, {
+      bridge: { beginReplayStream }, previous,
+    })).rejects.toThrow("invalid tail");
+    expect(beginReplayStream).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(finish).not.toHaveBeenCalled();
+    expect(f.paths).toEqual([`${root}?protocol=2`]);
+  });
 });

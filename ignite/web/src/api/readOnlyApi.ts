@@ -138,6 +138,7 @@ export async function negotiatedLibraries(
 
 export const MAX_REPLAY_BYTES = 32 * 1024 * 1024;
 export const MAX_REPLAY_OPERATIONS = 50_000n;
+const MAX_STREAM_TAIL_BYTES = 8 * 1024 * 1024;
 
 async function boundedText(resp: Response, remaining: number): Promise<{ text: string; bytes: number }> {
   const reader = resp.body?.getReader();
@@ -243,7 +244,7 @@ export async function fetchVerifiedCheckpoint(
   fetchFn: FetchLike = (i, init) => fetch(i, init),
   replicaId?: string,
   incremental?: {
-    bridge: Pick<ProtocolBridge, "verifyReplayGeneration">;
+    bridge: Pick<ProtocolBridge, "beginReplayStream">;
     previous?: PreviousReplayGeneration;
   },
 ): Promise<{ head: NegotiatedLibraryHead; checkpoint: VerifiedReplicaCheckpoint; generation?: ReplayGeneration }> {
@@ -251,7 +252,7 @@ export async function fetchVerifiedCheckpoint(
   const head = await negotiatedLibraryHead(token, id, fetchFn);
   const replica = replicaId === undefined ? undefined : checkUuid(replicaId, "replica id");
   const target = head.head_server_seq;
-  if (target > MAX_REPLAY_OPERATIONS) throw new ApiError(0, "Verified replay exceeds operation limit");
+  if (!incremental && target > MAX_REPLAY_OPERATIONS) throw new ApiError(0, "Verified replay exceeds operation limit");
   const root = `/v1/libraries/${id}`;
   let remaining = MAX_REPLAY_BYTES;
   const read = async (path: string): Promise<string> => {
@@ -282,29 +283,6 @@ export async function fetchVerifiedCheckpoint(
     }
   }
   const tail_responses: string[] = [];
-  while (after < target) {
-    const limit = target - after < 100n ? target - after : 100n;
-    const raw = await read(`${root}/operations?protocol=2&after=${after}&limit=${limit}`);
-    let body: Record<string, unknown>;
-    try {
-      const parsed = parseLossless(raw);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error();
-      body = parsed as Record<string, unknown>;
-    } catch {
-      throw new ApiError(0, "Malformed confirmed tail response");
-    }
-    const next = body.next_after;
-    if (
-      body.library_id !== id ||
-      typeof body.head_server_seq !== "bigint" || body.head_server_seq < target ||
-      typeof next !== "bigint" || next <= after || next > target || next - after > limit ||
-      !Array.isArray(body.operations) || BigInt(body.operations.length) !== next - after
-    ) {
-      throw new ApiError(0, "Confirmed tail does not advance toward the captured head");
-    }
-    tail_responses.push(raw);
-    after = next;
-  }
   const request = {
     library_id: id,
     genesis_sha256: head.genesis_sha256,
@@ -315,9 +293,59 @@ export async function fetchVerifiedCheckpoint(
     tail_responses,
     ...(replica === undefined ? {} : { replica_id: replica }),
   };
-  const result = incremental
-    ? incremental.bridge.verifyReplayGeneration({ replay: request, ...(previous ? { previous } : {}) })
-    : { checkpoint: bridge.verifyConfirmedReplay(request), generation: undefined };
+  const stream = incremental?.bridge.beginReplayStream({ replay: request, ...(previous ? { previous } : {}) });
+  if (stream) {
+    request.genesis_response = "";
+  }
+  let result: { checkpoint: VerifiedReplicaCheckpoint; generation?: ReplayGeneration };
+  try {
+    let pageSize = 100n;
+    while (after < target) {
+      let limit = target - after < pageSize ? target - after : pageSize;
+      if (stream) {
+        let raw: string;
+        for (;;) {
+          try {
+            raw = (await boundedText(await get(fetchFn, token, `${root}/operations?protocol=2&after=${after}&limit=${limit}`), MAX_STREAM_TAIL_BYTES)).text;
+            break;
+          } catch (error) {
+            if (!(error instanceof ApiError) || error.message !== "Verified replay exceeds byte limit" || limit <= 1n) throw error;
+            limit /= 2n;
+            pageSize = limit;
+          }
+        }
+        const next = BigInt(stream.advance(raw));
+        if (next <= after || next > target || next - after > limit) {
+          throw new ApiError(0, "Confirmed tail does not advance toward the captured head");
+        }
+        after = next;
+        continue;
+      }
+      const raw = await read(`${root}/operations?protocol=2&after=${after}&limit=${limit}`);
+      let body: Record<string, unknown>;
+      try {
+        const parsed = parseLossless(raw);
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error();
+        body = parsed as Record<string, unknown>;
+      } catch {
+        throw new ApiError(0, "Malformed confirmed tail response");
+      }
+      const next = body.next_after;
+      if (
+        body.library_id !== id ||
+        typeof body.head_server_seq !== "bigint" || body.head_server_seq < target ||
+        typeof next !== "bigint" || next <= after || next > target || next - after > limit ||
+        !Array.isArray(body.operations) || BigInt(body.operations.length) !== next - after
+      ) {
+        throw new ApiError(0, "Confirmed tail does not advance toward the captured head");
+      }
+      tail_responses.push(raw);
+      after = next;
+    }
+    result = stream ? stream.finish() : { checkpoint: bridge.verifyConfirmedReplay(request) };
+  } finally {
+    stream?.abort();
+  }
   const { checkpoint, generation } = result;
   if (
     checkpoint.library_id !== id ||

@@ -376,3 +376,31 @@ This slice does not change browser admission, genesis size caps, per-page
 generation size limits, exact legacy identity-binding admission, or
 production activation. The full native reducer and verified materialization
 still require representative-scale host and physical Kindle qualification.
+
+### NF.5S.3B streaming Web replay
+
+The versioned browser session now feeds the existing Rust confirmed replay
+verifier one bounded tail response at a time. Each invocation pins one
+authenticated head. The previous verified generation or bounded genesis
+seeds one transient replay; neither an intermediate cursor nor a partial
+receipt list is published to IndexedDB. Finish still requires the complete
+canonical digest and exact identity and sequence verification. A failed or
+aborted stream discards its provisional state. A concurrent stream in the
+same WASM instance is refused rather than mixing replay states.
+
+The tail response cap is 8 MiB and 100 operations, with smaller pages
+requested on a byte-limit refusal. The old cumulative transfer and lifetime
+operation caps no longer govern streaming versioned sessions. A separate
+32 MiB logical admission budget covers serialized generation components,
+manifest and own receipt data. It is checked at initialization, after each
+8 MiB or 1,024 operations of replay, and before final publication. This is
+a conservative state-size proxy, not a hard allocator/RSS ceiling. The
+existing genesis limit, per-component limit, full-state display and
+generation restore paths remain. The nonstreaming compatibility API retains
+its previous transfer and operation limits.
+
+No persistent browser staging, new IndexedDB schema, production activation
+or dependency change is introduced. A disrupted browser stream must restart
+from its previous verified generation or genesis. The representative
+231.8 MB snapshot is not admitted by this policy. Browser/WASM peak memory,
+latency, the admission threshold and real-device qualification remain open.

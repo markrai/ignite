@@ -71,8 +71,12 @@ export class ProtocolBridge {
     const bytes = this.enc.encode(JSON.stringify(request));
     const inPtr = this.x.swa_alloc(bytes.length);
     new Uint8Array(this.x.memory.buffer, inPtr, bytes.length).set(bytes);
-    const packed = this.x.swa_call(inPtr, bytes.length);
-    this.x.swa_free(inPtr, bytes.length);
+    let packed: bigint;
+    try {
+      packed = this.x.swa_call(inPtr, bytes.length);
+    } finally {
+      this.x.swa_free(inPtr, bytes.length);
+    }
     const outPtr = Number(packed >> 32n);
     const outLen = Number(packed & 0xffffffffn);
     const text = this.dec.decode(new Uint8Array(this.x.memory.buffer, outPtr, outLen).slice());
@@ -100,6 +104,30 @@ export class ProtocolBridge {
 
   verifyReplayGeneration(request: ReplayGenerationRequest): VerifiedGenerationResult {
     return JSON.parse(this.must({ fn: "verify_replay_generation", request })) as VerifiedGenerationResult;
+  }
+
+  beginReplayStream(request: ReplayGenerationRequest): ReplayStream {
+    let remaining = 32 * 1024 * 1024;
+    const charge = (value: string) => {
+      if (value.length > remaining) throw new BridgeError("Browser replay state exceeds admission limit");
+      remaining -= this.enc.encode(value).byteLength;
+      if (remaining < 0) throw new BridgeError("Browser replay state exceeds admission limit");
+    };
+    charge(request.replay.genesis_response);
+    if (request.previous) {
+      charge(request.previous.generation.manifest);
+      for (const chunk of request.previous.generation.chunks) charge(chunk.bytes);
+      for (const receipt of request.previous.replica?.operations ?? []) {
+        remaining -= 128;
+        charge(receipt.envelope);
+      }
+    }
+    const stream_id = this.must({ fn: "begin_replay_stream", request });
+    return {
+      advance: (tail_response) => this.must({ fn: "advance_replay_stream", stream_id, tail_response }),
+      finish: () => JSON.parse(this.must({ fn: "finish_replay_stream", stream_id })) as VerifiedGenerationResult,
+      abort: () => { this.must({ fn: "abort_replay_stream", stream_id }); },
+    };
   }
 
   restoreReplayGeneration(request: PreviousReplayGeneration): VerifiedReplicaCheckpoint {
@@ -452,4 +480,10 @@ export interface ReplayGenerationRequest {
 export interface VerifiedGenerationResult {
   checkpoint: VerifiedReplicaCheckpoint;
   generation: ReplayGeneration;
+}
+
+export interface ReplayStream {
+  advance(tailResponse: string): string;
+  finish(): VerifiedGenerationResult;
+  abort(): void;
 }

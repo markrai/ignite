@@ -213,6 +213,19 @@ enum Request {
     RestoreReplayGeneration {
         request: confirmed_replay::Previous,
     },
+    BeginReplayStream {
+        request: confirmed_replay::GenerationRequest,
+    },
+    AdvanceReplayStream {
+        stream_id: String,
+        tail_response: String,
+    },
+    FinishReplayStream {
+        stream_id: String,
+    },
+    AbortReplayStream {
+        stream_id: String,
+    },
     ProjectReplicaPending {
         request: replica_v2::ProjectionRequest,
     },
@@ -871,6 +884,15 @@ pub fn handle(request: &str) -> String {
             Request::RestoreReplayGeneration { request } => {
                 confirmed_replay::restore_generation(request)
             }
+            Request::BeginReplayStream { request } => confirmed_replay::begin_stream(request),
+            Request::AdvanceReplayStream {
+                stream_id,
+                tail_response,
+            } => confirmed_replay::advance_stream(&stream_id, &tail_response),
+            Request::FinishReplayStream { stream_id } => {
+                confirmed_replay::finish_stream(&stream_id)
+            }
+            Request::AbortReplayStream { stream_id } => confirmed_replay::abort_stream(&stream_id),
             Request::ProjectReplicaPending { request } => replica_v2::project(request),
             Request::PrepareReplicaOperation { request } => replica_v2::prepare(request),
             Request::MintId {
